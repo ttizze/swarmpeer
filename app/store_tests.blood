@@ -36,8 +36,11 @@ test "posts are there once, by number, and what was not sent is marked when the 
         assert unsent_posts("b", 9)? == [written("unsent", 0)]
         set_over(HERE, "gone", true)?
         assert unsent_posts("b", 9)?.is_empty() && boards()?[0].stage == "over" && boards()?[0].leaves
-        // Nothing stays of a board that nobody could ever read.
-        set_over(Board { key: "", ..HERE.clone() }, "gone", true)?
-        assert boards()?.is_empty() && post("b", "one")? is .None
+        // A board stays as long as there is something on it.
+        forget_empty("b")?
+        assert boards()?.len() == 1
+        let _ = sql"DELETE FROM posts WHERE n > 0".exec()?
+        forget_empty("b")?
+        assert boards()?.is_empty() && post("b", "unsent")? is .None
     } }
 }

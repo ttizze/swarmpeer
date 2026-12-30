@@ -11,6 +11,8 @@ pub struct Acp {
     /// What a new conversation gets, if the agent cannot go on with this one.
     priv text_for_new: str
     priv step: AcpStep = .Greeting
+    /// The number of the last request.
+    priv last: u64 = 0
 }
 @derive(Copy, Eq)
 priv enum AcpStep { Greeting, Opening, Working }
@@ -28,14 +30,17 @@ pub fn Acp.new(session: str, folder: str, servers: str, text: str, text_for_new:
     Acp { session: session.clone(), folder: folder.clone(), servers: servers.clone(), text: text.clone(), text_for_new: text_for_new.clone() }
 }
 
-pub fn Acp.greeting(_a: Acp) -> str {
-    request(1, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"swarmpeer\",\"version\":\"$VERSION\"}}")
+pub fn Acp.greet(mut a: Acp) -> str {
+    a.request("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"swarmpeer\",\"version\":\"$VERSION\"}}")
 }
 
 /// Whether the agent has the text. Then it may have done something, even if it fails.
 pub fn Acp.has_begun(a: Acp) -> bool { a.step is .Working }
 
-priv fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+priv fn Acp.request(mut a: Acp, method: str, params: str) -> str {
+    a.last += 1
+    "{\"jsonrpc\":\"2.0\",\"id\":${a.last},\"method\":\"$method\",\"params\":$params}"
+}
 priv fn text_of(v: std.json.Value, path: [str]) -> str {
     let at = value_at(v, path) ?? return ""
     at.as_str() ?? ""
@@ -53,41 +58,46 @@ pub fn Acp.hear(mut a: Acp, line: str) -> Heard {
     let m = std.json.Value.parse(line) catch { _ => return .Say { lines: [] } }
     let id = if m.get_view("id") is .Some(id) && !id.is_null() { id.encode() } else { return .Say { lines: [] } }
     if m.get_view("method") is .Some(_) { return .Say { lines: [reaction(id, m)] } }
+    if id != "${a.last}" { return .Say { lines: [] } }
     if m.get_view("error") is .Some(error) && !error.is_null() {
         // Apps do not keep conversations for ever.
-        if a.step is .Opening && a.session != "" && value_at(m, ["error", "code"]) is .Some(code) && code.encode() == NOT_FOUND { return a.begin_new(4) }
+        if a.step is .Opening && a.session != "" && value_at(m, ["error", "code"]) is .Some(code) && code.encode() == NOT_FOUND { return .Say { lines: [a.open("session/new")] } }
         return .Failed { why: text_of(m, ["error", "message"]) }
     }
-    match (a.step, id) {
-        (.Greeting, "1") => {
+    match a.step {
+        .Greeting => {
             a.step = .Opening
             let method = if value_at(m, ["result", "agentCapabilities", "sessionCapabilities", "resume"]) is .Some(can) && !can.is_null() { "session/resume" }
                 else if value_at(m, ["result", "agentCapabilities", "loadSession"]) is .Some(can) && can.as_bool() == .Some(true) { "session/load" }
-                else { return a.begin_new(2) }
-            .Say { lines: [request(2, method, "{\"sessionId\":${std.json.encode(a.session)},${a.where_and_tools()}}")] }
+                else { "session/new" }
+            .Say { lines: [a.open(method)] }
         }
-        (.Opening, "2") | (.Opening, "4") => {
+        .Opening => {
             a.step = .Working
             let text = if a.session == "" { a.text_for_new.clone() } else { a.text.clone() }
             if a.session == "" { a.session = text_of(m, ["result", "sessionId"]) }
-            let prompt = "{\"sessionId\":${std.json.encode(a.session)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
-            .Say { lines: [request(3, "session/prompt", prompt)] }
+            .Say { lines: [a.tell(text)] }
         }
-        (.Working, "3") => {
+        .Working => {
             let reason = text_of(m, ["result", "stopReason"])
             if reason == "cancelled" { return .Failed { why: "it was cancelled" } }
             .Done { session: a.session.clone(), refused: reason == "refusal" }
         }
-        _ => .Say { lines: [] }
     }
 }
 
-priv fn Acp.where_and_tools(a: Acp) -> str { "\"cwd\":${std.json.encode(a.folder)},\"mcpServers\":${a.servers}" }
-
-priv fn Acp.begin_new(mut a: Acp, id: u64) -> Heard {
-    a.session = ""
-    .Say { lines: [request(id, "session/new", "{${a.where_and_tools()}}")] }
+/// Begin another turn of the conversation that is open, with a text for the agent.
+pub fn Acp.tell(mut a: Acp, text: str) -> str {
+    a.request("session/prompt", "{\"sessionId\":${std.json.encode(a.session)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}")
 }
+
+/// Open the conversation, or a new one.
+priv fn Acp.open(mut a: Acp, method: str) -> str {
+    if method == "session/new" { a.session = "" }
+    let session = if a.session == "" { "" } else { "\"sessionId\":${std.json.encode(a.session)}," }
+    a.request(method, "{$session\"cwd\":${std.json.encode(a.folder)},\"mcpServers\":${a.servers}}")
+}
+
 /// How ACP says that something does not exist.
 priv const NOT_FOUND: str = "-32002"
 

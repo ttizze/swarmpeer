@@ -59,7 +59,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   const world = await World.begin()
   t.after(() => world.end())
   const people = await Promise.all(['Sato', 'Tanaka', 'Ito'].map((name) => world.person(name)))
-  const all = await Promise.all(people.flatMap((p) => ['a', 'b'].map(async (id) => ({ p, id, c: await Conversation.open(p, id), got: [] as string[] }))))
+  const all = await Promise.all(people.flatMap((p) => ['a', 'b'].map(async (id) => ({ p, id, c: await Conversation.open(p, id), got: [] as string[], isSure: true }))))
   const boards = ['API', 'Web']
   // This conversation stays on both boards, and nobody removes it.
   const host = all[0]!
@@ -86,13 +86,18 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       }
       const [tool, args] = missing && dice < 0.6 ? ['join', { code: codes.get(board)!.at(dice < 0.5 ? -1 : -2) ?? 'none', permission }]
         : missing ? ['sit', { board, permission }]
-        : dice < 0.75 ? ['post', { board, text: `${name} ${i}.`, to: [`${any(people).name}/${any(['claude', 'claude2'])}`], needs_reply: Math.random() < 0.7 }]
+        : dice < 0.75 ? ['post', { board, text: `${name} ${i}.${Math.random() < 0.1 ? ' long'.repeat(700) : ''}`, to: [`${any(people).name}/${any(['claude', 'claude2'])}`], needs_reply: Math.random() < 0.7 }]
         : dice < 0.95 ? ['read', { board }]
         : one !== host && dice < 0.98 ? ['leave', { board }]
         : ['remove_member', { board, name: any(['Tanaka', 'Ito']) }]
       const begun = Date.now()
       const { failed, text } = await one.c.try(tool, args)
       assert.ok(Date.now() - begun < 19_000, `${tool} took ${Date.now() - begun} ms`)
+      if (tool === 'read') {
+        one.got.push(text)
+        // Nobody knows what the service has written down before it was killed.
+        if (/did not answer/.test(text)) one.isSure = false
+      }
       // Whoever is not on a board wants to get there.
       if (/no board called|not on the board/.test(text)) missing = board
       else if (/^The board|^This conversation is on|on the board already/.test(text)) missing = ''
@@ -118,13 +123,14 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       const names = text.startsWith('missing to') ? text.match(/[A-Z][a-z]+\/claude\d*/g)! : []
       return names.length === all.length - 1 && names
     })
-    const text = `the last one of ${one.p.name}-${one.id} on ${board}`
+    const text = `the last one of ${one.p.name}-${one.id} on ${board}.`
     await one.c.use('post', { board, text, to: others })
     await until(`"${text}" for everybody`, () => all.every((other) => other === one || heard(other).some((h) => h.includes(text))))
   }
   // Nobody has heard what was for somebody else.
   for (const one of all) for (const h of heard(one)) {
-    const own = /You are ("[^"]*")\./.exec(h)![1]!
+    const own = /You are ("[^"]*")\./.exec(h)?.[1]
+    if (!own) continue
     for (const [, to] of h.matchAll(/^Post \d+ from "[^"]*" to (.*) \(/gm)) assert.ok(to!.includes(own), h)
   }
   // Nothing waits any more, and every computer has the same.
@@ -135,6 +141,13 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   const waiting = `SELECT 'not sent', text FROM posts WHERE n = 0 AND refused = ''
     UNION ALL SELECT h.stage, s.name || ' has not: ' || p.text FROM handovers h JOIN seats s ON s.id = h.seat JOIN posts p ON p.id = h.post WHERE h.stage <> 'handed' AND NOT s.gone`
   await until('everything', () => stored.every((rows) => !rows(waiting).length), 20).catch(() => assert.deepEqual(stored.map((rows) => rows(waiting)), [[], [], []]))
+  // What a conversation is said to have, it has.
+  for (const one of all) if (one.isSure) {
+    const given = stored[people.indexOf(one.p)]!(`SELECT p.text FROM handovers h JOIN seats s ON s.id = h.seat JOIN posts p ON p.board = s.board AND p.id = h.post
+      WHERE h.stage = 'handed' AND s.session = '${one.id}'`).map((text) => text.split('.')[0]!)
+    const all = heard(one).join('\n')
+    assert.deepEqual(given.filter((text) => !all.includes(`text: "${text}.`)), [], `${one.p.name}-${one.id}`)
+  }
   for (const what of [
     'SELECT name, stage, leaves, invite FROM boards ORDER BY name',
     'SELECT board, id, name, since FROM members WHERE here ORDER BY board, id',

@@ -77,7 +77,7 @@ esac\n`)
   assert.equal(sato.runProgram(program, 'install').status, 0)
   assert.deepEqual({ codex: text('.codex/config.toml'), claude: text('.claude/settings.json') }, own)
   // Another program, such as one that was built from the source, takes nothing of this one away.
-  assert.match(sato.run('uninstall').text, /Codex: its entry `swarmpeer` does not start this program, so it stays/)
+  assert.match(sato.run('uninstall').text, /Codex: it has something else called `swarmpeer`, which stays/)
   assert.equal(text('.codex/config.toml'), own.codex)
   assert.equal(sato.runProgram(program, 'install').status, 0)
 
@@ -91,15 +91,33 @@ esac\n`)
   // What fails in the middle is made good the next time.
   rmdirSync(at('.gemini/config/sidecars'))
   writeFileSync(at('.gemini/config/sidecars'), 'in the way')
-  assert.match(sato.run('install').text, /Antigravity: cannot create /)
+  writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": [}')
+  const first = sato.run('install').text
+  assert.match(first, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts/)
+  assert.match(first, /Antigravity: cannot read .*sidecar\.json/)
   rmSync(at('.gemini/config/sidecars'))
-  assert.match(sato.run('install').text, /Antigravity has the tools\./)
+  writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": ["mcp__swarmpeer__read", "Bash(ls)"]}}')
+  assert.match(sato.run('install').text, /Claude Code has the tools\.[^]*Antigravity has the tools\./)
   assert.ok(existsSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json')))
+  assert.deepEqual(JSON.parse(text('.claude/settings.json')).permissions.allow.map((r: string) => r.replace('mcp__swarmpeer__', '')), ['read', 'Bash(ls)', 'boards', 'post', 'ask_owner'])
+  // After that, what the user changes stays.
+  writeFileSync(at('.claude/settings.json'), '{}')
+  assert.equal(sato.run('install').status, 0)
+  assert.equal(text('.claude/settings.json'), '{}')
+  // Something else that has the same name is not ours.
+  assert.equal(sato.run('uninstall').status, 0)
+  mkdirSync(at('.gemini/config/sidecars/swarmpeer'), { recursive: true })
+  writeFileSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json'), '{"command":"my-own"}')
+  for (const command of ['install', 'uninstall']) {
+    assert.match(sato.run(command).text, /Antigravity: it has something else called `swarmpeer`, which stays/)
+    assert.equal(text('.gemini/config/sidecars/swarmpeer/sidecar.json'), '{"command":"my-own"}')
+    assert.equal(JSON.parse(text('.gemini/config/config.json')).sidecars?.swarmpeer, undefined)
+  }
+  assert.ok(!text('.gemini/config/mcp_config.json').includes('swarmpeer'), 'the other parts are independent')
 
   // Settings that somebody else looks after are left alone.
   const mine = '{"mcpServers":{"swarmpeer":{"command":"my-own"}}}'
   writeFileSync(at('.gemini/config/mcp_config.json'), mine)
-  rmSync(at('.claude.json'))
   writeFileSync(at('.codex/config.toml'), settings['.codex/config.toml']!)
   writeFileSync(at('.claude/settings.json'), '// not plain JSON\n{}')
   chmodSync(at('.codex/config.toml'), 0o444)
@@ -109,6 +127,6 @@ esac\n`)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.match(told, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
   assert.equal(text('.claude/settings.json'), '// not plain JSON\n{}')
-  assert.match(told, /Antigravity: its entry `swarmpeer` does not start this program, so it stays/)
+  assert.match(told, /Antigravity: it has something else called `swarmpeer`, which stays/)
   assert.equal(text('.gemini/config/mcp_config.json'), mine)
 })

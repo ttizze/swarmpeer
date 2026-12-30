@@ -6,6 +6,7 @@ fn Service.say(mut s: Service, at: u64, m: ToServer) { s.effects.push(.Send { id
 /// Connect with the server of a board, and tell it who this is.
 fn Service.connect(mut s: Service, at: u64, b: Board) needs { NetSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     s.lines[at].id = s.number()
+    s.lines[at].due = moment() + MINUTE
     s.effects.push(.Connect { id: s.lines[at].id, url: "${b.server}/v1/boards/${b.id}" })
     let (secret, own) = (b.secret.clone(), s.settings())
     s.say(at, match b.stage {
@@ -57,6 +58,7 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
         .Welcome { first, members } => {
             s.lines[at].ready = true
             s.lines[at].failures = 0
+            s.lines[at].due = NEVER
             let _ = sql"UPDATE boards SET stage = 'open' WHERE id = ${b.id}".exec()?
             if first > b.seen + 1 { let _ = sql"UPDATE boards SET lost = ${first - 1} WHERE id = ${b.id}".exec()? }
             s.take_members(b, members)?
@@ -81,7 +83,7 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
         }
         .Accepted { id, n } => {
             if s.lines[at].sending != id || is_taken(b.id, n, id)? { return s.log("${b.id}: the server says something impossible about post $n") }
-            s.lines[at].sending = ""
+            s.has_sent(at)
             s.has_number(b, id, n)?
             // Everything before it may still be on its way.
             let _ = sql"UPDATE boards SET seen = $n WHERE id = ${b.id} AND seen = ${n - 1}".exec()?
@@ -96,6 +98,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
     if b.stage == "over" {
         if why == .NotMember || why == .UnknownBoard {
             let _ = sql"UPDATE boards SET leaves = 0 WHERE id = ${b.id}".exec()?
+            forget_empty(b.id)?
             s.hang_up(b.id)
         }
         return
@@ -111,7 +114,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
         _ => {
             s.log("${b.id}: the server refused something: $why")
             if id == "" || s.lines[at].sending != id { return }
-            s.lines[at].sending = ""
+            s.has_sent(at)
             let told = "The server did not take the post."
             let _ = sql"UPDATE posts SET refused = $told WHERE board = ${b.id} AND id = $id".exec()?
             s.reached(b.id, .Posted(id.clone()), told, true)
@@ -124,6 +127,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
 /// even if that takes until tomorrow.
 fn Service.end_board(mut s: Service, b: Board, why: str, leaves: bool) needs { Here } fails { sql.Error } {
     set_over(b, why, leaves)?
+    if !leaves { forget_empty(b.id)? }
     s.hang_up(b.id)
     for w in s.waiters { if w.board == b.id { s.answer(w.call, why, true) } }
     s.waiters.retain({ w => w.board != b.id })
@@ -143,6 +147,13 @@ fn Service.send_next(mut s: Service, at: u64, b: Board) needs { Here } fails { s
     }
     s.say(at, seal_post(b.key, b.id, b.member, p.id, content))
     s.lines[at].sending = p.id.clone()
+    s.lines[at].due = moment() + MINUTE
+}
+
+/// The server has said what became of the post, so it can have the next one.
+fn Service.has_sent(mut s: Service, at: u64) {
+    s.lines[at].sending = ""
+    s.lines[at].due = NEVER
 }
 
 /// Tell the others who this is, and which seats there are here. What was not sent until now is not said any more, but
@@ -198,11 +209,11 @@ fn Service.take_post(mut s: Service, b: Board, sealed: SealedPost) needs { Here 
     }
 }
 
-/// A post is on the board now. The conversations here that it concerns have to get it.
+/// A post is on the board now. The conversations here that it concerns have to get it, also those that may come back.
 fn Service.hand_out(mut s: Service, b: Board, p: Post) needs { Here } fails { sql.Error } {
     let answered = if p.re == "" { Option<Post>.None } else { post(b.id, p.re)? }
     let is_own = p.member == b.member
-    for own in seats(b.id)? {
+    for own in all_seats(b.id)? {
         if !concerns(own, b.member, p, answered) { continue }
         set_handover(own, p.id, "waiting")?
         if !is_own && !p.wants_reply { s.notify(b.name, "${seat_name(people(b)?, "${p.member}/${p.seat}")} answered your ${own.name}: ${p.text}") }

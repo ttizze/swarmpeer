@@ -1,7 +1,12 @@
 /// The conversation with an agent over ACP.
 namespace swarmpeer
 
-priv fn client() -> Acp { Acp.new("saved", "/a \"b\"", "[]", "the text", "the text and what was before") }
+/// It has said hello already.
+priv fn client() -> Acp {
+    let c = Acp.new("saved", "/a \"b\"", "[]", "the text", "the text and what was before")
+    let _ = c.greet()
+    c
+}
 priv fn say(heard: Heard) -> std.json.Value fails { std.json.Bad } {
     let .Say(lines) = heard else { return .Null }
     if lines.len() == 1 { std.json.Value.parse(lines[0])? } else { .Null }
@@ -11,7 +16,6 @@ priv fn at(v: std.json.Value, path: [str]) -> str { if value_at(v, path) is .Som
 test "it goes on with the saved conversation, without its history if the agent can do that" {
     for (able, method) in [("{\"sessionCapabilities\":{\"resume\":{}},\"loadSession\":true}", "\"session/resume\""), ("{\"sessionCapabilities\":{\"resume\":null},\"loadSession\":true}", "\"session/load\"")] {
         let c = client()
-        assert at(std.json.Value.parse(c.greeting())?, ["method"]) == "\"initialize\""
         assert !c.has_begun()
         let open = say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":$able}}"))?
         assert at(open, ["method"]) == method
@@ -21,6 +25,11 @@ test "it goes on with the saved conversation, without its history if the agent c
         let prompt = say(c.hear("{\"id\":2,\"result\":{}}"))?
         assert at(prompt, ["params", "prompt"]).contains("\"the text\"") && c.has_begun()
         assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
+        // It can hear more in the same conversation. An answer that comes twice means nothing.
+        let more = std.json.Value.parse(c.tell("one more thing"))?
+        assert at(more, ["params", "sessionId"]) == "\"saved\"" && at(more, ["params", "prompt"]).contains("one more thing") && c.has_begun()
+        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Say([])
+        assert c.hear("{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
     }
 }
 
@@ -40,9 +49,9 @@ test "a new conversation begins if the app does not have the old one any more, a
     assert other.hear("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
     let gone = "\"error\":{\"code\":-32002,\"message\":\"Resource not found: saved\"}"
     let open = say(c.hear("{\"id\":2,$gone}"))?
-    assert at(open, ["method"]) == "\"session/new\"" && at(open, ["id"]) == "4"
-    assert !c.has_begun() && c.hear("{\"id\":4,$gone}") == .Failed("Resource not found: saved")
-    let prompt = say(c.hear("{\"id\":4,\"result\":{\"sessionId\":\"fresh\"}}"))?
+    assert at(open, ["method"]) == "\"session/new\"" && at(open, ["id"]) == "3" && at(open, ["params", "sessionId"]) == ""
+    assert !c.has_begun() && c.hear("{\"id\":3,$gone}") == .Failed("Resource not found: saved")
+    let prompt = say(c.hear("{\"id\":3,\"result\":{\"sessionId\":\"fresh\"}}"))?
     assert at(prompt, ["params", "sessionId"]) == "\"fresh\"" && at(prompt, ["params", "prompt"]).contains("what was before")
 }
 

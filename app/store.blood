@@ -143,17 +143,19 @@ pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO members(board, id, name, here) VALUES(${b.id}, ${b.member}, $owner, 1)".exec()?
 }
 
-/// What was not sent until now is not said any more. Nothing stays of a board that has never been open.
+/// What was not sent until now is not said any more.
 pub fn set_over(b: Board, why: str, leaves: bool) needs { sql.Db } fails { sql.Error } {
-    if b.stage == "new" || b.key == "" {
-        let _ = sql"DELETE FROM boards WHERE id = ${b.id}".exec()?
-        let _ = sql"DELETE FROM members WHERE board = ${b.id}".exec()?
-        let _ = sql"DELETE FROM seats WHERE board = ${b.id}".exec()?
-        let _ = sql"DELETE FROM posts WHERE board = ${b.id}".exec()?
-        return
-    }
     let _ = sql"UPDATE boards SET stage = 'over', why = $why, leaves = $leaves WHERE id = ${b.id}".exec()?
     let _ = sql"UPDATE posts SET refused = $why WHERE board = ${b.id} AND n = 0 AND refused = ''".exec()?
+}
+
+/// Nothing stays of a board on which nothing has ever been, such as one that has not opened.
+pub fn forget_empty(board: str) needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT count(*) FROM posts WHERE board = $board AND n > 0".scalar<u64>()? > 0 { return }
+    let _ = sql"DELETE FROM boards WHERE id = $board".exec()?
+    let _ = sql"DELETE FROM members WHERE board = $board".exec()?
+    let _ = sql"DELETE FROM seats WHERE board = $board".exec()?
+    let _ = sql"DELETE FROM posts WHERE board = $board".exec()?
 }
 
 /// Somebody says who they are with post `n`. Returns whether it is the first time. This computer may hear later of an
@@ -275,6 +277,12 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
 
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
+}
+
+/// What a seat is being given, wants a reply, and has none from there.
+pub fn unanswered(b: Board, s: Seat) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'handing' AND p.wants_reply
+        AND NOT EXISTS (SELECT 1 FROM posts a WHERE a.board = ${b.id} AND a.re = p.id AND a.member = ${b.member} AND a.seat = ${s.name}) ORDER BY p.n".query_as<Post>()?
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {

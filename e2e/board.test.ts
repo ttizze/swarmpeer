@@ -119,11 +119,13 @@ test('another conversation does not get the work of the one before', async (t) =
   assert.match(await c.arrival(1), /You are "Sato\/claude2"[^]*for the new one/)
   assert.ok(!/old one|work that/.test(c.got.join()))
   assert.match(await c.use('read'), /work that has arrived[^]*work that has not[^]*an answer for the old one/, 'it can still look')
-  // The one before can come back, under its own name.
+  // The one before can come back, under its own name, and gets what is for it.
+  assert.equal(a.got.length, 0)
   await a.use('sit', { permission: 'x' })
   await a.use('set_permission', { turns_per_day: 9 })
   await b.use('post', { text: 'for the old one again', to: ['Sato/claude'] })
-  assert.match(await a.arrival(1), /You are "Sato\/claude"[^]*for the old one again/)
+  const all = await until('all of it', () => a.got.join('\n').includes('for the old one again') && a.got.join('\n'))
+  assert.match(all, /You are "Sato\/claude"[^]*work that has arrived[^]*work that has not[^]*an answer for the old one[^]*for the old one again/)
 })
 
 test('any text of 64 KB arrives', async (t) => {
@@ -177,7 +179,7 @@ test('an invitation works once, for one person', async (t) => {
   assert.match((await c.try('join', { code: code.slice(0, -9), permission: 'x' })).text, /invitation is damaged/)
   assert.match(await c.use('join', { code, permission: 'x' }), /^The board "API" is open/)
   assert.match((await d.try('join', { code, permission: 'x' })).text, /invitation does not work any more/)
-  assert.equal(await d.use('boards'), 'There are no boards yet.')
+  await until('nothing of it stays', async () => await d.use('boards') === 'There are no boards yet.')
   assert.match(await a.use('boards'), /Ito\/claude/)
 })
 

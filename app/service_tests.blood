@@ -40,8 +40,10 @@ test "the key of a board comes with the invitation, and never again" {
 
 test "leaving is said until the server does not know this computer any more" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
-        let s = service_with(Board { leaves: true, ..board_that("over") })?
-        let _ = sql"UPDATE boards SET leaves = 1".exec()?
+        let s = service_with(board_that("open"))?
+        hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
+        s.effects.clear()
+        let _ = sql"UPDATE boards SET stage = 'over', leaves = 1, seen = 0".exec()?
         s.connect(0, stored()?)
         hears(mut s, .Welcome { first: 1, members: [] })?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}", "{\"Remove\":{\"member\":\"$ME\"}}"] && stored()?.leaves
@@ -148,11 +150,12 @@ test "a conversation gets its seat back with what waits for it, and nobody else 
         set_handover(first, waiting_for(first, 1)?[0].id, "handing")?
         let question = add_question(first, "When?")?
         s.dismiss(first)?
+        hears(mut s, work(3, "comes later"))?
         assert [seat.name.clone() for seat in seats("b")?] == ["claude2"]
         assert s.take_seat("b", someone("3"))? == "claude3"
         for seat in seats("b")? { assert waiting_for(seat, 9)?.is_empty() && open_questions(seat)?.is_empty() }
         assert s.take_seat("b", someone("1"))? == "claude"
-        assert [p.text.clone() for p in waiting_for(first, 9)?] == ["is being handed over", "waits"] && close_question(first, question)?
+        assert [p.text.clone() for p in waiting_for(first, 9)?] == ["is being handed over", "waits", "comes later"] && close_question(first, question)?
     }
 }
 
@@ -214,20 +217,69 @@ test "a tool gets what it wants as soon as the server answers" {
 
 test "a computer that could not join again keeps what it has, leaves the board that it was on, and can try once more" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
-        let s = service_with(Board { invite: key(7), ..board_that("joining") })?
-        let _ = sql"UPDATE boards SET seen = 5".exec()?
+        let s = service_with(board_that("open"))?
+        hears(mut s, .Posts([handed_out(5, TANAKA, saying("five"))]))?
+        s.effects.clear()
+        let _ = sql"UPDATE boards SET stage = 'joining', invite = ${key(7)}".exec()?
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
         assert stored()?.stage == "over" && stored()?.leaves && stored()?.seen == 5
         // Maybe the server knows it from before. On this connection, it would never hear who this is.
         s.plan()?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":5}}"] && s.effects.any({ e => e is .Close(1) })
         hears(mut s, .Refused { why: .NotMember, id: "" })?
-        assert !stored()?.leaves && s.lines.is_empty()
-        // Without a board that was open, there is nothing to leave.
-        let _ = sql"UPDATE boards SET stage = 'joining', key = ''".exec()?
-        s.plan()?
+        assert stored()?.stage == "over" && !stored()?.leaves && s.lines.is_empty()
+    }
+}
+
+test "a computer that hears too late that it was let in leaves again" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(Board { key: "", invite: key(7), ..board_that("joining") })?
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
-        assert boards()?.is_empty()
+        s.effects.clear()
+        s.plan()?
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}"]
+        // It has a place there that nobody else can have.
+        hears(mut s, .Welcome { first: 1, members: [ME] })?
+        assert says(s).len() == 2 && says(s)[1] == "{\"Remove\":{\"member\":\"$ME\"}}"
+        hears(mut s, .Refused { why: .NotMember, id: "" })?
+        assert boards()?.is_empty() && s.lines.is_empty()
+    }
+}
+
+test "a server that is there and does not answer is as good as gone" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        // It has to say who is there, and what becomes of a post.
+        hears(mut s, .Welcome { first: 1, members: [ME] })?
+        assert s.lines[0].due == NEVER
+        s.plan()?
+        assert s.lines[0].sending != "" && s.lines[0].due < NEVER && s.patience() <= MINUTE + 1
+        s.lines[0].due = 1
+        s.plan()?
+        assert s.effects.any({ e => e is .Close(1) }) && s.lines[0].id == 0 && s.lines[0].sending == "" && s.lines[0].again > 0
+        s.lines[0].again = 0
+        s.plan()?
+        assert s.lines[0].id != 0 && s.lines[0].due < NEVER && says(s).any({ text => text.starts_with("{\"Hello\"") })
+    }
+}
+
+test "what has no room in one text comes with the next one" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", someone("1"))?
+        let _ = sql"UPDATE seats SET permission = ${std.text.join(["x" for _ in 0..3990], "")}".exec()?
+        s.open.push(OpenOne { call: 1, caller: Caller { entrance: .Socket { path: "/s", token: "t" }, ..claude("1") } })
+        for n in 1..=10 { hears(mut s, work(n, "$n ${std.text.join(["y" for _ in 0..3000], "")}"))? }
+        let heard = ""
+        for times in 0..9 {
+            s.effects.clear()
+            s.plan()?
+            if s.turns.is_empty() { assert times > 1; break }
+            heard = "$heard${std.text.join([text.clone() for e in s.effects if e is .Tell { text, .. }], "")}"
+            s.handle(.Closed { id: s.turns[0].id, code: 0, why: "" })?
+        }
+        for n in 1..=10 { assert heard.contains("$n yyyy") }
+        assert waiting_for(seats("b")?[0], 99)?.is_empty()
     }
 }
 

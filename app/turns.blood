@@ -37,8 +37,8 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         }
         let _ = sql"UPDATE seats SET day = $day, turns = ${turns + 1} WHERE id = ${seat.id}".exec()?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
-        let text = prompt(b, people(b)?, seat, posts, unread, wall_time())
-        for p in posts { set_handover(seat, p.id, "handing")? }
+        let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
+        for p in posts.slice(0, count) { set_handover(seat, p.id, "handing")? }
         s.begin_turn(b, seat, text, way)?
     }
 }
@@ -54,13 +54,18 @@ fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, text: str, way: Way)
             // An agent that cannot go on with this conversation needs to know what it was about.
             let all = people(b)?
             let before = std.text.join([describe(b, all, p, 1000, wall_time()) for p in latest_posts(b, 20)?], "\n\n")
-            let acp = Acp.new(seat.session, seat.folder, tools_for(s.own_path, s.profile.home, seat), text, "$text\n\nYou are in a new conversation. These were the latest posts:\n\n$before")
+            let whole = "$text\n\n$IN_BACKGROUND"
+            let acp = Acp.new(seat.session, seat.folder, tools_for(s.own_path, s.profile.home, seat), whole, "$whole\n\nYou are in a new conversation. These were the latest posts:\n\n$before")
             (.Run { id, program: start_agent(program, seat) }, .Talking(acp))
         }
         .Wait { .. } => return
     }
     s.effects.push(effect)
-    if step is .Talking(acp) { s.effects.push(.Send { id, text: acp.greeting() }) }
+    if step is .Talking(acp) {
+        let begins = acp.clone()
+        s.effects.push(.Send { id, text: begins.greet() })
+        step = .Talking(begins)
+    }
     s.turns.push(Turn { id, seat: seat.clone(), step })
 }
 
@@ -101,10 +106,9 @@ fn Service.failed(mut s: Service, seat: Seat, why: str, has_begun: bool) needs {
     let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
     if has_begun { end_handing(seat, "waiting")? } else { s.put_back(seat, 0)? }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
-    s.notify_once("failed ${seat.id}", board_name(seat)?, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
+    let name = if board(seat.board)? is .Some(b) { b.name } else { "" }
+    s.notify_once("failed ${seat.id}", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
 }
-
-priv fn board_name(seat: Seat) -> str needs { sql.Db } fails { sql.Error } { if board(seat.board)? is .Some(b) { b.name } else { "" } }
 
 fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { sql.Error } {
     let t = s.turns.try_remove(at) ?? return
@@ -114,17 +118,25 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
         match going.hear(line) {
             .Say(lines) => for l in lines { s.effects.push(.Send { id, text: l.clone() }) }
             .Done { session, refused } => {
+                let .Some(b) = board(t.seat.board)? else { return s.effects.push(.Close(id)) }
+                let open = unanswered(b, t.seat)?
+                if !open.is_empty() && !refused && !t.reminded {
+                    s.effects.push(.Send { id, text: going.tell(reminder(b, t.seat, open)) })
+                    t.reminded = true
+                    t.step = .Talking(going)
+                    return s.turns.push(move t)
+                }
                 s.handed(t.seat)?
-                let name = board_name(t.seat)?
                 // From now on the seat belongs to the conversation that the agent has begun.
                 if session != t.seat.session {
                     let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
                     let also = std.json.encode(known)
                     let _ = sql"UPDATE seats SET session = $session, also = $also WHERE id = ${t.seat.id}".exec()?
-                    s.notify(name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
+                    s.notify(b.name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
                 }
-                // It would refuse the same again, and nothing else could get through.
-                if refused { s.notify(name, "Your ${t.seat.name} refused to go on with what has arrived. Look at the board, because somebody may wait for an answer.") }
+                // It would do the same again, and nothing else could get through.
+                if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
+                if !open.is_empty() { s.notify(b.name, "Your ${t.seat.name} has not answered post ${numbers(open)}, and somebody waits for that.") }
                 return s.effects.push(.Close(id))
             }
             .Failed(why) => {

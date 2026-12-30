@@ -18,6 +18,8 @@ priv struct Line {
     failures: u64 = 0
     /// The post that is on its way. The server takes one after the other.
     sending: str = ""
+    /// Until when the server has to answer. It may be there and still have lost what it was told.
+    due: u64 = NEVER
 }
 
 /// Posts that a conversation is being given by a program.
@@ -27,6 +29,8 @@ priv struct Turn {
     step: Step
     /// What the program has put out.
     said: str = ""
+    /// Whether an agent in the background has heard already that it has not answered.
+    reminded: bool = false
 }
 priv enum Step {
     /// T3 says whether the thread waits for an answer. If it does not, it gets this.
@@ -104,6 +108,7 @@ priv const FIRST_PORT: u64 = 20000
 /// In milliseconds. For how long a tool waits for a server.
 priv const PATIENCE: u64 = 8000
 priv const MINUTE: u64 = 60000
+priv const NEVER: u64 = std.u64.MAX
 
 /// Milliseconds, for waiting.
 priv fn moment() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
@@ -204,6 +209,10 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
         if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
         if at == s.lines.len() { s.lines.push(Line { board: b.id.clone() }) }
+        if s.lines[at].due <= now {
+            s.effects.push(.Close(s.lines[at].id))
+            s.lost_line(at, "the server does not answer")
+        }
         if s.lines[at].id == 0 && s.lines[at].again <= now { s.connect(at, b) }
         if s.lines[at].ready {
             s.make_requests(at)
@@ -217,7 +226,7 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
 fn Service.patience(s: Service) -> u64 needs { std.sys.Clock } {
     // Once an hour is enough for what depends on the date.
     let next = moment() + 60 * MINUTE
-    for l in s.lines { if l.id == 0 { next = std.num.min(next, l.again) } }
+    for l in s.lines { next = std.num.min(next, if l.id == 0 { l.again } else { l.due }) }
     for w in s.waiters { next = std.num.min(next, w.until) }
     for r in s.rests { if r.until > moment() { next = std.num.min(next, r.until) } }
     std.u64.saturating_sub(next, moment()) + 1

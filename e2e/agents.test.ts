@@ -1,20 +1,23 @@
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
 import { Conversation, type Person, World, board, join, until } from './people.ts'
 
 /** An agent that speaks ACP. It writes down what it hears, and what the test wants it to be able to do. */
 const speaksAcp = (able: string, more = '') => `
+says() { printf '{"jsonrpc":"2.0","id":%s,%s}\\n' "$1" "$2"; }
 while read -r line; do
   printf '%s\\n' "$line" >> "$GOT"
+  id=\${line#*'"id":'}; id=\${id%%,*}
   case "$line" in
-    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":${able}}}';;
-    *'"method":"session/new"'*) id=\${line#*'"id":'}; echo '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"result":{"sessionId":"fresh"}}';;
+    *'"method":"initialize"'*) says "$id" '"result":{"protocolVersion":1,"agentCapabilities":${able}}';;
+    *'"method":"session/new"'*) says "$id" '"result":{"sessionId":"fresh"}';;
     *'"method":"session/resume"'*|*'"method":"session/load"'*)
-      [ -e "$HOME/forgotten" ] && echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Resource not found: saved"}}' || echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
-    *'"method":"session/prompt"'*) ${more}
-      echo '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"}]}}';;
-    *'"id":77'*) echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"'"$(cat "$HOME/ends" 2>/dev/null || echo end_turn)"'"}}';;
+      if [ -e "$HOME/forgotten" ]; then says "$id" '"error":{"code":-32002,"message":"Resource not found: saved"}'; else says "$id" '"result":{}'; fi;;
+    *'"method":"session/prompt"'*) prompt=$id; ${more}
+      says 77 '"method":"session/request_permission","params":{"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"}]}';;
+    *'"id":77'*) while [ -e "$HOME/works" ]; do sleep 0.05; done
+      says "$prompt" '"result":{"stopReason":"'"$(cat "$HOME/ends" 2>/dev/null || echo end_turn)"'"}';;
   esac
 done
 `
@@ -35,6 +38,7 @@ describe('agents', { concurrency: true }, () => {
 test('an agent goes on with its closed conversation, with the tools and without asking', async (t) => {
   const { world, sato, a, b } = await withCopilot('{"sessionCapabilities":{"resume":{}}}')
   t.after(() => world.end())
+  writeFileSync(`${sato.home}/works`, '')
   // As long as it may be open, nobody else writes to it.
   await b.use('post', { text: 'work for you' })
   await until('the owner hears of it', () => sato.log().includes('Posts wait for your copilot. Tell it to look at the board'))
@@ -51,6 +55,21 @@ test('an agent goes on with its closed conversation, with the tools and without 
   const working = await Conversation.open(sato, 'w', { app: 'copilot-cli', env: { SWARMPEER_SEAT: tools.env[0].value } })
   await working.use('post', { text: 'done', re: Number(/re (\d+)/.exec(all[2].params.prompt[0].text)![1]) })
   assert.match(await b.arrival(1), /from "Sato\/copilot"[^]*text: "done"/)
+  rmSync(`${sato.home}/works`)
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(heard(sato, 'copilot').length, all.length, 'it has answered, so nobody asks for that')
+})
+
+test('an agent in the background that ends without an answer hears of that once, and then its owner does', async (t) => {
+  const { world, sato, a, b } = await withCopilot('{"loadSession":true}')
+  t.after(() => world.end())
+  await a.close()
+  await b.use('post', { text: 'what?' })
+  await until('the owner hears of it', () => sato.log().includes('Your copilot has not answered post 3, and somebody waits for that.'), 12)
+  const [first, second, ...more] = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+  assert.match(first, /text: "what\?"\n\nYou work in the background here\. What you have started ends when you finish/)
+  assert.match(second, /You have not answered post 3 on the board "API"/)
+  assert.deepEqual(more, [])
 })
 
 test('an agent that cannot go on gets the latest posts in a new conversation', async (t) => {
@@ -88,8 +107,8 @@ test('a turn that was interrupted goes on, and the agent always hears that it ma
   await sato.off()
   await sato.on()
   const prompts = await until('the second turn', () => {
-    const all = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt')
-    return all.length === 2 && all.map((m) => m.params.prompt[0].text)
+    const all = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+    return all.length > 1 && all.slice(0, 2)
   }, 12)
   for (const prompt of prompts) assert.match(prompt, /If you have had one of these posts before[^]*text: "long work"/)
 })

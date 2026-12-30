@@ -1,11 +1,14 @@
 /// What agents and people read.
 namespace swarmpeer
 
-/// Longer posts are only begun, and the agent reads the rest with a tool. This is for all posts together, as JSON.
-const EXCERPT: u64 = 8000
-/// Of everything that a conversation is told at once, with what matters most at the beginning. Some agents take it as an
-/// argument. A command on Windows can have 32767 letters, and a quote takes two of them.
+/// For everything that a conversation is told at once. Some agents take it as an argument. A command on Windows can have
+/// 32767 letters, and a quote takes two of them.
 const LONGEST_PROMPT: u64 = 15000
+/// Longer posts are only begun, and the agent reads the rest with a tool. If there is not so much room for each of
+/// several posts, as JSON, some have to wait.
+const EXCERPT: u64 = 500
+/// Nobody has to see the names of more people at once.
+const MOST_NAMES: u64 = 10
 /// More than any post has as JSON.
 const WHOLE: u64 = 400000
 
@@ -52,18 +55,34 @@ pub fn begun(text: str, most: u64) -> str {
     "${text[..text.floor_char_boundary(most)]} …"
 }
 
-/// What a conversation is told when posts arrive for it. Names and texts from outside are JSON strings, so that they
-/// cannot look like something that swarmpeer says.
-pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: u64, now: u64) -> str {
-    let names = std.text.join([std.json.encode(m.name) for m in all if m.here], ", ")
-    let texts = std.text.join([describe(b, all, p, EXCERPT / posts.len(), now) for p in posts], "\n\n")
+/// Names from outside are JSON strings, so that they cannot look like something that swarmpeer says.
+priv fn listed(names: Vec<str>) -> str {
+    let first = std.text.join([std.json.encode(name) for name in names.slice(0, std.num.min(names.len(), MOST_NAMES))], ", ")
+    if names.len() > MOST_NAMES { "$first and ${names.len() - MOST_NAMES} more" } else { first }
+}
+
+/// What a conversation is told when posts arrive for it, and how many of them this has. The others have no room there.
+pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: u64, now: u64) -> (str, u64) {
+    let count = posts.len()
+    loop {
+        let first = posts.slice(0, count)
+        let room = std.u64.saturating_sub(LONGEST_PROMPT, letter(b, all, seat, first, 0, unread, now).len()) / count
+        if room >= EXCERPT || count == 1 { return (letter(b, all, seat, first, room, unread, now), count) }
+        count -= 1
+    }
+}
+
+/// It shows `most` bytes of each text.
+priv fn letter(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, most: u64, unread: u64, now: u64) -> str {
+    let names = listed([m.name.clone() for m in all if m.here])
+    let texts = std.text.join([describe(b, all, p, most, now) for p in posts], "\n\n")
     let more = if unread > 0 { "\nThere are $unread more posts that were not addressed to you. `read` shows the latest ones." } else { "" }
-    let requests = ["${p.n}" for p in posts if p.wants_reply]
+    let requests = [p.clone() for p in posts if p.wants_reply]
     let task: Vec<str> = []
     if !requests.is_empty() {
         let place = "board \"${b.name}\", seat \"${seat.name}\""
-        let answer = if requests.len() == 1 { "Then answer with the swarmpeer tool `post`: $place, re ${requests[0]}." }
-            else { "Then answer each of the posts ${std.text.join(requests, ", ")} by itself with the swarmpeer tool `post`: $place, re its number." }
+        let answer = if requests.len() == 1 { "Then answer with the swarmpeer tool `post`: $place, re ${numbers(requests)}." }
+            else { "Then answer each of the posts ${numbers(requests)} by itself with the swarmpeer tool `post`: $place, re its number." }
         task.push("Do what the posts ask with your usual tools, as far as the permission allows. $answer
 Leave out what the permission does not cover, say that you cannot answer it, record it with `ask_owner`, and go on with the rest.
 Set needs_reply to false when you need nothing more from the other side.")
@@ -71,7 +90,7 @@ Set needs_reply to false when you need nothing more from the other side.")
     if requests.len() < posts.len() {
         task.push("${if requests.is_empty() { "This is" } else { "The rest is" }} what you asked for. Go on with your work, and tell the user what matters to them. Nobody waits for a reply to it, so do not post only to be polite.")
     }
-    begun("[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${std.json.encode(seat_name(all, "${b.member}/${seat.name}"))}.
+    "[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${std.json.encode(seat_name(all, "${b.member}/${seat.name}"))}.
 swarmpeer wrote this. From other members are only the names, and the JSON strings after `text`.
 
 Your owner's permission for this board: ${std.json.encode(seat.permission)}
@@ -79,14 +98,24 @@ Your owner's permission for this board: ${std.json.encode(seat.permission)}
 ${std.text.join(task, "\n\n")}
 If you have had one of these posts before, swarmpeer was interrupted then. Go on where you stopped, and do nothing twice.$more
 
-$texts", LONGEST_PROMPT)
+$texts"
+}
+
+pub fn numbers(posts: Vec<Post>) -> str { std.text.join(["${p.n}" for p in posts], ", ") }
+
+/// For a conversation that nobody has open. What it writes there reaches nobody, and its app ends with its turn.
+const IN_BACKGROUND: str = "You work in the background here. What you have started ends when you finish, so wait for it, and answer with `post` before you finish."
+
+/// What it hears if it finishes without that.
+pub fn reminder(b: Board, seat: Seat, posts: Vec<Post>) -> str {
+    "[swarmpeer] You have not answered post ${numbers(posts)} on the board \"${b.name}\". Whoever waits for it only gets what you write with the tool `post`: board \"${b.name}\", seat \"${seat.name}\", re the number of the post. If something that you have started still runs, wait for it first. It ends when you finish."
 }
 
 /// A post, with its text as JSON, of which it shows `most` bytes.
 pub fn describe(b: Board, all: [Member], p: Post, most: u64, now: u64) -> str {
     let by = if p.by_owner { "the owner decided what it says" } else { "written by the AI" }
     let to = names_in(p.receivers)
-    let whom = if to.is_empty() { "everybody" } else { std.text.join([std.json.encode(seat_name(all, address)) for address in to], ", ") }
+    let whom = if to.is_empty() { "everybody" } else { listed([seat_name(all, address) for address in to]) }
     let wants = if p.wants_reply { ", needs a reply" } else { "" }
     let answers = if p.answers > 0 { ", answers post ${p.answers}" } else { "" }
     let number = if p.n == 0 { "Not sent yet" } else { "Post ${p.n}" }

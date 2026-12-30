@@ -16,7 +16,11 @@ pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock
     let started = try start_service(user, own_path, p)
     let failed = started is .Err(_)
     let told: Vec<str> = [outcome("The service", "runs, and starts with your login", started)]
-    for (app, done) in give_tools(user, own_path, true) { told.push(outcome(app, "has the tools", done)) }
+    // An app for which something went wrong begins again the next time. The others stay as the user has them by then.
+    let unfinished = p.file("unfinished.json")
+    let apps = give_tools(user, own_path, true, names_in(read_file(unfinished)? ?? ""))
+    save_file(unfinished, std.json.encode([app.clone() for (app, done) in apps if done is .Err(_)]), PRIVATE)?
+    for (app, done) in apps { told.push(outcome(app, "has the tools", done)) }
     told.push("Any other app: add an MCP server that runs `$own_path mcp`.\n\nApps that are open now find the tools once you open them again. Then tell your AI to create a swarmpeer board.")
     Reply { text: std.text.join(told, "\n"), failed }
 }
@@ -25,7 +29,7 @@ pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock
 pub fn uninstall(p: Profile, own_path: str) -> str needs { System } fails { Denied } {
     let user = user_folder()?
     let told: Vec<str> = [outcome("The service", "is gone", try stop_service(user, p))]
-    for (app, done) in give_tools(user, own_path, false) { told.push(outcome(app, "does not have the tools any more", done)) }
+    for (app, done) in give_tools(user, own_path, false, []) { told.push(outcome(app, "does not have the tools any more", done)) }
     told.push("Your boards are still in ${p.home}. The program is $own_path.")
     std.text.join(told, "\n")
 }
@@ -160,21 +164,19 @@ WantedBy=default.target
 // The tools. T3 uses the settings of the agents that run in it.
 
 /// `wanted` is false to take them away. Returns how it went for each app that is there.
-priv fn give_tools(user: str, own_path: str, wanted: bool) -> Vec<(str, Result<(), Denied>)> needs { System } {
+priv fn give_tools(user: str, own_path: str, wanted: bool, unfinished: Vec<str>) -> Vec<(str, Result<(), Denied>)> needs { System } {
     let all: Vec<(str, Result<(), Denied>)> = []
     let (claude, state) = if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
-    if is_there(claude) { all.push(("Claude Code", try for_claude(claude, state, own_path, wanted))) }
+    if is_there(claude) { all.push(("Claude Code", try for_claude(claude, state, own_path, wanted, unfinished.contains("Claude Code")))) }
     let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
     if is_there(codex) { all.push(("Codex", try for_codex("$codex/config.toml", own_path, wanted))) }
-    if is_there("$user/.gemini/config") { all.push(("Antigravity", try for_antigravity("$user/.gemini", own_path, wanted))) }
+    if is_there("$user/.gemini/config") { all.push(("Antigravity", try for_antigravity("$user/.gemini", own_path, wanted, unfinished.contains("Antigravity")))) }
     all
 }
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-/// Whether there is something to do. `entry` is what an app has for the tools at the moment, as JSON. If that starts this
-/// program, an update leaves everything as the user has it. So the entry has to be the last thing that changes, or a
-/// failure before it would never be made good.
+/// Whether there is something to do. `entry` is what an app has under this name at the moment, as JSON.
 priv fn has_to_change(entry: str, own_path: str, wanted: bool) -> bool fails { Denied } {
     if entry == "" || entry == "null" { return wanted }
     let started = text_of(std.json.Value.parse(entry) catch { _ => .Null }, ["command"])
@@ -182,16 +184,21 @@ priv fn has_to_change(entry: str, own_path: str, wanted: bool) -> bool fails { D
     // Installing takes the place of a swarmpeer that is somewhere else. Anything else is what the user has made.
     let program = std.path.file_name_in(std.path.host_flavor(), started) ?? ""
     if wanted && (program == NAME || program == "$NAME.exe") { return true }
-    fail Denied { why: "its entry `$NAME` does not start this program, so it stays" }
+    fail Denied { why: "it has something else called `$NAME`, which stays" }
 }
 
+// What an app has already stays as it is, because the user may have changed it. Otherwise it gets every part, also if
+// another one fails.
+
 /// Its own command changes its settings, because running conversations change them too.
-priv fn for_claude(folder: str, state: str, own_path: str, wanted: bool) needs { System } fails { Denied } {
-    if !has_to_change(in_json(read_file(state)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)? { return }
-    // Without these, it has the tools all the same, and asks before it uses them.
+priv fn for_claude(folder: str, state: str, own_path: str, wanted: bool, again: bool) needs { System } fails { Denied } {
+    let changes = has_to_change(in_json(read_file(state)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)?
+    if wanted && !changes && !again { return }
     let allowed = try allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)
-    let _ = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
-    if wanted { let _ = run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? }
+    if changes {
+        let _ = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
+        if wanted { let _ = run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? }
+    }
     allowed?
 }
 
@@ -213,31 +220,37 @@ priv fn replace_file(path: str, before: str, after: str) needs { std.sys.Fs } fa
     save_file(path, after, PRIVATE)?
 }
 
-priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+priv fn for_antigravity(folder: str, own_path: str, wanted: bool, again: bool) needs { std.sys.Fs } fails { Denied } {
     let (path, server) = ("$folder/config/mcp_config.json", "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}")
-    if !has_to_change(in_json(read_file(path)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)? { return }
-    let allowed: Result<(), Denied> = if is_there("$folder/antigravity-cli") { try allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted) } else { .Ok(()) }
-    if is_there("$folder/antigravity") {
-        let sidecar = "$folder/config/sidecars/$NAME"
+    let changes = has_to_change(in_json(read_file(path)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)?
+    if wanted && !changes && !again { return }
+    let parts: Vec<Result<(), Denied>> = []
+    if is_there("$folder/antigravity-cli") { parts.push(try allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)) }
+    if is_there("$folder/antigravity") { parts.push(try sidecar("$folder/config", own_path, wanted)) }
+    if changes { parts.push(try change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })) }
+    for part in parts { part.clone()? }
+}
+
+/// The Antigravity app runs a program beside it, which gets texts into its conversations.
+priv fn sidecar(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+    let (place, path) = ("$folder/sidecars/$NAME", "$folder/sidecars/$NAME/sidecar.json")
+    if has_to_change(read_file(path)? ?? "", own_path, wanted)? {
         if wanted {
-            make_folder(sidecar)?
-            save_file("$sidecar/sidecar.json", "{\n  \"display_name\": \"swarmpeer\",\n  \"description\": \"Brings posts of your boards into conversations.\",\n  \"command\": ${std.json.encode(own_path)},\n  \"args\": [\"sidecar\"]\n}\n", SHARED)?
+            make_folder(place)?
+            save_file(path, "{\n  \"display_name\": \"swarmpeer\",\n  \"description\": \"Brings posts of your boards into conversations.\",\n  \"command\": ${std.json.encode(own_path)},\n  \"args\": [\"sidecar\"]\n}\n", SHARED)?
         } else {
-            remove_file("$sidecar/sidecar.json")?
-            let _ = try std.sys.Fs.remove(sidecar)
+            remove_file(path)?
+            let _ = try std.sys.Fs.remove(place)
         }
-        change_json("$folder/config/config.json", ["sidecars", NAME], { _ => .Some(if wanted { "{\"enabled\":true}" } else { "" }) })?
     }
-    change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })?
-    allowed?
+    change_json("$folder/config.json", ["sidecars", NAME], { _ => .Some(if wanted { "{\"enabled\":true}" } else { "" }) })?
 }
 
 /// Add these rules to what an agent may do without asking, or take them away.
 priv fn allow(path: str, rules: Vec<str>, wanted: bool) needs { std.sys.Fs } fails { Denied } {
     change_json(path, ["permissions", "allow"], { before =>
         let all: Vec<str> = if before == "" { [] } else { std.json.decode(before) catch { _ => return .None } }
-        all.retain({ rule => !rules.contains(rule) })
-        if wanted { for rule in rules { all.push(rule.clone()) } }
+        if wanted { for rule in rules { if !all.contains(rule) { all.push(rule.clone()) } } } else { all.retain({ rule => !rules.contains(rule) }) }
         .Some(if all.is_empty() { "" } else { std.json.encode(all) })
     }) catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
 }

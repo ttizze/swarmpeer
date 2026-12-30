@@ -124,6 +124,6 @@ test "whatever others send, reading it fails at most" {
     }
 }
 priv fn client_that_hears(text: str) -> Heard {
-    let c = Acp.new("", "", "[]", "", "")
+    let c = client()
     c.hear(text)
 }

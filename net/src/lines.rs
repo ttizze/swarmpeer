@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::{Bytes, Incoming}, header, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant, SystemTime}};
+use std::{collections::{HashMap, HashSet}, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant, SystemTime}};
 use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}, time::{sleep_until, timeout}};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
@@ -67,6 +67,8 @@ pub struct Lines {
     /// The events, and the one that was asked for last.
     told: Mutex<(mpsc::UnboundedReceiver<Told>, Option<Vec<u8>>)>,
     open: Mutex<HashMap<u64, mpsc::Sender<String>>>,
+    /// The sockets to which something is being written.
+    busy: Arc<Mutex<HashSet<String>>>,
     calls: Arc<Mutex<Calls>>,
 }
 
@@ -113,7 +115,7 @@ impl Lines {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (queue, told) = mpsc::unbounded_channel();
         let teller = Teller { queue, room: Arc::new(Semaphore::new(ROOM)), runtime: runtime.handle().clone() };
-        Ok(Self { runtime, teller, told: Mutex::new((told, None)), open: Default::default(), calls: Default::default() })
+        Ok(Self { runtime, teller, told: Mutex::new((told, None)), open: Default::default(), busy: Default::default(), calls: Default::default() })
     }
 
     pub fn next(&self, patience: Duration) -> u64 {
@@ -161,15 +163,23 @@ impl Lines {
 
     /// Write to a socket on this computer. It ends like a program does.
     pub fn tell(&self, id: u64, path: String, text: String) {
-        let teller = self.teller.clone();
-        // Windows cannot interrupt this. If the app takes nothing, it goes on until the app ends, but nobody waits for it.
-        let writing = self.runtime.spawn_blocking(move || match entrance(&path) {
-            Ok(mut there) => there.write_all(text.as_bytes()).map_or_else(|e| (STOPPED, e.to_string()), |()| (0, String::new())),
-            Err(e) => (NOT_STARTED, e.to_string()),
+        let (teller, busy) = (self.teller.clone(), self.busy.clone());
+        let not_taken = || "the app does not take it".to_owned();
+        // Windows cannot interrupt this. If the app takes nothing, it goes on until the app ends. Nobody waits for that, but
+        // until then nothing else can be written there.
+        if !held(&busy).insert(path.clone()) {
+            return teller.tell_later(Event::Closed { id, code: NOT_STARTED, why: not_taken() });
+        }
+        let writing = self.runtime.spawn_blocking(move || {
+            let ended = match entrance(&path) {
+                Ok(mut there) => there.write_all(text.as_bytes()).map_or_else(|e| (STOPPED, e.to_string()), |()| (0, String::new())),
+                Err(e) => (NOT_STARTED, e.to_string()),
+            };
+            held(&busy).remove(&path);
+            ended
         });
         self.runtime.spawn(async move {
-            let ended = timeout(REACH, writing).await.ok().and_then(Result::ok);
-            let (code, why) = ended.unwrap_or_else(|| (STOPPED, "the app does not take it".into()));
+            let (code, why) = timeout(REACH, writing).await.ok().and_then(Result::ok).unwrap_or_else(|| (STOPPED, not_taken()));
             teller.tell(Event::Closed { id, code, why }).await;
         });
     }
@@ -489,7 +499,9 @@ pub fn ask(port: u16, text: &[u8], patience: Duration) -> io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn entrance(path: &str) -> io::Result<impl Write> {
-    std::os::unix::net::UnixStream::connect(path)
+    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    stream.set_write_timeout(Some(REACH))?;
+    Ok(stream)
 }
 
 #[cfg(windows)]
@@ -655,6 +667,12 @@ mod tests {
         lines.tell(3, path.clone(), "x".repeat(10_000_000));
         let _open = listener.accept().unwrap();
         assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 3, "code": 1001, "why": "the app does not take it" }));
+        // As long as that goes on, nothing else begins there. It does not go on for ever.
+        lines.tell(4, path.clone(), "more".into());
+        assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 4, "code": 1000, "why": "the app does not take it" }));
+        std::thread::sleep(REACH + Duration::from_millis(500));
+        lines.tell(5, path.clone(), "more".into());
+        assert_eq!(told(&lines)["Closed"]["code"], 0);
         std::fs::remove_file(path).unwrap();
     }
 
