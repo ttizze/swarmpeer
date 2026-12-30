@@ -36,6 +36,8 @@ priv struct Turn {
 priv enum Step {
     /// T3 says whether the thread waits for an answer. If it does not, it gets this.
     Looking { text: str }
+    /// Codex starts its own service, which goes on with conversations that no app has open. Then it gets this.
+    Starting { text: str }
     /// A command takes the text.
     Giving
     Talking { acp: Acp }

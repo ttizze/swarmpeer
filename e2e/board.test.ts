@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync } from 'node:fs'
+import { chmodSync, constants, copyFileSync, mkdirSync, renameSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { describe, test } from 'node:test'
 import { Conversation, World, board, codeIn, join, until } from './people.ts'
@@ -235,7 +235,23 @@ test('an app that does not tell the conversation has its agent find out', async 
   await join(a, tanaka, b)
   await b.use('post', { text: 'for Codex' })
   const got = await until('Codex has it', () => sato.got('codex').includes('for Codex') && sato.got('codex'))
-  assert.ok(got.startsWith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'))
+  // Only its own service goes on with a conversation that no app has open.
+  assert.ok(got.startsWith('app-server\ndaemon\nstart\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'), got)
+})
+
+test('an agent that is a part of an app is found there', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  sato.agent('codex', 'printf "%s\\n" "$@" >> "$GOT"\n')
+  mkdirSync(`${sato.home}/app`)
+  renameSync(`${sato.home}/bin/codex`, `${sato.home}/app/codex`)
+  copyFileSync(process.execPath, `${sato.home}/app/node`, constants.COPYFILE_FICLONE)
+  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client', starter: `${sato.home}/app/node` }), await Conversation.open(tanaka, 'b')]
+  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await join(a, tanaka, b)
+  await b.use('post', { text: 'for the app' })
+  await until('the app has it', () => sato.got('codex').includes('for the app'))
 })
 
 test('a thread of T3 that waits for an answer is left alone', async (t) => {

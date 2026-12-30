@@ -37,7 +37,7 @@ priv enum Args {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, NetSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.Threads.Live, NetSys } {
         let args = cli.try_parse_env_as<Args>("swarmpeer", "swarmpeer $VERSION") catch { usage => return cli.report(usage) }
         run(args) catch { Denied { why } => {
             std.sys.Stdio.eprintln("Error: $why")
@@ -46,9 +46,9 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Denied } {
+priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Denied } {
     // A sandbox may allow nothing but this.
-    if args is .Whoami { return show(Reply { text: Identity.of_command().write(), failed: false }) }
+    if args is .Whoami { return show(Reply { text: Identity.of_command()?.write(), failed: false }) }
     let p = Profile.open()?
     let own_path = std.sys.Process.self_path() ?? "swarmpeer"
     match args {

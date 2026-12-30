@@ -252,6 +252,21 @@ test "an agent only takes away what waits for a seat if that is certainly its ow
     }
 }
 
+test "an open app tells where the programs of its conversations are, and no other app does" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        for (agent, id) in [(CODEX, "1"), (CODEX, "2"), (CLAUDE, "3")] {
+            let _ = s.take_seat("b", Newcomer { identity: Identity { known: [Conversation { agent: agent.clone(), id: id.clone() }], folder: "/" }, ..someone(id) })?
+        }
+        // The app has moved with an update. It does not say which conversation is open.
+        let app = Caller { app: "codex-mcp-client", path: "/new" }
+        for c in [app.clone(), Caller { app: "some-app", path: "/other" }, Caller { seat: "one that the service has started", path: "/other", ..app.clone() }, Caller { path: "", ..app.clone() }] { s.is_active(c)? }
+        assert [seat.path.clone() for seat in seats("b")?] == ["/new", "/new", ""]
+        s.is_active(Caller { path: "/its own", identity: someone("3").identity, ..app.clone() })?
+        assert [seat.path.clone() for seat in seats("b")?] == ["/new", "/new", "/its own"]
+    }
+}
+
 test "what a tool wants from one board happens there or nowhere" {
     for (name, given) in [("invite", "{\"board\":\"API\"}"), ("remove_member", "{\"board\":\"API\",\"name\":\"Tanaka\"}")] {
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {

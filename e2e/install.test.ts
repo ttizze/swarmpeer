@@ -84,7 +84,8 @@ esac\n`)
   assert.equal(sato.runProgram(program, 'uninstall').status, 0)
   assert.match(sato.run('status').text, /is not running\. Start it with: swarmpeer install/)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
-  assert.deepEqual(JSON.parse(text('.claude/settings.json')), JSON.parse(settings['.claude/settings.json']!))
+  // Nothing of ours stays, also no empty place for it. Of a file that was empty or not there, only a file is left.
+  for (const [path, before] of Object.entries({ ...settings, '.gemini/config/mcp_config.json': '{}', '.gemini/antigravity-cli/settings.json': '{}' })) if (path.endsWith('.json')) assert.deepEqual(JSON.parse(text(path)), JSON.parse(before), path)
   assert.ok(!existsSync(at('.gemini/config/sidecars/swarmpeer')))
   assert.ok(existsSync(`${sato.env.SWARMPEER_HOME}/boards.db`), 'what swarmpeer remembers stays')
 

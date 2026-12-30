@@ -9,8 +9,9 @@ test "a JSON file keeps everything else, as it was written" {
     assert in_json(before, at)? == "" && in_json(after, at)? == "{\"command\":\"s\"}"
     // Taking it away brings the old one back.
     assert std.json.Value.parse(with_json(after, at, "")?)?.encode() == before
-    assert std.json.Value.parse(with_json("", ["permissions", "allow"], "[1]")?)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
-    assert with_json("{}", ["permissions", "allow"], "")? == "{}\n"
+    let rules = with_json("", ["permissions", "allow"], "[1]")?
+    assert std.json.Value.parse(rules)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
+    for doc in [rules, "{}", ""] { assert with_json(doc, ["permissions", "allow"], "")? == "{}\n" }
 }
 
 test "an update leaves alone what the user has, and uninstalling only takes away what is ours" {

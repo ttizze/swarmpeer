@@ -84,6 +84,8 @@ export class Person {
     mkdirSync(`${this.home}/.t3/bin`, { recursive: true })
     mkdirSync(`${this.home}/data`, { mode: 0o700 })
     writeFileSync(`${this.home}/data/settings.json`, JSON.stringify({ name, server: `ws://127.0.0.1:${world.port}`, token: '', notifications: false }))
+    // The real one comes with Node.js, which starts swarmpeer here. It would load something from the internet.
+    this.agent('npx', 'exit 1')
     // On Linux, a browser only opens where there is a screen.
     this.env = { HOME: this.home, PATH: `${this.home}/bin:/usr/bin:/bin`, SWARMPEER_HOME: `${this.home}/data`, DISPLAY: ':0' }
   }
@@ -141,7 +143,7 @@ export class Conversation {
   private readonly app: string
   readonly owner: string
 
-  private constructor(person: Person, id: string, app: string, env: Record<string, string>) {
+  private constructor(person: Person, id: string, app: string, env: Record<string, string>, starter?: string) {
     this.app = app
     this.owner = person.name
     const path = `${person.home}/${id}.sock`
@@ -159,15 +161,18 @@ export class Conversation {
       }).listen(path)
       this.entrance.unref()
     }
-    this.mcp = person.world.start(program, ['mcp'], { env: { ...person.env, ...env }, cwd: person.home, stdio: ['pipe', 'pipe', 'inherit'] })
+    const script = 'require("node:child_process").spawn(process.argv[1], ["mcp"], { stdio: "inherit" })'
+    const [command, args] = starter ? [starter, ['-e', script, program]] : [program, ['mcp']]
+    this.mcp = person.world.start(command, args, { env: { ...person.env, ...env }, cwd: person.home, stdio: ['pipe', 'pipe', 'inherit'] })
     createInterface({ input: this.mcp.stdout! }).on('line', (l) => { const m = JSON.parse(l); this.answers.get(m.id)?.(m) })
     // Whoever still waits for an answer hears that there will be none.
     this.mcp.stdin!.on('error', () => {})
     this.mcp.on('exit', () => { for (const done of this.answers.values()) done(CLOSED) })
   }
 
-  static async open(person: Person, id: string, { app = 'claude-code', env = {} } = {}) {
-    const c = new Conversation(person, id, app, env)
+  /** `starter` is a copy of Node.js, if it matters where the program is that starts swarmpeer. */
+  static async open(person: Person, id: string, { app = 'claude-code', env = {}, starter }: { app?: string; env?: Record<string, string>; starter?: string } = {}) {
+    const c = new Conversation(person, id, app, env, starter)
     // Claude Code speaks the protocol that knows no beginning. The others begin with one.
     if (app === 'claude-code') await c.call('server/discover', {})
     else {

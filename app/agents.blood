@@ -78,7 +78,7 @@ priv fn agents() -> Vec<Agent> {
 
 /// Find out in which conversation a command runs. Agents tell this to their commands, but mostly not to MCP
 /// servers.
-pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Denied } {
     let inner: Vec<Conversation> = []
     for a in agents() {
         if a.name == T3 || a.name == CLAUDE { continue }
@@ -90,7 +90,9 @@ pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs
     }
     let t3 = std.sys.Env.var_non_empty(T3_THREAD)
     if t3 is .Some(_) && inner.any({ c => c.agent == CODEX }) && in_service_of_codex() { t3 = .None }
-    Identity { known: conversation_of(t3, inner, std.sys.Env.var_non_empty(CLAUDE_SESSION)), folder: std.sys.Fs.resolve(".") ?? "" }
+    // To resolve "." would mean to look at all folders above it, which Codex's sandbox for Windows does not allow.
+    let folder = std.sys.cwd() ?? fail Denied { why: "the system does not tell in which folder this runs" }
+    Identity { known: conversation_of(t3, inner, std.sys.Env.var_non_empty(CLAUDE_SESSION)), folder }
 }
 
 /// Which conversation the variables of a command mean. All of them may come from an agent that started this
@@ -169,20 +171,30 @@ priv fn valid_conversation(c: Conversation) -> bool {
 
 /// Who started an MCP server. Only Claude Code starts one for each conversation. The others share theirs, so
 /// what the environment says may belong to another one.
-pub fn Caller.of_server(app: str) -> Caller needs { std.sys.Env, std.sys.Fs } {
+pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys.FsSys } {
     let (session, socket) = (std.sys.Env.var_non_empty(CLAUDE_SESSION), variable(CLAUDE_SOCKET))
     let complete = app == "claude-code" && session is .Some(_)
     Caller {
         identity: Identity {
             known: if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
-            folder: std.sys.Fs.resolve(".") ?? ""
+            folder: std.sys.cwd() ?? ""
         }
-        complete, app: app.clone(), path: variable("PATH"), seat: variable(SEAT_NAME)
+        complete, app: app.clone(), path: places_of_programs(), seat: variable(SEAT_NAME)
         entrance: if complete && socket != "" { .Socket { path: socket, token: variable(CLAUDE_TOKEN) } } else { .Closed }
     }
 }
 
 priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+/// Where an app finds programs. An agent that is a part of an app may be nowhere else, but it is what has started this
+/// program.
+priv fn places_of_programs() -> str needs { NetSys, std.sys.Env } {
+    let room = std.Vec.filled<u8>(100000, 0)
+    let length = NetSys.starter(mut room)
+    let flavor = std.path.host_flavor()
+    let folder = std.path.parent_in(flavor, std.text.from_utf8_lossy(room.view_of()[0..length])) ?? ""
+    std.text.join([place.clone() for place in [variable("PATH"), folder] if place != ""], if flavor is .Windows { ";" } else { ":" })
+}
 
 /// Runs beside the Antigravity app, which gives its programs a way to its conversations.
 pub fn Caller.of_sidecar() -> Caller needs { std.sys.Env } {
@@ -228,10 +240,11 @@ priv fn may_have_open(c: Caller, seat: Seat, own: Conversation) -> bool {
     c.identity.folder == seat.folder && may_run(c.app, seat.agent)
 }
 
-/// Whether an app can be the one of an agent, by the name that it gives itself.
-pub fn may_run(app: str, agent: str) -> bool {
-    agent.starts_with((agents().find({ a => app.contains(a.name) }) ?? return true).name)
-}
+/// Whether an app can be the one of an agent.
+pub fn may_run(app: str, agent: str) -> bool { agent.starts_with(agent_of(app) ?? return true) }
+
+/// What the name that an app gives itself says about its agent. The names of its seats begin with this.
+pub fn agent_of(app: str) -> Option<str> { if agents().find({ a => app.contains(a.name) }) is .Some(a) { .Some(a.name.clone()) } else { .None } }
 
 /// A program for a seat's conversation. It has to know nothing about the one in which the service was started.
 priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u64) -> Program {
@@ -252,6 +265,14 @@ pub fn pending_requests(shown: str) -> Option<u64> {
 }
 
 pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }
+
+/// This does nothing if it runs already. After a restart of the computer it does not, until somebody opens Codex. The first
+/// time, Codex installs it.
+pub fn start_service_of_codex(seat: Seat) -> Program { program_for(seat, ["codex", "app-server", "daemon", "start"], .Some(""), 180) }
+
+/// Whether Codex keeps a text until somebody opens the conversation, by what the command below complains about. An app that
+/// has it open is an active writer, and takes the text itself.
+pub fn is_kept_by_codex(complaint: str) -> bool { complaint.contains("could not resume thread") && !complaint.contains("active writer") }
 
 pub fn queue_for_codex(seat: Seat, text: str) -> Program { program_for(seat, ["codex", "queue", "--thread", seat.session.clone(), "--resume", "--message", text.clone()], .Some(""), 180) }
 

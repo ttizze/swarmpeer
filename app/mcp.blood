@@ -17,7 +17,7 @@ priv const LONGEST_CALL: u64 = 1048576
 priv const ANSWER: u64 = 20000
 
 /// Serve one app on stdin and stdout until it ends.
-pub fn serve_mcp(p: Profile) needs { NetSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } fails { Denied } {
+pub fn serve_mcp(p: Profile) needs { NetSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Threads } fails { Denied } {
     let lines = std.io.StdinLineReader.new(.{ max_line_bytes: LONGEST_CALL })
     let .Some(first) = lines.next_line_bytes() catch { _ => .None } else { return }
     let caller = Caller.of_server(app_of(first))

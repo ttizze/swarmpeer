@@ -131,6 +131,27 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   assert.equal(sato.log().split('did not reach your codex').length, 2, 'the owner hears of it once')
 })
 
+test('the owner hears of what Codex keeps until somebody opens the conversation', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  // The real one says it like this, and calls it a success. Its service does not start here.
+  const keepsBecause = (why: string) => sato.agent('codex', `[ "$1" = queue ] || exit 1
+echo "Warning: message was queued, but could not resume thread thread-1: ${why}" >&2
+printf "%s\\n" "$@" >> "$GOT"\n`)
+  keepsBecause('thread/resume failed: thread thread-1 already has an active writer (code -32600)')
+  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await join(a, tanaka, b)
+  await b.use('post', { text: 'one' })
+  await until('the app that has it open takes this', () => sato.got('codex').includes('"one"'))
+  keepsBecause('start a local daemon or specify a server with --remote')
+  await b.use('post', { text: 'two' })
+  await until('the owner hears of it', () => sato.log().includes('Posts wait for your codex. Open its conversation in Codex, and it goes on by itself.'))
+  assert.ok(sato.got('codex').includes('"two"'))
+  assert.equal(sato.log().split('Posts wait for your codex').length, 2, 'only of that')
+})
+
 test('a conversation of the Antigravity app gets posts through the program that runs beside the app', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())

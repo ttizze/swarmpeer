@@ -71,7 +71,8 @@ code = re.search(r'swarmpeer://\S+', a.use('invite')).group()
 b.use('join', code=code, permission='x', conversation=whob)
 until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))
 print(b.use('post', text='いつ公開？\n"引用" %PATH%', seat='t3'))
-got = until('Codex has it', lambda: '=====' in read(sato.home + '/got') and read(sato.home + '/got'))
+service, got = until('Codex has it', lambda: read(sato.home + '/got').count('=====') == 2 and read(sato.home + '/got').split('=====\n')[:2])
+assert service == win(sato.home + '/bin/' + CODEX) + '\napp-server\ndaemon\nstart\n', service
 assert got.startswith(win(sato.home + '/bin/' + CODEX) + '\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
 print('Codex got it, with all of its lines')
 print(a.use('post', text='金曜です', seat='codex', re=int(re.search(r're (\d+)', got).group(1))))

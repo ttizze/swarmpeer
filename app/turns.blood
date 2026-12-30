@@ -51,7 +51,7 @@ fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, te
     let id = s.number()
     let (effect, step): (Effect, Step) = match way {
         .T3 => (.Run { id, program: look_at_thread(t3(), seat) }, .Looking(text.clone()))
-        .Codex => (.Run { id, program: queue_for_codex(seat, text) }, .Giving)
+        .Codex => (.Run { id, program: start_service_of_codex(seat) }, .Starting(text.clone()))
         .Antigravity(env) => (.Run { id, program: send_to_antigravity(env, seat, text) }, .Giving)
         .Socket { path, token } => (.Tell { id, path: path.clone(), text: socket_lines(token, text) }, .Giving)
         .Acp(program) => {
@@ -167,12 +167,25 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
                 .Some(_) => return s.put_back(t.seat, MINUTE / 2)?
                 .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer", false)?
             }
-            let id = s.start(send_to_thread(t3(), t.seat, text))
-            s.turns.push(Turn { id, step: .Giving, ..t.clone() })
+            s.give(t, send_to_thread(t3(), t.seat, text))
         }
-        .Giving => if code == 0 { s.handed(t.seat)? } else { s.failed(t.seat, why, code == STOPPED)? }
+        // If it has not started, an app may still have the conversation open.
+        .Starting(text) => s.give(t, queue_for_codex(t.seat, text))
+        .Giving => {
+            if code != 0 { return s.failed(t.seat, why, code == STOPPED)? }
+            s.handed(t.seat)?
+            if t.seat.agent == CODEX && is_kept_by_codex(complaint) && board(t.seat.board)? is .Some(b) {
+                s.notify(b.name, "Posts wait for your ${t.seat.name}. Open its conversation in Codex, and it goes on by itself.")
+            }
+        }
         .Talking(acp) => s.broke_off(t, acp, why)?
     }
+}
+
+/// Now a command gives the conversation its text.
+fn Service.give(mut s: Service, t: Turn, move program: Program) {
+    let id = s.start(move program)
+    s.turns.push(Turn { id, step: .Giving, ..t.clone() })
 }
 
 /// An agent in the background could not go on.
