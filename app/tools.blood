@@ -426,7 +426,7 @@ fn Service.has_read(mut s: Service, seat: Seat, posts: Vec<Post>, caller: Caller
     if taken > 0 && waiting_for(seat, 1)?.is_empty() { s.forget_trouble(seat) }
 }
 
-/// More posts that wait are not counted.
+/// More unsent posts are not counted.
 priv const MANY: u64 = 1000
 
 /// All boards, with their members and what waits.
@@ -442,7 +442,7 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
         }
         for seat in seats(b.id)? {
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
-            let waiting = waiting_for(seat, MANY)?.len()
+            let waiting = count_waiting(seat)?
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }
             for q in open_questions(seat)? { lines.push("  Your ${seat.name} waits for the user's answer to question ${q.n}: ${q.text}") }
         }

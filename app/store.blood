@@ -228,11 +228,11 @@ pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, home, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.home}, ${s.path}, ${s.permission}, ${s.most})".exec()?
 }
 
-/// What is meant for it, and what it has asked, waits for the same conversation to come back. Returns whether it had something
-/// that it has not answered.
-pub fn remove_seat(s: Seat) -> bool needs { sql.Db } fails { sql.Error } {
+/// What is meant for it, and what it has asked, waits for the same conversation to come back.
+pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE seats SET gone = 1 WHERE id = ${s.id}".exec()?
-    sql"UPDATE handovers SET stage = 'waiting' WHERE seat = ${s.id} AND stage IN ('handing', 'given', 'unsure')".exec()? > 0
+    let _ = move_handovers(s, "handing", "waiting")?
+    settle(s, false)?
 }
 
 // Posts.
@@ -297,8 +297,10 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
 }
 
 // What has to get into conversations. `stage` is one of these: `waiting`, `handing` while it is on its way or an agent in the
-// background works on it, `given` while an open conversation has it and still has to answer, `unsure` once that may have been
-// closed, and `handed`, which is the end.
+// background works on it, `given` while an open conversation has it and still has to answer, or has it in a queue, `unsure`
+// once that may have been closed, and `handed`, which is the end.
+
+pub fn count_waiting(s: Seat) -> u64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM handovers WHERE seat = ${s.id} AND stage = 'waiting'".scalar<u64>()? }
 
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
@@ -313,6 +315,14 @@ pub fn unanswered(b: Board, s: Seat) -> Vec<Post> needs { sql.Db } fails { sql.E
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO handovers(seat, post, stage) VALUES(${s.id}, $post, $stage) ON CONFLICT(seat, post) DO UPDATE SET stage = excluded.stage".exec()?
 }
+
+/// Now it is known whether the conversation of a seat is open. If so, it goes on with what it has. If not, it has to get again
+/// what it has not answered.
+pub fn settle(s: Seat, is_open: bool) needs { sql.Db } fails { sql.Error } {
+    let stage = if is_open { "given" } else { "waiting" }
+    let _ = sql"UPDATE handovers SET stage = CASE WHEN post IN (SELECT id FROM posts WHERE board = ${s.board} AND wants_reply) THEN $stage ELSE 'handed' END WHERE seat = ${s.id} AND (stage = 'unsure' OR (stage = 'given' AND NOT $is_open))".exec()?
+}
+pub fn is_unsure(s: Seat) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM handovers WHERE seat = ${s.id} AND stage = 'unsure'".scalar<u64>()? > 0 }
 
 /// The same for everything of a seat that is at one stage. Returns whether there was something.
 pub fn move_handovers(s: Seat, from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {

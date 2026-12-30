@@ -9,20 +9,16 @@ pub struct Client {
     priv folder: str
     /// The tools of swarmpeer, as the protocol wants them.
     priv tools: str
-    /// What marks its texts in Codex's queue. Every seat has its own.
-    priv mark: str
     /// Whether this is not the saved conversation, because the agent does not have that one any more.
     priv is_new: bool = false
     priv place: Place = .Unknown
-    /// The turn of Codex that works on the text.
-    priv turn: str = ""
-    /// Whether Codex works on something here, and how often it did not when somebody looked since then.
+    /// Whether something was in the queue before the conversation was opened here. Codex goes on with that first.
+    priv has_left: bool = false
+    /// Whether Codex works on something here, and how often it did not when somebody looked, one after the other.
     priv is_busy: bool = false
     priv idle: u64 = 0
-    /// Whether nothing more is given here.
-    priv is_leaving: bool = false
-    /// How many texts it has taken back from the queue. Nobody had begun with them.
-    priv unused: u64 = 0
+    /// The turn of Codex that works on the text.
+    priv turn: str = ""
     /// The last request, and its number.
     priv method: str = ""
     priv last: u64 = 0
@@ -36,8 +32,10 @@ priv enum Place { Unknown, Here, Elsewhere }
 @derive(Eq, Show)
 pub enum Heard {
     Say { lines: Vec<str> }
-    /// The conversation can be told something now.
-    Open { unused: u64 }
+    /// It takes a while until the conversation can be told something. `look` finds out how it goes on.
+    Later
+    /// It can be told something now.
+    Open
     /// The app that has the conversation open has the text in its queue.
     Queued
     /// The agent has finished its turn in this conversation. Maybe it `refused` to do anything.
@@ -45,19 +43,15 @@ pub enum Heard {
     /// It does not take the text, in its own words.
     Rejected { why: str }
     Failed { why: str }
-    /// Nothing more goes on here. As long as something does, `look` finds out how it goes on.
-    Left
-    Later
 }
 
-pub fn Client.new(protocol: Protocol, seat: str, session: str, folder: str, tools: str) -> Client {
-    Client { protocol, session: session.clone(), folder: folder.clone(), tools: tools.clone(), mark: "swarmpeer $seat " }
+pub fn Client.new(protocol: Protocol, session: str, folder: str, tools: str) -> Client {
+    Client { protocol, session: session.clone(), folder: folder.clone(), tools: tools.clone() }
 }
 
 /// Whether nobody sees what the agent does. A new conversation knows nothing of the old one, too.
 pub fn Client.is_in_background(c: Client) -> bool { c.place == .Here }
 pub fn Client.is_new(c: Client) -> bool { c.is_new }
-pub fn Client.is_leaving(c: Client) -> bool { c.is_leaving }
 
 pub fn Client.greet(mut c: Client) -> str {
     let own = "\"clientInfo\":{\"name\":\"swarmpeer\",\"version\":\"$VERSION\"}"
@@ -66,19 +60,6 @@ pub fn Client.greet(mut c: Client) -> str {
         // The queue is a part of that, and to open a conversation without its whole history.
         .Codex => "{\"capabilities\":{\"experimentalApi\":true},$own}"
     })
-}
-
-/// Only take back what still waits in Codex's queue.
-pub fn Client.clean(mut c: Client) -> str {
-    c.is_leaving = true
-    c.greet()
-}
-
-/// Nothing more is given here. If there is something to say, the program must not end before `Left`: when Codex opens a
-/// conversation, it also goes on with what the user has left in the queue.
-pub fn Client.leave(mut c: Client) -> Option<str> {
-    c.is_leaving = true
-    if c.protocol == .Codex && c.place == .Here { .Some(c.look()) } else { .None }
 }
 
 priv fn Client.request(mut c: Client, method: str, params: str) -> str {
@@ -107,9 +88,8 @@ pub fn Client.hear(mut c: Client, line: str) -> Heard {
     if m.get_view("error") is .Some(error) && !error.is_null() { return c.hear_error(m) }
     match c.method {
         "initialize" => {
-            if c.is_leaving { return .Say { lines: [c.look()] } }
-            let method = if c.protocol == .Codex { "thread/resume" }
-                else if value_at(m, ["result", "agentCapabilities", "sessionCapabilities", "resume"]) is .Some(can) && !can.is_null() { "session/resume" }
+            if c.protocol == .Codex { return .Say { lines: [c.look()] } }
+            let method = if value_at(m, ["result", "agentCapabilities", "sessionCapabilities", "resume"]) is .Some(can) && !can.is_null() { "session/resume" }
                 else if value_at(m, ["result", "agentCapabilities", "loadSession"]) is .Some(can) && can.as_bool() == .Some(true) { "session/load" }
                 else { c.method_for_new() }
             .Say { lines: [c.open(method)] }
@@ -125,49 +105,46 @@ pub fn Client.hear(mut c: Client, line: str) -> Heard {
         }
         "thread/queue/add" => .Queued
         "thread/queue/list" => c.hear_queue(m)
-        "thread/queue/delete" => {
-            if value_at(m, ["result", "deleted"]) is .Some(was_there) && was_there.as_bool() == .Some(true) { c.unused += 1 }
-            .Say { lines: [c.look()] }
-        }
+        "thread/queue/start" => .Later
         // The conversation is open here now.
         _ => {
             c.place = .Here
             if c.is_new { c.session = if c.protocol == .Codex { text_of(m, ["result", "thread", "id"]) } else { text_of(m, ["result", "sessionId"]) } }
-            if c.protocol == .Codex { .Say { lines: [c.look()] } } else { .Open { unused: 0 } }
+            if !c.has_left { return .Open }
+            // Codex goes on with its queue by itself, but not after the user has stopped the last turn.
+            .Say { lines: [c.request("thread/queue/start", "{\"threadId\":${std.json.encode(c.session)}}")] }
         }
     }
 }
 
 /// What is in Codex's queue.
 priv fn Client.hear_queue(mut c: Client, m: std.json.Value) -> Heard {
-    let (count, own) = (0u64, "")
-    if value_at(m, ["result", "data"]) is .Some(all) {
-        count = all.len()
-        for i in 0..count { if all.at_view(i) is .Some(one) && text_of(one, ["clientUserMessageId"]).starts_with(c.mark) { own = text_of(one, ["id"]) } }
+    if c.place == .Unknown {
+        c.has_left = value_at(m, ["result", "data"]) is .Some(all) && all.len() > 0
+        return .Say { lines: [c.open("thread/resume")] }
     }
-    // Whatever an app has left there of this seat is given again now, or not any more.
-    if own != "" { return .Say { lines: [c.request("thread/queue/delete", "{\"threadId\":${std.json.encode(c.session)},\"queuedSubmissionId\":${std.json.encode(own)}}")] } }
-    if !c.is_leaving { return .Open { unused: c.unused } }
-    // Codex begins with the rest as soon as it has nothing else to do. Only if the user has stopped the last turn, it does not.
-    if !c.is_busy { c.idle += 1 }
-    if c.place != .Here || (!c.is_busy && (count == 0 || c.idle > 1)) { .Left } else { .Later }
+    // Codex takes a text out before it tells that it works on it, and between two of them it does nothing for a moment.
+    c.idle = if c.is_busy { 0 } else { c.idle + 1 }
+    if c.idle > 1 { .Open } else { .Later }
 }
 
 priv fn Client.hear_error(mut c: Client, m: std.json.Value) -> Heard {
     let why = text_of(m, ["error", "message"])
     if c.method == "thread/resume" && why.contains("already has an active writer") {
         c.place = .Elsewhere
-        return .Open { unused: 0 }
+        return .Open
     }
     // Apps do not keep conversations for ever.
     let is_gone = match c.protocol {
         .Acp => value_at(m, ["error", "code"]) is .Some(code) && code.encode() == NOT_FOUND
         .Codex => why.contains("no rollout found")
     }
-    if is_gone && c.place == .Unknown && !c.is_new && !c.is_leaving { return .Say { lines: [c.open(c.method_for_new())] } }
+    if is_gone && c.place == .Unknown && !c.is_new { return .Say { lines: [c.open(c.method_for_new())] } }
     match c.method {
         // An older Codex has no queue, so there is nothing in it.
         "thread/queue/list" => c.hear_queue(m)
+        // It works on something already, or it cannot.
+        "thread/queue/start" => .Later
         "thread/queue/add" | "turn/start" => .Rejected { why }
         _ => .Failed { why }
     }
@@ -179,10 +156,7 @@ priv const NOT_FOUND: str = "-32002"
 priv fn Client.hear_news(mut c: Client, m: std.json.Value) -> Heard {
     let (method, turn) = (text_of(m, ["method"]), text_of(m, ["params", "turn", "id"]))
     // An agent may have others that work for it, in conversations of their own.
-    if text_of(m, ["params", "threadId"]) == c.session && (method == "turn/started" || method == "turn/completed") {
-        c.is_busy = method == "turn/started"
-        c.idle = 0
-    }
+    if text_of(m, ["params", "threadId"]) == c.session && (method == "turn/started" || method == "turn/completed") { c.is_busy = method == "turn/started" }
     if method != "turn/completed" || turn == "" || turn != c.turn { return .Say { lines: [] } }
     c.turn = ""
     let status = text_of(m, ["params", "turn", "status"])
@@ -196,8 +170,7 @@ pub fn Client.tell(mut c: Client, text: str, id: str) -> str {
     let (session, parts) = (std.json.encode(c.session), "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")
     if c.protocol == .Acp { return c.request("session/prompt", "{\"sessionId\":$session,\"prompt\":$parts}") }
     if c.place == .Here { return c.request("turn/start", "{\"threadId\":$session,\"input\":$parts}") }
-    let name = std.json.encode("${c.mark}$id")
-    c.request("thread/queue/add", "{\"threadId\":$session,\"input\":$parts,\"clientUserMessageId\":$name}")
+    c.request("thread/queue/add", "{\"threadId\":$session,\"input\":$parts,\"clientUserMessageId\":${std.json.encode("swarmpeer $id")}}")
 }
 
 /// Find out what is in the queue.

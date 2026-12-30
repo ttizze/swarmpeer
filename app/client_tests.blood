@@ -3,7 +3,7 @@ namespace swarmpeer
 
 /// It has said hello already.
 priv fn client(protocol: Protocol) -> Client {
-    let c = Client.new(protocol, "seat", "saved", "/a \"b\"", "[\"tools\"]")
+    let c = Client.new(protocol, "saved", "/a \"b\"", "[\"tools\"]")
     let _ = c.greet()
     c
 }
@@ -18,8 +18,8 @@ priv fn answers_with(mut c: Client, answer: str) -> Heard { c.hear("{\"id\":${c.
 priv fn opened(protocol: Protocol) -> Client {
     let c = client(protocol)
     let _ = answers_with(mut c, "\"result\":{\"agentCapabilities\":{\"loadSession\":true}}")
-    let _ = answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}")
     if protocol == .Codex { let _ = shows(mut c, []) }
+    let _ = answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}")
     c
 }
 /// Codex puts out news about a turn.
@@ -38,7 +38,7 @@ test "it goes on with the saved conversation, without its history if the agent c
         assert at(open, ["params", "sessionId"]) == "\"saved\"" && at(open, ["params", "cwd"]) == std.json.encode("/a \"b\"")
         // The agent may tell the history now, and print what is no JSON.
         assert c.hear("{\"method\":\"session/update\",\"params\":{}}") == .Say([]) && c.hear("Loading…") == .Say([])
-        assert c.hear("{\"id\":2,\"result\":{}}") == .Open { unused: 0 } && !c.is_new()
+        assert c.hear("{\"id\":2,\"result\":{}}") == .Open && !c.is_new()
         let prompt = std.json.Value.parse(c.tell("the text", "mark"))?
         assert at(prompt, ["method"]) == "\"session/prompt\"" && at(prompt, ["params", "sessionId"]) == "\"saved\"" && at(prompt, ["params", "prompt"]).contains("\"the text\"")
         assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
@@ -50,20 +50,14 @@ test "it goes on with the saved conversation, without its history if the agent c
 }
 
 test "Codex goes on with the saved conversation too, and tells the end of a turn by itself" {
-    let c = Client.new(.Codex, "seat", "saved", "/a", "{\"tools\":1}")
+    let c = Client.new(.Codex, "saved", "/a", "{\"tools\":1}")
     assert at(std.json.Value.parse(c.greet())?, ["params", "capabilities", "experimentalApi"]) == "true"
-    let open = say(answers_with(mut c, "\"result\":{\"userAgent\":\"swarmpeer/0.180.0\"}"))?
+    let list = say(answers_with(mut c, "\"result\":{\"userAgent\":\"swarmpeer/0.180.0\"}"))?
+    assert at(list, ["method"]) == "\"thread/queue/list\"" && at(list, ["params"]) == "{\"threadId\":\"saved\",\"limit\":100}"
+    let open = say(shows(mut c, []))?
     assert at(open, ["method"]) == "\"thread/resume\"" && at(open, ["params"]) == "{\"threadId\":\"saved\",\"excludeTurns\":true,\"config\":{\"tools\":1}}"
     assert c.hear("{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"name\":\"swarmpeer\",\"status\":\"starting\"}}") == .Say([])
-    let list = say(answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\",\"turns\":[]}}"))?
-    assert at(list, ["method"]) == "\"thread/queue/list\"" && at(list, ["params"]) == "{\"threadId\":\"saved\",\"limit\":100}"
-    // The app that was open has left something of this seat in the queue. It is given again now.
-    for was_there in [true, false] {
-        let delete = say(shows(mut c, ["the user's", "swarmpeer other 1", "swarmpeer seat 1"]))?
-        assert at(delete, ["method"]) == "\"thread/queue/delete\"" && at(delete, ["params"]) == "{\"threadId\":\"saved\",\"queuedSubmissionId\":\"id of swarmpeer seat 1\"}"
-        assert at(say(answers_with(mut c, "\"result\":{\"deleted\":$was_there}"))?, ["method"]) == "\"thread/queue/list\""
-    }
-    assert shows(mut c, ["the user's", "swarmpeer other 1"]) == .Open { unused: 1 } && !c.is_new() && c.is_in_background()
+    assert answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\",\"turns\":[]}}") == .Open && !c.is_new() && c.is_in_background()
     for turn in ["t1", "t2"] {
         let begins = std.json.Value.parse(c.tell("the text", "2"))?
         assert at(begins, ["method"]) == "\"turn/start\"" && at(begins, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}]}"
@@ -86,58 +80,58 @@ priv const BUSY: str = "\"error\":{\"code\":-32600,\"message\":\"thread saved al
 test "a text for a conversation that some app has open goes into Codex's queue" {
     let c = client(.Codex)
     let _ = answers_with(mut c, "\"result\":{}")
-    assert answers_with(mut c, BUSY) == .Open { unused: 0 } && !c.is_in_background() && !c.is_new()
+    let _ = shows(mut c, ["the user's", "swarmpeer 0"])
+    // Whatever is there already is for that app.
+    assert answers_with(mut c, BUSY) == .Open && !c.is_in_background() && !c.is_new()
     let add = std.json.Value.parse(c.tell("the text", "1"))?
-    assert at(add, ["method"]) == "\"thread/queue/add\"" && at(add, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}],\"clientUserMessageId\":\"swarmpeer seat 1\"}"
+    assert at(add, ["method"]) == "\"thread/queue/add\"" && at(add, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}],\"clientUserMessageId\":\"swarmpeer 1\"}"
     let other = c.clone()
-    assert answers_with(mut c, "\"result\":{\"queuedSubmission\":{\"id\":\"q1\"}}") == .Queued && c.leave() is .None && c.is_leaving()
+    assert answers_with(mut c, "\"result\":{\"queuedSubmission\":{\"id\":\"q1\"}}") == .Queued
     assert answers_with(mut other, "\"error\":{\"code\":-32600,\"message\":\"no room\"}") == .Rejected("no room")
 }
 
-test "Codex may finish what the user has left in its queue, and nobody waits for what it does not begin with" {
+test "Codex first does what was left in its queue" {
     for is_stopped in [false, true] {
-        let c = opened(.Codex)
-        let look = c.leave() ?? return
-        assert at(std.json.Value.parse(look)?, ["method"]) == "\"thread/queue/list\"" && c.is_leaving()
-        assert shows(mut c, ["the user's"]) == .Later
-        if !is_stopped {
-            assert tells(mut c, "started", "saved", "t1") == .Say([])
+        let c = client(.Codex)
+        let _ = answers_with(mut c, "\"result\":{}")
+        let _ = shows(mut c, ["the user's", "swarmpeer 0"])
+        let start = say(answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}"))?
+        assert at(start, ["method"]) == "\"thread/queue/start\"" && at(start, ["params"]) == "{\"threadId\":\"saved\"}" && c.is_in_background()
+        // It has begun by itself, or begins only now because the user had stopped the last turn.
+        assert answers_with(mut c, if is_stopped { "\"result\":{\"turn\":{\"id\":\"t1\"}}" } else { "\"error\":{\"code\":-32600,\"message\":\"thread already has an active or pending turn\"}" }) == .Later
+        for turn in ["t1", "t2"] {
+            assert tells(mut c, "started", "saved", turn) == .Say([])
             for _ in 0..9 {
                 let _ = c.look()
                 assert shows(mut c, []) == .Later
             }
-            // Codex may have begun with the next one already.
-            assert tells(mut c, "completed", "saved", "t1") == .Say([]) && tells(mut c, "started", "other", "t2") == .Say([])
+            // For a moment, it does nothing.
+            assert tells(mut c, "completed", "saved", turn) == .Say([]) && tells(mut c, "started", "other", "t3") == .Say([])
             let _ = c.look()
-            assert shows(mut c, ["one more"]) == .Later
+            assert shows(mut c, []) == .Later
         }
         let _ = c.look()
-        let left: Vec<str> = if is_stopped { ["the user's"] } else { [] }
-        assert shows(mut c, left) == .Left
+        assert shows(mut c, []) == .Open && c.tell("the text", "1").contains("\"turn/start\"")
     }
-    // No other agent does that.
-    let c = opened(.Acp)
-    assert c.leave() is .None
 }
 
-test "whoever has left a board gets nothing of it out of Codex's queue any more" {
-    let c = Client.new(.Codex, "seat", "saved", "/a", "{}")
-    assert c.clean().contains("\"initialize\"")
-    assert at(say(answers_with(mut c, "\"result\":{}"))?, ["method"]) == "\"thread/queue/list\""
-    let other = c.clone()
-    assert at(say(shows(mut c, ["swarmpeer seat 1", "swarmpeer other 1"]))?, ["params", "queuedSubmissionId"]) == "\"id of swarmpeer seat 1\""
-    let _ = answers_with(mut c, "\"result\":{\"deleted\":true}")
-    assert shows(mut c, ["swarmpeer other 1"]) == .Left
-    assert answers_with(mut other, "\"error\":{\"code\":-32603,\"message\":\"no rollout found\"}") == .Left
+test "nobody waits for what Codex cannot begin with" {
+    let c = client(.Codex)
+    let _ = answers_with(mut c, "\"result\":{}")
+    let _ = shows(mut c, ["the user's"])
+    let _ = answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}")
+    assert answers_with(mut c, "\"error\":{\"code\":-32603,\"message\":\"the account is not there any more\"}") == .Later
+    let _ = c.look()
+    assert shows(mut c, ["the user's"]) == .Later
+    let _ = c.look()
+    assert shows(mut c, ["the user's"]) == .Open
 }
 
 test "a Codex that has no queue yet goes on with a closed conversation all the same" {
     let c = client(.Codex)
-    let unknown = "\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant `thread/queue/list`\"}"
-    for answer in ["\"result\":{}", "\"result\":{\"thread\":{\"id\":\"saved\"}}"] { let _ = answers_with(mut c, answer) }
-    assert answers_with(mut c, unknown) == .Open { unused: 0 } && c.is_in_background()
-    let _ = c.leave()
-    assert answers_with(mut c, unknown) == .Left
+    let _ = answers_with(mut c, "\"result\":{}")
+    let open = say(answers_with(mut c, "\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant `thread/queue/list`\"}"))?
+    assert at(open, ["method"]) == "\"thread/resume\"" && answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}") == .Open
 }
 
 test "a new conversation begins if the app does not have the old one any more, and only then" {
@@ -148,20 +142,19 @@ test "a new conversation begins if the app does not have the old one any more, a
         let c = client(protocol)
         let _ = c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")
         let other = c.clone()
-        assert other.hear("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
+        if protocol == .Codex { let _ = shows(mut other, []) }
+        assert answers_with(mut other, "\"error\":{\"code\":-32000,\"message\":\"Please log in\"}") == .Failed("Please log in")
         let open = say(c.hear("{\"id\":2,$gone}"))?
         assert at(open, ["method"]) == method && at(open, ["id"]) == "3" && at(open, ["params", "cwd"]) == std.json.encode("/a \"b\"")
         assert at(open, ["params", "sessionId"]) == "" && at(open, ["params", "threadId"]) == ""
         let never = c.clone()
         assert never.hear("{\"id\":3,$gone}") is .Failed(_)
-        let heard = c.hear("{\"id\":3,\"result\":$result}")
-        if protocol == .Codex { heard = shows(mut c, []) }
-        assert heard == .Open { unused: 0 } && c.is_new() && c.is_in_background() && c.tell("x", "1").contains("\"fresh\"")
+        assert c.hear("{\"id\":3,\"result\":$result}") == .Open && c.is_new() && c.is_in_background() && c.tell("x", "1").contains("\"fresh\"")
     }
     // An agent may be unable to go on with any.
     let c = client(.Acp)
     assert at(say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":false}}}"))?, ["method"]) == "\"session/new\""
-    assert c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}") == .Open { unused: 0 } && c.is_new()
+    assert c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}") == .Open && c.is_new()
     let _ = c.tell("x", "mark")
     assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done { session: "fresh", refused: false }
 }

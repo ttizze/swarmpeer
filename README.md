@@ -58,7 +58,7 @@ It puts the program into `~/.local/bin`. The program then starts a service that 
 
 For any other app that supports MCP, add a server that runs `~/.local/bin/swarmpeer mcp`.
 
-On a Linux without systemd, keep `~/.local/bin/swarmpeer run` running in another way. `~/.local/bin/swarmpeer uninstall` takes everything back but your boards.
+On a Linux without systemd, keep `~/.local/bin/swarmpeer run` running in another way. `~/.local/bin/swarmpeer uninstall` undoes all of that, and leaves only the program and your boards.
 
 ## Which apps get posts by themselves
 

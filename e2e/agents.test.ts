@@ -170,11 +170,11 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   await b.use('post', { text: 'work for you' })
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (You have hit your usage limit.)'))
   rmSync(`${sato.home}/limit`)
-  const all = await until('it has worked, and has heard that it did not answer', () => heard(sato, 'codex').filter((m) => m.id === 77).length === 2 && heard(sato, 'codex'), 15)
-  const opens = ['initialize', 'thread/resume', 'thread/queue/list', 'turn/start']
-  assert.deepEqual(all.map((m) => m.method ?? m.id), [...opens, 'thread/queue/list', ...opens, 77, 'turn/start', 77])
-  const [open, first, second] = [all[6].params, all[8].params, all[10].params]
-  assert.deepEqual([open.threadId, open.config['mcp_servers.swarmpeer'].args, all[9].result], ['thread-1', ['mcp'], { decision: 'accept' }])
+  const all = await until('it has worked, and has heard that it did not answer', () => heard(sato, 'codex').filter((m) => m.result).length === 2 && heard(sato, 'codex'), 15)
+  const opens = ['initialize', 'thread/queue/list', 'thread/resume', 'turn/start']
+  assert.deepEqual(all.map((m) => m.method ?? m.result), [...opens, ...opens, { decision: 'accept' }, 'turn/start', { decision: 'accept' }])
+  const [open, first, second] = [all[6].params, all[7].params, all[9].params]
+  assert.deepEqual([open.threadId, open.config['mcp_servers.swarmpeer'].args], ['thread-1', ['mcp']])
   assert.match(first.input[0].text, /text: "work for you"\n\nYou work in the background here/)
   assert.match(second.input[0].text, /You have not answered post 3/)
   assert.equal(readFileSync(`${sato.home}/codex-home`, 'utf8'), work)
@@ -184,7 +184,7 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   assert.match(await b.arrival(1), /from "Sato\/codex"[^]*text: "done"/)
 })
 
-test('what an app leaves in the queue of Codex goes on once that app is closed, with what the user has left there', async (t) => {
+test('Codex does what an app has left in its queue once that app is closed, and what then has no answer comes again', async (t) => {
   const { world, sato, a, b } = await withCodex()
   t.after(() => world.end())
   const queue = () => JSON.parse(readFileSync(`${sato.home}/queue`, 'utf8')).map((item: { input: { text: string }[] }) => item.input[0]!.text) as string[]
@@ -199,8 +199,8 @@ test('what an app leaves in the queue of Codex goes on once that app is closed, 
   assert.equal(queue().length, 2)
   rmSync(`${sato.home}/open`)
   await a.close()
-  const worked = await until('all of it', () => sato.got('worked').includes('You have not answered post 3') && sato.got('worked'), 15)
-  assert.match(worked, /^from the user\n\[swarmpeer\] New on the board[^]*text: "work for you"\n\nYou work in the background here[^\n]*\n\[swarmpeer\] You have not answered post 3[^\n]*\n$/)
+  const worked = await until('all of it', () => sato.got('worked').includes('You have not answered post 3') && sato.got('worked'), 20)
+  assert.match(worked, /^from the user\n\[swarmpeer\] New on the board[^]*?text: "work for you"\n\[swarmpeer\] New on the board[^]*?text: "work for you"\n\nYou work in the background here[^\n]*\n\[swarmpeer\] You have not answered post 3[^\n]*\n$/)
   assert.deepEqual(queue(), [])
 })
 
