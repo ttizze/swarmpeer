@@ -73,6 +73,8 @@ priv fn agents() -> Vec<Agent> {
         Agent { name: CLAUDE, variable: CLAUDE_SESSION, home: CLAUDE_HOME, acp: ["npx", "--yes", "@agentclientprotocol/claude-agent-acp@0.118.0"] }
         Agent { name: CODEX, variable: "CODEX_THREAD_ID", home: CODEX_HOME }
         Agent { name: ANTIGRAVITY, variable: "ANTIGRAVITY_CONVERSATION_ID", acp: ["agy", "acp"] }
+        // Its CLI only goes on with a conversation of the app if it is told that these are its own.
+        Agent { name: ANTIGRAVITY_APP, variable: "ANTIGRAVITY_CONVERSATION_ID", acp: ["agy", "acp", "--app-data-dir", "antigravity"] }
         Agent { name: "copilot", variable: "COPILOT_AGENT_SESSION_ID", acp: ["copilot", "--acp"] }
         Agent { name: "qwen", variable: "QWEN_CODE_SESSION_ID", acp: ["qwen", "--acp"] }
         Agent { name: "goose", variable: "AGENT_SESSION_ID", acp: ["goose", "acp"] }
@@ -90,9 +92,9 @@ pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs
         if a.name == T3 || a.name == CLAUDE { continue }
         let .Some(id) = std.sys.Env.var_non_empty(a.variable) else { continue }
         // The app and the CLI of Antigravity use the same variable, but keep their conversations apart.
-        let saved = "${std.sys.home_dir() ?? ""}/.gemini/antigravity-cli/conversations/$id.db"
-        let agent = if a.name == ANTIGRAVITY && !(std.sys.Fs.exists(saved) ?? false) { ANTIGRAVITY_APP.clone() } else { a.name.clone() }
-        inner.push(Conversation { agent, id })
+        let is_of_cli = std.sys.Fs.exists("${std.sys.home_dir() ?? ""}/.gemini/antigravity-cli/conversations/$id.db") ?? false
+        if a.name == (if is_of_cli { ANTIGRAVITY_APP } else { ANTIGRAVITY }) { continue }
+        inner.push(Conversation { agent: a.name.clone(), id })
     }
     let t3 = std.sys.Env.var_non_empty(T3_THREAD)
     if t3 is .Some(_) && inner.any({ c => c.agent == CODEX }) && in_service_of_codex() { t3 = .None }
@@ -188,7 +190,7 @@ priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command
 
 /// IDs become arguments of programs, so they must not look like options.
 priv fn valid_conversation(c: Conversation) -> bool {
-    if c.agent != ANTIGRAVITY_APP && !agents().any({ a => a.name == c.agent }) { return false }
+    if !agents().any({ a => a.name == c.agent }) { return false }
     if c.id.is_empty() || c.id.len() > 256 || c.id.starts_with("-") { return false }
     for letter in c.id.chars() { if letter <= 32 || letter >= 127 { return false } }
     true
@@ -261,12 +263,11 @@ pub enum Way {
 pub fn way_into(seat: Seat, open: [Caller]) -> Way {
     if seat.agent == T3 { return .T3 }
     if seat.agent == CODEX { return .Background { program: ["codex", "app-server"], protocol: .Codex } }
-    if seat.agent == ANTIGRAVITY_APP {
-        for c in open { if c.entrance is .Antigravity(env) { return .Antigravity(env.clone()) } }
-        return .Wait("Open the Antigravity app, and it goes on by itself.")
-    }
     let own = Conversation { agent: seat.agent.clone(), id: seat.session.clone() }
-    for c in open { if c.entrance is .Socket { path, token } && c.identity.known.contains(own) { return .Socket { path: path.clone(), token: token.clone() } } }
+    for c in open {
+        if c.entrance is .Socket { path, token } && c.identity.known.contains(own) { return .Socket { path: path.clone(), token: token.clone() } }
+        if c.entrance is .Antigravity(env) && seat.agent == ANTIGRAVITY_APP { return .Antigravity(env.clone()) }
+    }
     let .Some(agent) = agents().find({ a => a.name == seat.agent }) else { return .Wait("Nothing can wake it, so tell it to look at the board.") }
     // Two programs must not write to one conversation.
     if open.any({ c => may_have_open(c, seat) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
@@ -276,6 +277,7 @@ pub fn way_into(seat: Seat, open: [Caller]) -> Way {
 /// Whether an app may have the conversation of a seat open, as far as it tells that.
 pub fn may_have_open(c: Caller, seat: Seat) -> bool {
     if c.complete { return c.identity.known.contains(Conversation { agent: seat.agent.clone(), id: seat.session.clone() }) }
+    if c.entrance is .Antigravity { .. } { return seat.agent == ANTIGRAVITY_APP }
     // One in the same folder may be this one. Codex has the same program of swarmpeer for conversations in any folder.
     (seat.agent == CODEX || c.identity.folder == seat.folder) && may_run(c.app, seat.agent)
 }
@@ -311,8 +313,13 @@ pub fn send_to_antigravity(env: Vec<Variable>, seat: Seat, text: str) -> Program
     Program { env: env.clone(), ..program_for(seat, ["agentapi", "send-message", seat.session.clone(), "--", text.clone()], .Some(""), 60) }
 }
 
-/// For half a day, because an agent may have a lot to do.
-pub fn start_agent(program: [str], seat: Seat) -> Program { program_for(seat, program, .None, 43200) }
+/// For half a day, because an agent may have a lot to do. Its own settings may start swarmpeer too, which has to know that no
+/// person has opened this one.
+pub fn start_agent(program: [str], seat: Seat) -> Program {
+    let own = program_for(seat, program, .None, 43200)
+    own.env.push(Variable { name: SEAT_NAME, value: .Some(seat.id.clone()) })
+    own
+}
 
 /// What Claude Code takes at its socket.
 pub fn socket_lines(token: str, text: str) -> str {

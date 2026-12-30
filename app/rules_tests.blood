@@ -81,8 +81,12 @@ test "an app that does not tell its conversations may have the seat's one open" 
     assert way_into(own, [shared("qwen-code", "/b"), shared("codex-mcp-client", "/a"), shared("claude-code", "/a")]) is .Background { .. }
     let app = seat(ANTIGRAVITY_APP, "1", "/a")
     let env: Vec<Variable> = [Variable { name: "A", value: .Some("1") }]
+    let beside = Caller { app: ANTIGRAVITY_APP, entrance: .Antigravity(env.clone()) }
     assert way_into(app, [shared("antigravity-client", "/a")]) is .Wait { .. }
-    assert way_into(app, [Caller { app: ANTIGRAVITY_APP, entrance: .Antigravity(env.clone()) }]) == .Antigravity(env)
+    assert way_into(app, [shared("antigravity-client", "/a"), beside.clone()]) == .Antigravity(env)
+    assert way_into(app, []) == .Background { program: ["agy", "acp", "--app-data-dir", "antigravity"], protocol: .Acp }
+    // The app has all of its conversations open, but none of the CLI.
+    assert may_have_open(beside, app) && !may_have_open(beside, seat(ANTIGRAVITY, "1", "/a"))
 }
 
 test "a program is looked for where its conversation finds it, and then where its app was opened last" {

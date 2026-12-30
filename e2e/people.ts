@@ -103,7 +103,7 @@ export class Person {
   log() { return existsSync(`${this.home}/data/log`) ? readFileSync(`${this.home}/data/log`, 'utf8') : '' }
 
   /** Something that goes on beside the service. */
-  start(args: string[], env: Record<string, string>) { this.world.start(program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
+  start(args: string[], env: Record<string, string>) { return this.world.start(program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
   run(...args: string[]) { return this.runProgram(program, ...args) }
   runProgram(path: string, ...args: string[]) { return this.runIn({}, path, ...args) }
   private runIn(env: Record<string, string>, path: string, ...args: string[]) {

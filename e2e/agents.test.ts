@@ -21,12 +21,15 @@ while read -r line; do
   esac
 done
 `
-/** Claude Code starts its tools with the conversation, also those of swarmpeer, and then the conversation is open there. */
-const startsItsTools = (program: string) => `seat=\${line#*'"SWARMPEER_SEAT","value":"'}; seat=\${seat%%'"'*}
-      { echo '{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"claude-code"}}}}'; sleep 30; } |
-        SWARMPEER_SEAT="$seat" CLAUDE_CODE_SESSION_ID=a CLAUDE_CODE_MESSAGING_SOCKET="$HOME/a.sock" CLAUDE_CODE_MESSAGING_TOKEN=x "${program}" mcp >/dev/null &
+/** An agent starts its tools with the conversation: those that it is given, and those in its own settings, which have swarmpeer too. Then the conversation is open there. */
+const startsItsTools = (program: string, app: string, env = '') => `seat=\${line#*'"SWARMPEER_SEAT","value":"'}; seat=\${seat%%'"'*}
+      for given in "$seat" "$SWARMPEER_SEAT"; do
+        { echo '{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"${app}"}}}}'; sleep 30; } |
+          SWARMPEER_SEAT="$given" ${env} "${program}" mcp >/dev/null &
+      done
       sleep 0.5`
-const heard =(p: Person, agent: string) => p.got(agent).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
+const opensAsClaude = (program: string) => startsItsTools(program, 'claude-code', 'CLAUDE_CODE_SESSION_ID=a CLAUDE_CODE_MESSAGING_SOCKET="$HOME/a.sock" CLAUDE_CODE_MESSAGING_TOKEN=x')
+const heard = (p: Person, agent: string) => p.got(agent).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
 
 async function withCopilot(able: string, more = '') {
   const world = await World.begin()
@@ -141,7 +144,7 @@ test('Claude Code goes on with its closed conversation, although it is open ther
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('npx', speaksAcp('{"loadSession":true}', '', startsItsTools(sato.program)))
+  sato.agent('npx', speaksAcp('{"loadSession":true}', '', opensAsClaude(sato.program)))
   const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(tanaka, 'b')]
   await board(a, [tanaka, b])
   await a.close()
@@ -207,7 +210,7 @@ test('Codex does what an app has left in its queue once that app is closed, and 
 for (const away of ['', ' while the service is away']) test(`a conversation that is closed${away} before it has answered goes on in the background`, async (t) => {
   const { world, sato, a, b } = await withCodex()
   t.after(() => world.end())
-  sato.agent('npx', speaksAcp('{"loadSession":true}', '', startsItsTools(sato.program)))
+  sato.agent('npx', speaksAcp('{"loadSession":true}', '', opensAsClaude(sato.program)))
   const claude = await Conversation.open(sato, 'a')
   await claude.use('sit', { permission: 'y' })
   await until('the others know it', async () => (await b.use('boards')).includes('Sato/claude'))
@@ -225,20 +228,26 @@ for (const away of ['', ' while the service is away']) test(`a conversation that
   for (const text of await until('both go on', () => texts().every(Boolean) && texts(), 15)) assert.match(text, /If you have had one of these posts before[^]*text: "work for both"\n\nYou work in the background here/)
 })
 
-test('a conversation of the Antigravity app gets posts through the program that runs beside the app', async (t) => {
+test('a conversation of the Antigravity app gets posts through the program that runs beside the app, and goes on without it once the app is closed', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.agent('agentapi', 'printf "%s\\n" "$ANTIGRAVITY_LS_ADDRESS" "$@" >> "$GOT"\n')
+  sato.agent('agy', `echo "$*" > "$HOME/agy.args"\n${speaksAcp('{"sessionCapabilities":{"resume":{}}}', '', startsItsTools(sato.program, 'antigravity-client'))}`)
+  const app = sato.start(['sidecar'], { ANTIGRAVITY_LS_ADDRESS: 'the app' })
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'antigravity-client' }), await Conversation.open(tanaka, 'b')]
   const conversation = sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1' })
   assert.match(conversation, /^antigravity-app:chat-1 in /)
   await a.use('create_board', { name: 'API', permission: 'x', conversation })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for the app' })
-  await until('the owner hears what helps', () => sato.log().includes('Posts wait for your antigravity-app. Open the Antigravity app'))
-  sato.start(['sidecar'], { ANTIGRAVITY_LS_ADDRESS: 'the app' })
   assert.match(await until('the app has it', () => sato.got('agentapi').includes('for the app') && sato.got('agentapi')), /^the app\nsend-message\nchat-1\n--\n\[swarmpeer\]/)
+  await a.close()
+  app.kill()
+  const all = await until('the turn', () => heard(sato, 'agy').some((m) => m.method === 'session/prompt') && heard(sato, 'agy'), 15)
+  assert.equal(readFileSync(`${sato.home}/agy.args`, 'utf8'), 'acp --app-data-dir antigravity\n')
+  assert.deepEqual([all[1].method, all[1].params.sessionId], ['session/resume', 'chat-1'])
+  assert.match(all[2].params.prompt[0].text, /text: "for the app"\n\nYou work in the background here/)
 })
 
 test('a seat has a limit for each day, a permission, and questions for its owner', async (t) => {
