@@ -145,9 +145,9 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     while true {
         let now = moment()
         sql.tx { tx => provide { sql.InTx(tx.id()) } {
-            if event is .Some(event) { s.handle(event)? }
+            let ready: Option<Seat> = if event is .Some(event) { s.handle(event)? } else { .None }
             s.stop_waiting(now)
-            s.plan(now)?
+            s.plan(now, ready)?
         } }?
         for effect in s.effects { effect.perform(net) }
         s.effects.clear()
@@ -186,7 +186,8 @@ priv fn Effect.perform(e: Effect, net: u64) needs { NetSys } {
     }
 }
 
-fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error } {
+/// Returns the seat whose app has just got ready to take something, if that is what has happened.
+fn Service.handle(mut s: Service, event: Event) -> Option<Seat> needs { Here } fails { sql.Error } {
     match event {
         .Text { id, text } => {
             if s.lines.find_index({ l => l.id == id }) is .Some(at) { s.heard(at, text)? }
@@ -195,7 +196,7 @@ fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error
         .Closed { id, code, why } => {
             s.effects.push(.Close(id))
             if s.lines.find_index({ l => l.id == id }) is .Some(at) { s.lost_line(at, why) }
-            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { s.turn_ended(at, code, why)? }
+            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { return s.turn_ended(at, code, why)? }
         }
         .Called { call, text } => s.called(call, text)?
         .Gone(call) => {
@@ -203,10 +204,11 @@ fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error
             s.waiters.retain({ w => w.call != call })
         }
     }
+    .None
 }
 
 /// Start whatever can go on `now`.
-fn Service.plan(mut s: Service, now: u64) needs { Here } fails { sql.Error } {
+fn Service.plan(mut s: Service, now: u64, ready: Option<Seat>) needs { Here } fails { sql.Error } {
     for b in boards()? {
         if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
@@ -218,7 +220,7 @@ fn Service.plan(mut s: Service, now: u64) needs { Here } fails { sql.Error } {
             s.send_next(at, b)?
         }
     }
-    s.begin_turns(now, .None)?
+    s.begin_turns(now, ready)?
 }
 
 /// How long nothing has to be done without an event, after a plan for `now`.

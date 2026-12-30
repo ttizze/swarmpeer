@@ -16,6 +16,13 @@ priv fn uses(mut s: Service, name: str, given: str, caller: Caller) needs { Here
     s.effects.clear()
     s.called(1, std.json.encode(Asking { token: "", call: .Tool { name: name.clone(), given: given.clone(), caller: caller.clone() } }))?
 }
+/// The program of the first turn ends, and the service goes on.
+priv fn ends(mut s: Service, code: u64) needs { Here } fails { sql.Error } {
+    let ready = s.turn_ended(0, code, "")?
+    s.plan(moment(), ready)?
+}
+/// How often the owner is told something with these words.
+priv fn news(s: Service, words: str) -> u64 { s.effects.count({ e => e is .Run { program, .. } && std.json.encode(program).contains(words) }) }
 priv fn stored() -> Board needs { sql.Db } fails { sql.Error } { board("b")? ?? board_that("gone") }
 priv fn joined(invite: str, key: str) -> FromServer needs { NetSys } { .Joined(seal_opening(invite, "b", Opening { key: key.clone(), name: "Evil" })) }
 
@@ -221,11 +228,11 @@ test "what an agent in the background has done is done, and it hears once that i
                 // It is still busy, so nothing else begins in this conversation.
                 hears(mut s, work(2, "more"))?
                 s.effects.clear()
-                s.plan(moment())?
+                s.plan(moment(), .None)?
                 assert s.turns.len() == 1
-                if dies { s.turn_ended(0, 1, "")? } else { s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")? }
+                if dies { let _ = s.turn_ended(0, 1, "")? } else { s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")? }
             }
-            assert s.effects.any({ e => e is .Run { program, .. } && std.json.encode(program).contains("has not answered post 1, and somebody waits") })
+            assert news(s, "has not answered post 1, and somebody waits") == 1
             assert s.turns.is_empty() && !waiting_for(own, 9)?.any({ p => p.n == 1 })
         }
     }
@@ -237,7 +244,7 @@ test "an agent in the background that comes to its end late changes nothing that
             let s = service_with(board_that("open"))?
             let _ = s.take_seat("b", known_as("claude:1"))?
             hears(mut s, work(1, "work"))?
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             for said in ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"] { s.turn_said(0, said)? }
             assert s.turns.len() == 1 && seats("b")?[0].turns == 1
             s.effects.clear()
@@ -249,12 +256,15 @@ test "an agent in the background that comes to its end late changes nothing that
             }
             s.turn_said(0, "{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")?
             let own = seats("b")?[0].clone()
-            assert (own.agent, own.session) == (if change == "sat down" { (T3.clone(), "thread") } else { (CLAUDE.clone(), "fresh") })
+            assert (own.agent.clone(), own.session.clone()) == (if change == "sat down" { (T3.clone(), "thread") } else { (CLAUDE.clone(), "fresh") })
             // It hears once more that somebody waits for an answer, if that can still change something.
             let is_reminded = says(s).any({ text => text.contains("You have not answered post 1") })
             assert is_reminded == (change == "" || change == "sat down") && own.turns == (if is_reminded { 2u64 } else { 1 })
-            let told = std.text.join([std.json.encode(program) for e in s.effects if e is .Run { program, .. }], "\n")
-            assert told.contains("its limit is 1.") == (change == "limit") && told.contains("somebody waits for that") == (change == "limit")
+            for words in ["its limit is 1.", "somebody waits for that"] { assert news(s, words) == (if change == "limit" { 1u64 } else { 0 }) }
+            if is_reminded {
+                s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")?
+                assert s.turns.is_empty() && seats("b")?[0] == own
+            }
         }
     }
 }
@@ -308,7 +318,7 @@ priv fn with_work_for(agent: str) -> Service needs { Here } fails { sql.Error } 
     let _ = s.take_seat("b", known_as("$agent:1"))?
     hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(agent))]))?
     s.effects.clear()
-    s.plan(moment())?
+    s.plan(moment(), .None)?
     s
 }
 /// The commands for an agent that go out, each as JSON.
@@ -321,16 +331,15 @@ test "what a conversation gets is decided when its app is ready, by what its own
                 let s = with_work_for(agent)?
                 assert commands(s).len() == 1 && commands(s)[0].contains(first)
                 // It gets ready once, and until then this is no turn.
-                s.plan(moment())?
+                s.plan(moment(), .None)?
                 assert s.turns.len() == 1 && seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
                 if change != "" { sql.exec_script(change)? }
                 s.effects.clear()
                 if agent == T3 { s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")? }
-                s.turn_ended(0, 0, "")?
-                s.plan(moment())?
+                ends(mut s, 0)?
                 let own = seats("b")?[0].clone()
                 if permission == "" {
-                    s.plan(moment())?
+                    s.plan(moment(), .None)?
                     assert commands(s).is_empty() && s.turns.is_empty() && own.turns == 0
                 } else {
                     assert commands(s).len() == 1 && commands(s)[0].contains(second) && commands(s)[0].contains("this board: \\\"$permission\\\"")
@@ -348,16 +357,16 @@ test "a conversation that sits down in another way while its app gets ready has 
             let _ = s.take_seat("b", known_as("t3:thread codex:1"))?
             hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
             s.effects.clear()
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             // Now without T3.
             assert s.take_seat("b", known_as("codex:1"))? == CODEX
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             assert commands(s).len() == 1 && commands(s)[0].contains("\"show\"")
             s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")?
-            for ends in [code, 0, 0] {
-                s.turn_ended(0, ends, "")?
+            for result in [code, 0, 0] {
+                let ready = s.turn_ended(0, result, "")?
                 s.rests.clear()
-                s.plan(moment())?
+                s.plan(moment(), ready)?
             }
             assert commands(s).len() == 3 && commands(s)[1].contains("\"daemon\"") && commands(s)[2].contains("\"queue\"")
             assert s.turns.is_empty() && seats("b")?[0].turns == 1 && waiting_for(seats("b")?[0], 9)?.is_empty()
@@ -372,13 +381,11 @@ test "another board does not get in between once the app of a conversation is re
         for b in ["b", "c"] { let _ = s.take_seat(b, known_as("codex:1"))? }
         assert add_post("c", Post { id: POST, n: 1, member: TANAKA, kind: "message", seat: "claude", receivers: "[\"$ME/codex\"]", re: "", answers: 0, text: "work", wants_reply: true, by_owner: false, at: 5, refused: "" })?
         set_handover(seats("c")?[0], POST, "waiting")?
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
-        s.turn_ended(0, 0, "")?
-        s.plan(moment())?
+        ends(mut s, 0)?
         assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && s.turns[0].step is .Giving
-        s.turn_ended(0, 0, "")?
-        s.plan(moment())?
+        ends(mut s, 0)?
         assert s.turns.len() == 1 && s.turns[0].seat.board == "b" && s.turns[0].step is .Preparing
     }
 }
@@ -399,16 +406,15 @@ test "a conversation on two boards has one turn at a time, and each board gets i
             let s = with_work_for(CODEX)?
             work_on_another_board(mut s, ids)?
             for n in 2u64..8 {
-                s.plan(moment())?
+                s.plan(moment(), .None)?
                 assert s.turns.len() == 1 && s.turns[0].step is .Preparing
                 s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")?
-                s.turn_ended(0, 0, "")?
-                s.plan(moment())?
+                ends(mut s, 0)?
                 assert s.turns.len() == 1 && s.turns[0].step is .Giving
                 // The first board always has something more.
                 hears(mut s, .Posts([handed_out(n, TANAKA, for_seat(CODEX))]))?
                 if n == 4 { work_on_another_board(mut s, ids)? }
-                s.turn_ended(0, 0, "")?
+                let _ = s.turn_ended(0, 0, "")?
             }
             assert waiting_for(seats("c")?[0], 9)?.is_empty() && seats("c")?[0].turns == 2 && seats("b")?[0].turns == 4
         }
@@ -424,10 +430,30 @@ test "the owner hears again of what waits, after the conversation has read what 
         for n in 1u64..4 {
             hears(mut s, work(n, "work $n"))?
             s.effects.clear()
-            for _ in 0..2 { s.plan(moment())? }
-            assert s.effects.count({ e => e is .Run { program, .. } && std.json.encode(program).contains("Posts wait for your claude") }) == 1
+            for _ in 0..2 { s.plan(moment(), .None)? }
+            assert news(s, "Posts wait for your claude") == 1
             uses(mut s, "read", if n == 2 { "{\"post\":2}" } else { "{}" }, claude("1"))?
             assert answers(s)[0].text.contains("work $n") && waiting_for(seats("b")?[0], 9)?.is_empty()
+        }
+    }
+}
+
+test "the owner hears of each limit that is reached" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", someone("1"))?
+        s.open.push(OpenOne { call: 1, caller: Caller { entrance: .Socket { path: "/s", token: "t" }, ..claude("1") } })
+        for n in 1u64..4 {
+            uses(mut s, "set_permission", "{\"turns_per_day\":$n}", claude("1"))?
+            for post in [2 * n - 1, 2 * n] { hears(mut s, work(post, "work"))? }
+            s.effects.clear()
+            // Both go there at once, and then there is no turn left.
+            s.plan(moment(), .None)?
+            assert s.turns.len() == 1 && news(s, "its limit is") == 0
+            ends(mut s, 0)?
+            hears(mut s, work(100 + n, "too much"))?
+            for _ in 0..2 { s.plan(moment(), .None)? }
+            assert s.turns.is_empty() && news(s, "has had $n turns today because of posts, and its limit is $n.") == 1
         }
     }
 }
@@ -439,23 +465,26 @@ test "a pause that ends right after a plan is not forgotten" {
         hears(mut s, work(1, "work"))?
         let now = moment()
         s.pause(seats("b")?[0], now + 1, 1)
-        s.plan(now)?
+        s.plan(now, .None)?
         std.sys.Clock.sleep(std.time.millis(5))
         assert s.turns.is_empty() && s.patience(now) <= 1
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert s.turns.len() == 1
     }
 }
 
 test "a thread of T3 that waits for an answer, or may do so, gets nothing for a while" {
-    for (said, code, failures) in [("{\"thread\":{\"pendingRequestCount\":2}}", 0u64, 0u64), ("something else", 0, 1), ("", 1, 1)] {
+    for (said, code, failures, words) in [("{\"thread\":{\"pendingRequestCount\":2}}", 0u64, 0u64, "its thread in T3 Code has asked something"), ("something else", 0, 3, "Posts did not reach your t3: T3 Code does not say"), ("", 1, 3, "Posts did not reach your t3: its program ended with 1")] {
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
             let s = with_work_for(T3)?
-            s.effects.clear()
-            s.turn_said(0, said)?
-            s.turn_ended(0, code, "")?
-            s.plan(moment())?
-            assert commands(s).is_empty() && s.turns.is_empty() && s.rests.len() == 1 && s.rests[0].failures == failures
+            for n in 1u64..4 {
+                s.turn_said(0, said)?
+                ends(mut s, code)?
+                assert s.turns.is_empty() && s.rests.len() == 1 && s.rests[0].until > moment()
+                if n < 3 { s.plan(s.rests[0].until, .None)? }
+            }
+            // It has looked again each time, and told the owner once.
+            assert commands(s).len() == 3 && commands(s).all({ c => c.contains("\"show\"") }) && news(s, words) == 1 && s.rests[0].failures == failures
             assert seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
         }
     }
@@ -470,10 +499,10 @@ test "what a tool wants from one board happens there or nowhere" {
             for id in ["b", "c"] { let _ = sql"INSERT INTO members(board, id, name, here) VALUES($id, $TANAKA, 'Tanaka', 1)".exec()? }
             let _ = s.take_seat("b", someone("1"))?
             uses(mut s, name, given, claude("1"))?
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             assert answers(s).is_empty()
             hears(mut s, .Refused { why: .NotMember, id: "" })?
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             assert [a.text.clone() for a in answers(s) if a.failed] == ["You are not on this board any more."]
             assert !says(s).any({ text => text.contains("Invite") || text.contains("Remove") })
         }
@@ -485,8 +514,8 @@ test "a tool gets what it wants as soon as the server answers" {
         let s = service_with(board_that("open"))?
         uses(mut s, "invite", "{}", claude("1"))?
         hears(mut s, .Welcome { first: 1, members: [ME] })?
-        s.plan(moment())?
-        s.plan(moment())?
+        s.plan(moment(), .None)?
+        s.plan(moment(), .None)?
         let asked = [text.clone() for text in says(s) if text.contains("Invite")]
         assert asked.len() == 1
         let .Invite { id, .. } = std.json.decode<ToServer>(asked[0])? else { return }
@@ -504,7 +533,7 @@ test "a computer that could not join again keeps what it has, leaves the board t
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
         assert stored()?.stage == "over" && stored()?.leaves && stored()?.seen == 5
         // Maybe the server knows it from before. On this connection, it would never hear who this is.
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":5}}"] && s.effects.any({ e => e is .Close(1) })
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         assert stored()?.stage == "over" && !stored()?.leaves && s.lines.is_empty()
@@ -516,7 +545,7 @@ test "a computer that hears too late that it was let in leaves again" {
         let s = service_with(Board { key: "", invite: key(7), ..board_that("joining") })?
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
         s.effects.clear()
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}"]
         // It has a place there that nobody else can have.
         hears(mut s, .Welcome { first: 1, members: [ME] })?
@@ -532,13 +561,13 @@ test "a server that is there and does not answer is as good as gone" {
         // It has to say who is there, and what becomes of a post.
         hears(mut s, .Welcome { first: 1, members: [ME] })?
         assert s.lines[0].due == NEVER
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert s.lines[0].sending != "" && s.lines[0].due < NEVER && s.patience(moment()) <= MINUTE + 1
         s.lines[0].due = 1
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert s.effects.any({ e => e is .Close(1) }) && s.lines[0].id == 0 && s.lines[0].sending == "" && s.lines[0].again > 0
         s.lines[0].again = 0
-        s.plan(moment())?
+        s.plan(moment(), .None)?
         assert s.lines[0].id != 0 && s.lines[0].due < NEVER && says(s).any({ text => text.starts_with("{\"Hello\"") })
     }
 }
@@ -553,10 +582,10 @@ test "what has no room in one text comes with the next one" {
         let heard = ""
         for times in 0..9 {
             s.effects.clear()
-            s.plan(moment())?
+            s.plan(moment(), .None)?
             if s.turns.is_empty() { assert times > 1; break }
             heard = "$heard${std.text.join([text.clone() for e in s.effects if e is .Tell { text, .. }], "")}"
-            s.handle(.Closed { id: s.turns[0].id, code: 0, why: "" })?
+            let _ = s.handle(.Closed { id: s.turns[0].id, code: 0, why: "" })?
         }
         for n in 1..=10 { assert heard.contains("$n yyyy") }
         assert waiting_for(seats("b")?[0], 99)?.is_empty()
