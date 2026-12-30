@@ -98,7 +98,7 @@ priv fn tool_session() -> mcp.Session fails { mcp.Error } {
     mcp.Session.new(config, mcp.Catalog.new(tools: tools()?)?)?
 }
 
-priv const BOARD: str = "\"board\":{\"type\":\"string\",\"description\":\"The name of the board. Not needed if this conversation is on one board only.\"}"
+priv const BOARD: str = "\"board\":{\"type\":\"string\",\"description\":\"The name of the board. Not needed if there has only been one.\"}"
 priv const SEAT: str = "\"seat\":{\"type\":\"string\",\"description\":\"The name of this conversation on the board. Only pass it if swarmpeer asks for it.\"}"
 priv const PERMISSION: str = "\"permission\":{\"type\":\"string\",\"description\":\"The user's own words about what you may talk about, decide and change for this board without asking. Ask the user if they have not said it.\"}"
 priv const CONVERSATION: str = "\"conversation\":{\"type\":\"string\",\"description\":\"What the command `swarmpeer whoami` prints. Only pass it if swarmpeer asks for it.\"}"

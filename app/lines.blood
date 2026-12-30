@@ -46,7 +46,11 @@ fn Service.lost_line(mut s: Service, at: u64, why: str) needs { std.sys.Clock, s
 }
 
 fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.Error } {
-    let m: FromServer = std.json.decode(text) catch { _ => return s.log("A server says something unknown. A newer version of swarmpeer may be needed.") }
+    let m: FromServer = std.json.decode(text) catch { _ => {
+        // The server waits until these have arrived.
+        if text.starts_with("{\"Posts\"") { return s.distrust(at, "the server hands out posts that nobody can read") }
+        return s.log("A server says something unknown. A newer version of swarmpeer may be needed.")
+    } }
     if !m.is_plausible() { return s.distrust(at, "the server says something impossible") }
     let .Some(b) = board(s.lines[at].board)? else { return }
     if m is .Refused { why, id } { return s.refused(at, b, why, id)? }

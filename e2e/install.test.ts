@@ -91,14 +91,16 @@ esac\n`)
   // What fails in the middle is made good the next time.
   rmdirSync(at('.gemini/config/sidecars'))
   writeFileSync(at('.gemini/config/sidecars'), 'in the way')
-  writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": [}')
+  for (const path of ['.claude/settings.json', '.gemini/antigravity-cli/settings.json']) writeFileSync(at(path), '{"permissions": {"allow": [}')
   const first = sato.run('install').text
   assert.match(first, /Claude Code has the tools\.\nWhat Claude Code may do without asking: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts/)
-  assert.match(first, /Antigravity: cannot read .*sidecar\.json/)
+  assert.match(first, /Antigravity has the tools\.\nWhat Antigravity may do without asking: cannot change .*settings\.json: it is not plain JSON\. .*\nThe sidecar of the Antigravity app: cannot read .*sidecar\.json/)
   rmSync(at('.gemini/config/sidecars'))
+  writeFileSync(at('.gemini/antigravity-cli/settings.json'), '{}')
   writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": ["mcp__swarmpeer__read", "Bash(ls)"]}}')
   assert.match(sato.run('install').text, /Claude Code has the tools\.\nCodex has the tools\.\nAntigravity has the tools\./)
   assert.ok(existsSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json')))
+  assert.deepEqual(JSON.parse(text('.gemini/antigravity-cli/settings.json')).permissions.allow.length, 4)
   assert.deepEqual(JSON.parse(text('.claude/settings.json')).permissions.allow.map((r: string) => r.replace('mcp__swarmpeer__', '')), ['read', 'Bash(ls)', 'boards', 'post', 'ask_owner'])
   // After that, what the user changes stays.
   writeFileSync(at('.claude/settings.json'), '{}')
@@ -109,7 +111,7 @@ esac\n`)
   mkdirSync(at('.gemini/config/sidecars/swarmpeer'), { recursive: true })
   writeFileSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json'), '{"command":"my-own"}')
   for (const command of ['install', 'install', 'uninstall']) {
-    assert.match(sato.run(command).text, /Antigravity: it has something else called `swarmpeer`, which stays/)
+    assert.match(sato.run(command).text, /The sidecar of the Antigravity app: it has something else called `swarmpeer`, which stays/)
     // The user takes the rules away. That is no reason to begin again.
     if (command === 'install') writeFileSync(at('.gemini/antigravity-cli/settings.json'), '{}')
     else assert.equal(text('.gemini/antigravity-cli/settings.json'), '{}')
@@ -117,6 +119,12 @@ esac\n`)
     assert.equal(JSON.parse(text('.gemini/config/config.json')).sidecars?.swarmpeer, undefined)
   }
   assert.ok(!text('.gemini/config/mcp_config.json').includes('swarmpeer'), 'the other parts are independent')
+  // An app that does not get the tools gets no rules for them either.
+  chmodSync(at('.gemini/config/mcp_config.json'), 0o444)
+  assert.match(sato.run('install').text, /Antigravity: \S+\/mcp_config\.json is read-only/)
+  assert.equal(text('.gemini/antigravity-cli/settings.json'), '{}')
+  chmodSync(at('.gemini/config/mcp_config.json'), 0o644)
+  assert.equal(sato.run('uninstall').status, 0)
 
   assert.equal(sato.run('install').status, 0)
   writeFileSync(at('stuck'), '')

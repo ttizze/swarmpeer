@@ -19,7 +19,7 @@ pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock
     // Rules that could not be added are added the next time. Otherwise they stay as the user has them by then.
     let without_rules = p.file("without_rules.json")
     let apps = give_tools(user, own_path, true, names_in(read_file(without_rules)? ?? ""))
-    save_file(without_rules, std.json.encode([a.name.clone() for a in apps if a.missing != ""]), PRIVATE)?
+    save_file(without_rules, std.json.encode([a.name.clone() for a in apps if a.is_without_rules]), PRIVATE)?
     for a in apps { told.push(a.outcome("has the tools")) }
     told.push("Any other app: add an MCP server that runs `$own_path mcp`.\n\nApps that are open now find the tools once you open them again. Then tell your AI to create a swarmpeer board.")
     Reply { text: std.text.join(told, "\n"), failed }
@@ -163,31 +163,60 @@ WantedBy=default.target
 
 // The tools. T3 uses the settings of the agents that run in it.
 
-/// How it went for one of them. `missing` says why its rules could not change, or nothing. Without them, an app has the
-/// tools all the same, and asks before it uses them.
-priv struct App { name: str, tools: Result<(), Denied>, missing: str }
-
-priv fn App.outcome(a: App, well: str) -> str {
-    let told = outcome(a.name, well, a.tools)
-    if a.missing == "" { told } else { "$told\nWhat ${a.name} may do without asking: ${a.missing}" }
+/// How it went for one of them. Without its rules, an app has the tools all the same, and asks before it uses them.
+priv struct App {
+    name: str
+    tools: Result<(), Denied>
+    /// What else could not change.
+    problems: Vec<str> = []
+    is_without_rules: bool = false
 }
 
-/// `wanted` is false to take them away. An update leaves everything as the user has it, but some are still `without_rules`.
+priv fn App.outcome(a: App, well: str) -> str {
+    let told: Vec<str> = [outcome(a.name, well, a.tools)]
+    for problem in a.problems { told.push(problem.clone()) }
+    std.text.join(told, "\n")
+}
+
+/// Do something else for an app, which can fail by itself. Returns whether it did.
+priv fn App.also(mut a: App, what: str, done: Result<(), Denied>) -> bool {
+    let .Err(Denied { why }) = done else { return true }
+    a.problems.push("$what: $why")
+    false
+}
+
+/// Add the rules if the app has just got the tools, or `is_without` them since then. Otherwise the user may have changed
+/// them. `tools` says whether there was something to do for these.
+priv fn App.with_rules(name: str, tools: Result<bool, Denied>, path: str, rules: Vec<str>, wanted: bool, is_without: bool) -> App needs { std.sys.Fs } {
+    match tools {
+        .Err(e) => App { name: name.clone(), tools: .Err(e.clone()), is_without_rules: is_without }
+        .Ok(is_new) => {
+            let a = App { name: name.clone(), tools: .Ok(()) }
+            if is_new || is_without || !wanted { a.is_without_rules = !a.also("What $name may do without asking", try allow(path, rules, wanted)) }
+            a
+        }
+    }
+}
+
+/// `wanted` is false to take them away. An update leaves everything as the user has it.
 priv fn give_tools(user: str, own_path: str, wanted: bool, without_rules: Vec<str>) -> Vec<App> needs { System } {
     let all: Vec<App> = []
     let (claude, state) = if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
-    if is_there(claude) { all.push(app("Claude Code", try for_claude(claude, state, own_path, wanted, !wanted || without_rules.contains("Claude Code")))) }
-    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
-    if is_there(codex) { all.push(App { name: "Codex", tools: try for_codex("$codex/config.toml", own_path, wanted), missing: "" }) }
-    if is_there("$user/.gemini/config") { all.push(app("Antigravity", try for_antigravity("$user/.gemini", own_path, wanted, !wanted || without_rules.contains("Antigravity")))) }
-    all
-}
-
-priv fn app(name: str, done: Result<str, Denied>) -> App {
-    match done {
-        .Ok(missing) => App { name: name.clone(), tools: .Ok(()), missing: missing.clone() }
-        .Err(e) => App { name: name.clone(), tools: .Err(e.clone()), missing: "" }
+    if is_there(claude) {
+        all.push(App.with_rules("Claude Code", try for_claude(state, own_path, wanted), "$claude/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted, without_rules.contains("Claude Code")))
     }
+    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
+    if is_there(codex) { all.push(App { name: "Codex", tools: try for_codex("$codex/config.toml", own_path, wanted) }) }
+    let folder = "$user/.gemini"
+    if is_there("$folder/config") {
+        let tools = try for_antigravity("$folder/config/mcp_config.json", own_path, wanted)
+        let a = if is_there("$folder/antigravity-cli") {
+            App.with_rules("Antigravity", tools, "$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted, without_rules.contains("Antigravity"))
+        } else { App { name: "Antigravity", tools: if tools is .Err(e) { .Err(e.clone()) } else { .Ok(()) } } }
+        if a.tools is .Ok(_) && is_there("$folder/antigravity") { let _ = a.also("The sidecar of the Antigravity app", try sidecar("$folder/config", own_path, wanted)) }
+        all.push(a)
+    }
+    all
 }
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
@@ -206,19 +235,22 @@ priv fn has_to_change(entry: str, own_path: str, wanted: bool) -> bool fails { D
 /// What a settings file has under this name, as JSON.
 priv fn entry_in(path: str) -> str needs { std.sys.Fs } fails { Denied } { in_json(read_file(path)? ?? "", ["mcpServers", NAME])? }
 
-/// Its own command changes its settings, because running conversations change them too. Returns why its rules could not
-/// change, or nothing.
-priv fn for_claude(folder: str, state: str, own_path: str, wanted: bool, only_rules: bool) -> str needs { System } fails { Denied } {
-    let is_new = has_to_change(entry_in(state)?, own_path, wanted)?
-    let missing = if is_new || only_rules { why_not(try allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)) } else { "" }
-    if is_new {
-        let removed = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
-        let _ = if wanted { run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? } else { removed? }
-    }
-    missing
+/// Its own command changes its settings, because running conversations change them too. Returns whether there was
+/// something to do.
+priv fn for_claude(state: str, own_path: str, wanted: bool) -> bool needs { System } fails { Denied } {
+    if !has_to_change(entry_in(state)?, own_path, wanted)? { return false }
+    let removed = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
+    let _ = if wanted { run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? } else { removed? }
+    true
 }
 
-priv fn why_not(done: Result<(), Denied>) -> str { if done is .Err(Denied { why }) { why.clone() } else { "" } }
+/// Returns the same.
+priv fn for_antigravity(path: str, own_path: str, wanted: bool) -> bool needs { std.sys.Fs } fails { Denied } {
+    if !has_to_change(entry_in(path)?, own_path, wanted)? { return false }
+    let server = if wanted { "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}" } else { "" }
+    change_json(path, ["mcpServers", NAME], { _ => .Some(server.clone()) })?
+    true
+}
 
 priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sys.Fs } fails { Denied } {
     let tools = std.text.join(["\"$tool\":{\"approval_mode\":\"approve\"}" for tool in UNASKED], ",")
@@ -236,17 +268,6 @@ priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sy
 priv fn replace_file(path: str, before: str, after: str) needs { std.sys.Fs } fails { Denied } {
     if (read_file(path)? ?? "") != before { fail Denied { why: "$path has changed just now. Try again" } }
     save_file(path, after, PRIVATE)?
-}
-
-/// Returns the same.
-priv fn for_antigravity(folder: str, own_path: str, wanted: bool, only_rules: bool) -> str needs { std.sys.Fs } fails { Denied } {
-    let (path, server) = ("$folder/config/mcp_config.json", "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}")
-    let is_new = has_to_change(entry_in(path)?, own_path, wanted)?
-    let missing = if (is_new || only_rules) && is_there("$folder/antigravity-cli") { why_not(try allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)) } else { "" }
-    let beside: Result<(), Denied> = if is_there("$folder/antigravity") { try sidecar("$folder/config", own_path, wanted) } else { .Ok(()) }
-    if is_new { change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })? }
-    beside?
-    missing
 }
 
 /// The Antigravity app runs a program beside it, which gets texts into its conversations. Its own file is the last thing

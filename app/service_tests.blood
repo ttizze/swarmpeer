@@ -158,7 +158,12 @@ test "two boards never have the same name here, also if one of them is over" {
         // What is said late to the first one does not get onto the other one.
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         uses(mut s, "post", "{\"board\":\"API\",\"text\":\"for the first one\"}", claude("1"))?
-        assert answers(s)[0].failed && answers(s)[0].text.contains("no board called") && unsent_posts(BOARD_ID, 9)?.all({ p => p.kind == "profile" })
+        assert answers(s)[0].failed && answers(s)[0].text.contains("no board called")
+        uses(mut s, "post", "{\"re\":1,\"text\":\"for the first one\"}", claude("1"))?
+        assert answers(s)[0].failed && answers(s)[0].text.contains("missing board. There are: \"API2\"")
+        assert unsent_posts(BOARD_ID, 9)?.all({ p => p.kind == "profile" })
+        uses(mut s, "read", "{\"board\":\"API\"}", claude("1"))?
+        assert !answers(s)[0].failed && answers(s)[0].text.contains("The board is over.")
         // Whoever is invited hears the name that it has for everybody.
         uses(mut s, "invite", "{\"board\":\"API2\"}", claude("1"))?
         let w = s.waiters[0].clone()
@@ -248,13 +253,12 @@ test "an agent only takes away what waits for a seat if that is certainly its ow
 }
 
 test "what a tool wants from one board happens there or nowhere" {
-    for (name, given) in [("invite", "{}"), ("remove_member", "{\"name\":\"Tanaka\"}")] {
+    for (name, given) in [("invite", "{\"board\":\"API\"}"), ("remove_member", "{\"board\":\"API\",\"name\":\"Tanaka\"}")] {
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
             let s = service_with(board_that("open"))?
             add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")?
             s.lines.push(Line { board: "c", id: 2, ready: true })
             for id in ["b", "c"] { let _ = sql"INSERT INTO members(board, id, name, here) VALUES($id, $TANAKA, 'Tanaka', 1)".exec()? }
-            // The agent does not say which board, because its conversation is only on this one.
             let _ = s.take_seat("b", someone("1"))?
             uses(mut s, name, given, claude("1"))?
             s.plan()?

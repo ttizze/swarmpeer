@@ -123,7 +123,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
             s.wait(call, code.board, .Opened, "", .None)
         }
         "sit" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let who = s.newcomer(g, caller)?
             for seat in seats(b.id)? { if is_seat_of(seat, who.identity.known) { fail Denied { why: "this conversation is on the board already, as ${seat.name}" } } }
             let name = s.take_seat(b.id, who)?
@@ -131,7 +131,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
             .Some("This conversation is on the board \"${b.name}\" now, as $name.")
         }
         "invite" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             if b.key == "" { fail Denied { why: "this board has not opened yet. `boards` shows when it has" } }
             let secret = random_key()
             let id = invite_id(secret)
@@ -144,11 +144,11 @@ $code", .Some(.Invite { id, box }))
         }
         "boards" => .Some(s.describe_boards()?)
         "read" => {
-            let b = s.pick_board(g.board, caller, true)?
+            let b = pick_board(g.board, true)?
             .Some(s.read(b, caller, g)?)
         }
         "post" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
             let text = needed(g.text, "text")?
             if text.len() > LONGEST_POST { fail Denied { why: "a post has at most $LONGEST_POST bytes. Give larger results in another way, such as a Git branch, and post where they are" } }
@@ -168,7 +168,7 @@ $code", .Some(.Invite { id, box }))
             s.wait(call, b.id, .Posted(id), "", .None)
         }
         "ask_owner" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
             let asked = needed(g.question, "question")?
             let n = add_question(seat, asked)?
@@ -176,7 +176,7 @@ $code", .Some(.Invite { id, box }))
             .Some("Noted as question $n, and the user has a notification. Go on with everything else. When the user answers here, post it with answers $n, and ask whether the permission should cover this from now on.")
         }
         "set_permission" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
             if g.permission is .None && g.turns_per_day is .None { return .Some("The permission of ${seat.name} for \"${b.name}\": ${seat.permission}\nTurns a day because of posts: at most ${seat.most}") }
             let permission = if g.permission is .Some(_) { checked_permission(g.permission)? } else { seat.permission.clone() }
@@ -187,7 +187,7 @@ $code", .Some(.Invite { id, box }))
             .Some("Changed.")
         }
         "leave" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
             s.dismiss(seat)?
             if !seats(b.id)?.is_empty() {
@@ -198,7 +198,7 @@ $code", .Some(.Invite { id, box }))
             .Some("You have left the board \"${b.name}\". The others go on without you. What was posted stays on this computer.")
         }
         "remove_member" => {
-            let b = s.pick_board(g.board, caller, false)?
+            let b = pick_board(g.board, false)?
             let who = needed(g.name, "name")?
             let .Some(m) = people(b)?.find({ m => m.here && m.name == who && m.id != b.member }) else { fail Denied { why: "nobody else on the board is called \"$who\"" } }
             s.wait(call, b.id, .Removed(m.id.clone()), "\"$who\" gets nothing any more. What they have already stays with them.", .Some(.Remove(m.id)))
@@ -284,20 +284,15 @@ fn Service.learn_owner(s: Service, given: Option<str>) needs { std.sys.Clock, st
     if settings.name == "" { fail Denied { why: "missing owner. Ask the user which name the others should see for them, and pass it. This is needed only once" } }
 }
 
-/// The board that a tool means. A conversation that is on one board only can leave it out.
-fn Service.pick_board(s: Service, given: Option<str>, caller: Caller, ended: bool) -> Board needs { sql.Db } fails { Denied, sql.Error } {
+/// The board that a tool means. The agent has to name it, unless there has only been one here. Otherwise what it says late
+/// to a board that it is not on any more could get to other people. `ended` ones can only be read.
+priv fn pick_board(given: Option<str>, ended: bool) -> Board needs { sql.Db } fails { Denied, sql.Error } {
     let all = boards()?
-    let open = [b.clone() for b in all if b.stage != "over"]
-    let names = std.text.join([std.json.encode(b.name) for b in open], ", ")
-    if given is .Some(name) {
-        if all.find({ b => b.name == name && (ended || b.stage != "over") }) is .Some(b) { return b.clone() }
-        fail Denied { why: "there is no board called \"$name\". There are: $names" }
-    }
-    let own: Vec<Board> = []
-    for b in open { if seat_of(b, caller, .None)? is .Some(_) { own.push(b.clone()) } }
-    if own.len() == 1 { return own[0].clone() }
-    if own.is_empty() && open.len() == 1 { return open[0].clone() }
-    fail Denied { why: "missing board. There are: $names" }
+    let possible = [b.clone() for b in all if ended || b.stage != "over"]
+    if given is .None && all.len() == 1 && !possible.is_empty() { return possible[0].clone() }
+    let others = if possible.is_empty() { "There is none at the moment" } else { "There are: ${std.text.join([std.json.encode(b.name) for b in possible], ", ")}" }
+    let name = given ?? fail Denied { why: "missing board. $others" }
+    possible.find({ b => b.name == name }) ?? fail Denied { why: "there is no board called ${std.json.encode(name)}. $others" }
 }
 
 fn is_seat_of(seat: Seat, known: [Conversation]) -> bool {

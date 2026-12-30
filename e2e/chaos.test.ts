@@ -26,8 +26,9 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  // Handing over takes a moment, so that it can be interrupted.
-  sato.agent('codex', 'sleep 0.1; for last; do :; done; printf "%s\\n=====\\n" "$last" >> "$GOT"\n')
+  // Handing over takes a moment, so that it can be interrupted. Two of these may write at the same time, and a shell writes
+  // line by line.
+  sato.agent('codex', 'sleep 0.1; for last; do :; done; printf "%s\\n=====\\n" "$last" > "$GOT.$$"; cat "$GOT.$$" >> "$GOT"\n')
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await a.use('set_permission', { board: 'API', seat: 'codex', turns_per_day: 1_000_000 })

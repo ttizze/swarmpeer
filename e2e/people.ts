@@ -150,9 +150,11 @@ export class Conversation {
       this.entrance = createServer((line) => {
         let text = ''
         line.on('data', (d) => (text += d)).on('end', () => {
-          const [auth, message] = text.trim().split('\n').map((l) => JSON.parse(l))
-          assert.deepEqual(auth, { type: 'auth', token: `token of ${id}` })
-          this.got.push(message.message.content)
+          // A service that was killed while it wrote leaves only a part of this.
+          const [auth, message, end] = text.split('\n')
+          if (end === undefined) return
+          assert.deepEqual(JSON.parse(auth!), { type: 'auth', token: `token of ${id}` })
+          this.got.push(JSON.parse(message!).message.content)
         })
       }).listen(path)
       this.entrance.unref()
