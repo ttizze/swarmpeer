@@ -4,13 +4,16 @@ namespace swarmpeer
 /// How many posts a conversation gets at once.
 priv const AT_ONCE: u64 = 10
 priv const DAY: u64 = 86400
-/// Until open conversations have told a new service that they are open. More than `Staying.stay` pauses.
+/// Until it is clear which conversations are open, once the service has begun or an app has ended. More than `Staying.stay`
+/// pauses.
 priv const SETTLING: u64 = 5000
 /// Pauses after a failure. Each one is longer than the last.
 priv const FIRST_PAUSE: u64 = 5000
 priv const LONGEST_PAUSE: u64 = 60 * MINUTE
 /// How often to look whether the app that has a conversation open has taken a text. It looks every 10 seconds itself.
 priv const LOOK: u64 = 1000
+/// After so many times, the owner hears of it. An app may have a lot to do before it takes a text.
+priv const MANY_LOOKS: u64 = 600
 /// Of what a command puts out, only the beginning matters. In bytes.
 priv const LONGEST_OUTPUT: u64 = 1000000
 
@@ -22,10 +25,14 @@ fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Turn>) needs { He
         // It may be on several boards, and may have sat down again in another way since that turn began.
         if s.turns.any({ t => t.seat.id == seat.id || is_seat_of(seat, t.seat.known()) }) { continue }
         if s.rests.any({ r => r.seat == seat.id && r.until > now }) { continue }
-        let posts = waiting_for(seat, AT_ONCE)?
-        if posts.is_empty() { continue }
         let open = [o.caller.clone() for o in s.open]
         let way = way_into(seat, open)
+        let is_ready = ready is .Some(r) && r.seat.id == seat.id && r.seat.agent == seat.agent && r.seat.session == seat.session
+        // Whoever is open goes on with what they have. Codex only tells that when it is asked for the conversation.
+        let is_elsewhere = is_ready && ready is .Some(r) && r.step is .Talking(c) && !c.is_in_background()
+        if is_elsewhere || !(way is .Background { .. }) { let _ = move_handovers(seat, "unsure", "given")? }
+        let posts = waiting_for(seat, AT_ONCE)?
+        if posts.is_empty() { continue }
         if way is .Wait(hint) {
             s.notify_once("waits ${seat.id}", b.name, "Posts wait for your ${seat.name}. $hint")
             continue
@@ -36,7 +43,6 @@ fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Turn>) needs { He
         }
         if !s.may_have_turn(b, seat) { continue }
         let seat = Seat { path: places_for(seat, open), ..seat.clone() }
-        let is_ready = ready is .Some(r) && r.seat.id == seat.id && r.seat.agent == seat.agent && r.seat.session == seat.session
         if !is_ready && s.gets_ready(seat, way) { continue }
         count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
@@ -120,9 +126,23 @@ priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Fs.exists(installed) ?? false { installed } else { "t3" }
 }
 
-/// The conversation has what it was given.
-fn Service.handed(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Error } {
-    end_handing(seat, "handed")?
+/// An open conversation has what it was given. It goes on with that until it has answered whatever needs a reply.
+fn Service.arrived(mut s: Service, t: Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for p in t.posts { if !p.wants_reply { set_handover(t.seat, p.id, "handed")? } }
+    let _ = move_handovers(t.seat, "handing", "given")?
+    s.forget_trouble(t.seat)
+    if t.has_closed { s.may_have_closed(t.seat)? }
+}
+
+/// Maybe the conversation was closed before it has answered everything. If it is not opened again at once, it goes on in the
+/// background.
+fn Service.may_have_closed(mut s: Service, seat: Seat) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if move_handovers(seat, "given", "unsure")? { s.pause(seat, moment() + SETTLING, 0) }
+}
+
+/// An agent in the background does nothing more for what it was given.
+fn Service.finished(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Error } {
+    let _ = move_handovers(seat, "handing", "handed")?
     s.forget_trouble(seat)
 }
 
@@ -147,7 +167,7 @@ fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Erro
 
 /// Something went wrong. Try again after a pause.
 fn Service.failed(mut s: Service, seat: Seat, why: str) needs { Here } fails { sql.Error } {
-    end_handing(seat, "waiting")?
+    let _ = move_handovers(seat, "handing", "waiting")?
     let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
     s.notify_once("failed ${seat.id}", name_of(seat.board)?, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
@@ -168,17 +188,23 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs {
                 for l in lines { s.effects.push(.Send { id: t.id, text: l.clone() }) }
                 true
             }
-            .Open => return .Some(move t)
+            .Open => {
+                let _ = move_handovers(t.seat, "handing", "waiting")?
+                return .Some(move t)
+            }
             .Later => {
                 t.due = moment() + LOOK
+                t.looks += 1
+                if t.looks == MANY_LOOKS { s.notify_once("waits ${t.seat.id}", name_of(t.seat.board)?, "Posts wait for your ${t.seat.name}. It takes them as soon as it has done what it is doing. If you have stopped it there, tell it to go on.") }
                 true
             }
             .Taken => {
-                s.handed(t.seat)?
+                s.arrived(t)?
                 false
             }
             .Done { session, refused } => s.has_more_for(mut t, session, refused)?
             .Failed(why) => {
+                if !t.posts.is_empty() && t.step is .Talking(c) && !c.has_text() { uncount_turn(t.seat)? }
                 s.broke_off(t, why)?
                 false
             }
@@ -195,8 +221,9 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs {
 /// An agent in the background has done what it was given, in this `session`. Returns whether it hears once more, because
 /// somebody still waits for an answer.
 fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool) -> bool needs { Here } fails { sql.Error } {
-    s.handed(t.seat)?
     let .Some(b) = board(t.seat.board)? else { return false }
+    let open = unanswered(b, t.seat)?
+    s.finished(t.seat)?
     // From now on the seat belongs to the conversation that the agent has begun. But the old one may have sat down again in
     // another way.
     if !t.reminded && session != t.seat.session {
@@ -208,7 +235,6 @@ fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool
     t.seat = seat_by_id(t.seat.id)? ?? return false
     // It would do the same again, and nothing else could get through.
     if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
-    let open = unanswered(b, t.seat, t.posts)?
     if open.is_empty() || refused || t.reminded || !s.may_have_turn(b, t.seat) {
         s.tell_of_silence(b, t.seat, open)
         return false
@@ -216,9 +242,9 @@ fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool
     let .Talking(client) = t.step else { return false }
     let going = client.clone()
     count_turn(t.seat)?
+    for p in open { set_handover(t.seat, p.id, "handing")? }
     s.effects.push(.Send { id: t.id, text: going.tell(reminder(b, t.seat, open), random_id()) })
     t.step = .Talking(going)
-    t.posts = open
     t.reminded = true
     true
 }
@@ -241,7 +267,7 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
                 .None => s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer")?
             }
         }
-        .Giving => if code == 0 { s.handed(t.seat)? } else {
+        .Giving => if code == 0 { s.arrived(t)? } else {
             if code != STOPPED { uncount_turn(t.seat)? }
             s.failed(t.seat, why)?
         }
@@ -253,12 +279,13 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
 /// An agent in the background could not go on.
 fn Service.broke_off(mut s: Service, t: Turn, why: str) needs { Here } fails { sql.Error } {
     let .Some(b) = board(t.seat.board)? else { return }
-    let open = unanswered(b, t.seat, t.posts)?
-    if t.reminded { return s.tell_of_silence(b, t.seat, open) }
-    // What it has answered is done, whatever has gone wrong after that.
-    let done = answered(b, t.seat, t.posts)?
-    if open.is_empty() && !done.is_empty() { return s.handed(t.seat)? }
-    for p in done { set_handover(t.seat, p.id, "handed")? }
+    let open = unanswered(b, t.seat)?
+    // If it has answered everything, it has done its work, whatever has gone wrong after that. And it is reminded only once.
+    if t.reminded || (open.is_empty() && t.posts.any({ p => p.wants_reply })) {
+        s.finished(t.seat)?
+        s.tell_of_silence(b, t.seat, open)
+        return
+    }
     // The owner has not started anything there, and may wonder why an app complains.
     s.failed(t.seat, "its app could not go on with the conversation in the background ($why)")?
 }

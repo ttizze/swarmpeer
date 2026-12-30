@@ -161,6 +161,7 @@ $code", .Some(.Invite { id, box }))
             let wants_reply = g.needs_reply ?? answered is .None
             let to = receivers(people(b)?, b.member, seat.name, g.to ?? [], answered, wants_reply)?
             if g.answers is .Some(n) && !close_question(seat, n)? { fail Denied { why: "the user has no open question $n from this conversation. `boards` shows the open ones" } }
+            if answered is .Some(p) { set_handover(seat, p.id, "handed")? }
             let id = random_id()
             let _ = add_post(b.id, Post {
                 id: id.clone(), n: 0, member: b.member.clone(), kind: "message", seat: seat.name.clone(), receivers: std.json.encode(to),
@@ -272,6 +273,18 @@ fn Service.is_active(mut s: Service, caller: Caller, has_opened: bool) needs { H
     }
 }
 
+/// An app is not open any more. If it does not tell its conversations, it may have been any of its agent.
+fn Service.has_closed(mut s: Service, caller: Caller) needs { Here } fails { sql.Error } {
+    for b in boards()? {
+        for seat in seats(b.id)? {
+            if !is_seat_of(seat, caller.identity.known) && (caller.complete || !is_app_of(caller.app, seat.agent)) { continue }
+            // It may take something at its very end.
+            for t in mut s.turns { if t.seat.id == seat.id { t.has_closed = true } }
+            s.may_have_closed(seat)?
+        }
+    }
+}
+
 priv fn checked_permission(permission: Option<str>) -> str fails { Denied } {
     let .Some(p) = permission else {
         fail Denied { why: "missing permission. Ask the user what this AI may talk about, decide and change on this board without asking, and pass their words" }
@@ -368,7 +381,7 @@ fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs
     let all = people(b)?
     if g.post is .Some(n) {
         let .Some(p) = post_numbered(b.id, n)? else { fail Denied { why: "there is no post $n here" } }
-        if seat is .Some(own) { s.has_read(own, [p.clone()])? }
+        if seat is .Some(own) { s.has_read(own, [p.clone()], caller)? }
         return describe(b, all, p, WHOLE, wall_time())
     }
     let notes: Vec<str> = []
@@ -387,7 +400,7 @@ fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs
     if seat is .Some(own) {
         notes.push("Your owner's permission for this board: ${std.json.encode(own.permission)}")
         if before is .None { let _ = sql"UPDATE seats SET read = ${b.seen} WHERE id = ${own.id}".exec()? }
-        s.has_read(own, posts)?
+        s.has_read(own, posts, caller)?
     } else {
         let possible = std.text.join([seat.name.clone() for seat in possible_seats(b, caller)?], " or ")
         if possible != "" { notes.push("If this conversation is on the board as $possible, pass that name as `seat`. Then you see what is new for it.") }
@@ -399,14 +412,19 @@ ${std.text.join(notes, "\n")}
 ${std.text.join(texts, "\n\n")}"
 }
 
-/// The conversation has these posts now, so they do not have to be handed over any more.
-fn Service.has_read(mut s: Service, seat: Seat, posts: Vec<Post>) needs { sql.Db } fails { sql.Error } {
+/// The conversation has these posts now, so they do not have to be handed over any more. An agent in the background only
+/// goes on with those for the seat that it works for, so the others still have to come.
+fn Service.has_read(mut s: Service, seat: Seat, posts: Vec<Post>, caller: Caller) needs { sql.Db } fails { sql.Error } {
+    if caller.seat != "" && caller.seat != seat.id { return }
     let taken: i64 = 0
-    for p in posts { taken += sql"UPDATE handovers SET stage = 'handed' WHERE seat = ${seat.id} AND post = ${p.id} AND stage = 'waiting'".exec()? }
+    for p in posts {
+        let stage = if !p.wants_reply { "handed" } else if caller.seat != "" { "handing" } else { "given" }
+        taken += sql"UPDATE handovers SET stage = $stage WHERE seat = ${seat.id} AND post = ${p.id} AND stage = 'waiting'".exec()?
+    }
     if taken > 0 && waiting_for(seat, 1)?.is_empty() { s.forget_trouble(seat) }
 }
 
-/// More unsent posts are not counted.
+/// More posts that wait are not counted.
 priv const MANY: u64 = 1000
 
 /// All boards, with their members and what waits.
@@ -422,7 +440,7 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
         }
         for seat in seats(b.id)? {
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
-            let waiting = sql"SELECT count(*) FROM handovers WHERE seat = ${seat.id} AND stage = 'waiting'".scalar<u64>()?
+            let waiting = waiting_for(seat, MANY)?.len()
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }
             for q in open_questions(seat)? { lines.push("  Your ${seat.name} waits for the user's answer to question ${q.n}: ${q.text}") }
         }

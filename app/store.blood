@@ -214,7 +214,7 @@ pub fn seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
 
 /// The ones on open boards for which something waits. Whoever has waited longest comes first.
 pub fn waiting_seats() -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT s.* FROM seats s JOIN boards b ON b.id = s.board JOIN handovers h ON h.seat = s.id WHERE b.stage = 'open' AND NOT s.gone AND h.stage = 'waiting' GROUP BY s.id ORDER BY min(h.rowid)".query_as<Seat>()?
+    sql"SELECT s.* FROM seats s JOIN boards b ON b.id = s.board JOIN handovers h ON h.seat = s.id WHERE b.stage = 'open' AND NOT s.gone AND h.stage IN ('waiting', 'unsure') GROUP BY s.id ORDER BY min(h.rowid)".query_as<Seat>()?
 }
 
 pub fn seat_by_id(id: str) -> Option<Seat> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM seats WHERE id = $id".query_opt<Seat>()? }
@@ -231,7 +231,7 @@ pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
 /// What is meant for it, and what it has asked, waits for the same conversation to come back.
 pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE seats SET gone = 1 WHERE id = ${s.id}".exec()?
-    end_handing(s, "waiting")?
+    let _ = move_handovers(s, "handing", "waiting")?
 }
 
 // Posts.
@@ -295,35 +295,28 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
     sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND n > ${s.read} AND n < $before AND kind = 'message' AND NOT (member = ${b.member} AND seat = ${s.name}) AND id NOT IN (SELECT post FROM handovers WHERE seat = ${s.id})".scalar<u64>()?
 }
 
-// What has to get into conversations. `stage` is `waiting`, `handing` or `handed`.
+// What has to get into conversations. `stage` is one of these: `waiting`, `handing` while it is on its way or an agent in the
+// background works on it, `given` while an open conversation has it and still has to answer, `unsure` once that may have been
+// closed, and `handed`, which is the end.
 
+/// What a seat has to get. Something `unsure` only stays so until it is clear whether the conversation is open.
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage IN ('waiting', 'unsure') ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
-/// Those that have an answer from this seat.
-pub fn answered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    let done: Vec<Post> = []
-    for p in posts {
-        if sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND re = ${p.id} AND member = ${b.member} AND seat = ${s.name}".scalar<u64>()? > 0 { done.push(p.clone()) }
-    }
-    done
-}
-
-/// Those that want a reply and have none from this seat. Once a board is over, nobody waits for one.
-pub fn unanswered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+/// What an agent in the background still has to answer. Once a board is over, nobody waits for that.
+pub fn unanswered(b: Board, s: Seat) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     if b.stage != "open" { return [] }
-    let done = answered(b, s, posts)?
-    [p.clone() for p in posts if p.wants_reply && !done.any({ d => d.id == p.id })]
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'handing' AND p.wants_reply ORDER BY p.n".query_as<Post>()?
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO handovers(seat, post, stage) VALUES(${s.id}, $post, $stage) ON CONFLICT(seat, post) DO UPDATE SET stage = excluded.stage".exec()?
 }
 
-/// What a seat is being given has arrived there, or has to be given again.
-pub fn end_handing(s: Seat, stage: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = $stage WHERE seat = ${s.id} AND stage = 'handing'".exec()?
+/// The same for everything of a seat that is at one stage. Returns whether there was something.
+pub fn move_handovers(s: Seat, from: str, to: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE handovers SET stage = $to WHERE seat = ${s.id} AND stage = $from".exec()? > 0
 }
 
 // What an agent has asked its owner. The numbers are the same for all boards of this computer.

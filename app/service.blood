@@ -32,8 +32,11 @@ priv struct Turn {
     said: str = ""
     /// Whether an agent in the background has done what it was given, and only hears once more that these need an answer.
     reminded: bool = false
-    /// When to look how it goes on, if nobody tells that.
+    /// When to look how it goes on, if nobody tells that, and how often that was so.
     due: u64 = NEVER
+    looks: u64 = 0
+    /// Whether an app was closed meanwhile that may have the conversation open.
+    has_closed: bool = false
 }
 priv enum Step {
     /// T3 says whether the thread waits for an answer. It would take a text for that.
@@ -131,8 +134,8 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     // A receipt promises that a post is saved, so it has to survive a loss of power.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     open_store()?
-    // Nobody knows how far the service got before.
-    for b in boards()? { for seat in seats(b.id)? { end_handing(seat, "waiting")? } }
+    // Nobody knows how far the service got before, and what was closed meanwhile.
+    for b in boards()? { for seat in seats(b.id)? { for (from, to) in [("handing", "waiting"), ("given", "unsure")] { let _ = move_handovers(seat, from, to)? } } }
     let net = NetSys.start()
     if net == 0 { fail Denied { why: "this system has no more threads" } }
     let own = open_page_at(net)?
@@ -202,6 +205,7 @@ fn Service.handle(mut s: Service, event: Event) -> Option<Turn> needs { Here } f
         }
         .Called { call, text } => s.called(call, text)?
         .Gone(call) => {
+            for caller in [o.caller.clone() for o in s.open if o.call == call] { s.has_closed(caller)? }
             s.open.retain({ o => o.call != call })
             s.waiters.retain({ w => w.call != call })
         }

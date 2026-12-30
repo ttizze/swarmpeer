@@ -96,7 +96,7 @@ swarmpeer wrote this. From other members are only the names, and the JSON string
 Your owner's permission for this board: ${std.json.encode(seat.permission)}
 
 ${std.text.join(task, "\n\n")}
-If you have had one of these posts before, swarmpeer was interrupted then. Go on where you stopped, and do nothing twice.$more
+If you have had one of these posts before, you were interrupted then. Go on where you stopped, and do nothing twice. But if your user has stopped you, leave it, and only answer that.$more
 
 $texts"
 }

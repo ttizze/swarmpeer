@@ -222,7 +222,7 @@ test('an app that does not tell the conversation has its agent find out', async 
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.codex()
+  sato.codex(0)
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   // Everything that is missing is asked for at once.
   const { failed, text } = await a.try('create_board', { name: 'API' })
@@ -242,7 +242,7 @@ test('an agent that is a part of an app is found there', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.codex()
+  sato.codex(0)
   mkdirSync(`${sato.home}/app`)
   renameSync(`${sato.home}/bin/codex`, `${sato.home}/app/codex`)
   copyFileSync(process.execPath, `${sato.home}/app/node`, constants.COPYFILE_FICLONE)

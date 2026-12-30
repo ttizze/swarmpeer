@@ -27,7 +27,7 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   // Handing over takes a moment, so that it can be interrupted.
-  sato.codex('sleep 0.1')
+  sato.codex(100)
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await a.use('set_permission', { board: 'API', seat: 'codex', turns_per_day: 1_000_000 })
@@ -138,12 +138,12 @@ test('whatever people do on their boards, and whatever is killed, they can go on
     return (query: string) => db.prepare(query).all().map((row) => Object.values(row).join('|'))
   })
   const waiting = `SELECT 'not sent', text FROM posts WHERE n = 0 AND refused = ''
-    UNION ALL SELECT h.stage, s.name || ' has not: ' || p.text FROM handovers h JOIN seats s ON s.id = h.seat JOIN posts p ON p.id = h.post WHERE h.stage <> 'handed' AND NOT s.gone`
+    UNION ALL SELECT h.stage, s.name || ' has not: ' || p.text FROM handovers h JOIN seats s ON s.id = h.seat JOIN posts p ON p.id = h.post WHERE h.stage NOT IN ('given', 'handed') AND NOT s.gone`
   await until('everything', () => stored.every((rows) => !rows(waiting).length), 20).catch(() => assert.deepEqual(stored.map((rows) => rows(waiting)), [[], [], []]))
   // What a conversation is said to have, it has.
   for (const one of all) if (one.isSure) {
     const given = stored[people.indexOf(one.p)]!(`SELECT p.text FROM handovers h JOIN seats s ON s.id = h.seat JOIN posts p ON p.board = s.board AND p.id = h.post
-      WHERE h.stage = 'handed' AND s.session = '${one.id}'`).map((text) => text.split('.')[0]!)
+      WHERE h.stage IN ('given', 'handed') AND s.session = '${one.id}'`).map((text) => text.split('.')[0]!)
     const all = heard(one).join('\n')
     assert.deepEqual(given.filter((text) => !all.includes(`text: "${text}.`)), [], `${one.p.name}-${one.id}`)
   }

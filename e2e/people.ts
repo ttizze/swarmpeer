@@ -117,23 +117,13 @@ export class Person {
     writeFileSync(path, `#!/bin/sh\nGOT="${this.home}/${name}.got"\n${script}`)
     chmodSync(path, 0o755)
   }
-  /** Codex, while some app has its conversation open. That app takes at once what comes into the queue. */
-  codex(before = ':') {
-    this.agent('codex', `while read -r line; do
-  id=\${line#*'"id":'}; id=\${id%%,*}
-  case "$line" in
-    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{}}';;
-    *'"method":"thread/resume"'*) echo '{"id":'"$id"',"error":{"code":-32600,"message":"thread thread-1 already has an active writer"}}';;
-    *'"method":"thread/queue/add"'*) ${before}; printf '%s\\n' "$line" > "$GOT.$$"; cat "$GOT.$$" >> "$GOT"
-      echo '{"id":'"$id"',"result":{"queuedSubmission":{"id":"q'"$id"'"}}}';;
-    *'"method":"thread/queue/list"'*) echo '{"id":'"$id"',"result":{"data":[]}}';;
-  esac
-done\n`)
+  /** Codex. If an app has the conversation open, that one is `busy`, or takes a text after so many milliseconds. */
+  codex(app?: 'busy' | number) {
+    this.agent('codex', `exec "${process.execPath}" "${root}e2e/codex.mjs" "$HOME" "$GOT"\n`)
+    if (app !== undefined) writeFileSync(`${this.home}/open`, `${app}`)
   }
   /** What the app has taken. Somebody may still be writing after the last line. */
-  codexGot(): { threadId: string; text: string }[] {
-    return this.got('codex').split('\n').slice(0, -1).map((l) => JSON.parse(l).params).map(({ threadId, input }) => ({ threadId, text: input[0].text }))
-  }
+  codexGot(): { threadId: string; text: string }[] { return this.got('app').split('\n').slice(0, -1).map((l) => JSON.parse(l)) }
   got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
 
   /** What an agent finds out about its conversation in its shell. */

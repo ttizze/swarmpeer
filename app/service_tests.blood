@@ -37,24 +37,32 @@ priv fn gets_ready(mut s: Service) needs { Here } fails { sql.Error } {
     // Claude starts its tools before it answers, and one of them is swarmpeer.
     let seat = s.turns[0].seat.clone()
     if seat.agent == CLAUDE { s.called(99, std.json.encode(Asking { token: "", call: .Here(Caller { seat: seat.id.clone(), entrance: .Socket { path: "/its own", token: "t" }, ..claude(seat.session) }) }))? }
-    puts_out(mut s, if s.turns[0].seat.agent == CODEX { "{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}}" } else { "{\"id\":2,\"result\":{}}" })?
+    if s.turns[0].seat.agent != CODEX { return answers_it(mut s, "\"result\":{}")? }
+    answers_it(mut s, "\"result\":{\"data\":[]}")?
+    answers_it(mut s, OPEN_ELSEWHERE)?
 }
+/// The agent of the first turn answers what it was asked last.
+priv fn answers_it(mut s: Service, answer: str) needs { Here } fails { sql.Error } {
+    let .Talking(c) = s.turns[0].step else { assert false; return }
+    puts_out(mut s, "{\"id\":${c.last},$answer}")?
+}
+priv const OPEN_ELSEWHERE: str = "\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}"
 /// The first conversation takes what it is given. Codex's app takes it out of the queue.
 priv fn takes_it(mut s: Service) needs { Here } fails { sql.Error } {
-    let .Talking(c) = s.turns[0].step else { return ends(mut s, 0)? }
-    let last = c.last
-    puts_out(mut s, "{\"id\":$last,\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}}")?
+    if s.turns[0].step is .Giving { return ends(mut s, 0)? }
+    answers_it(mut s, "\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}")?
     assert s.patience(moment()) <= LOOK + 1
     s.plan(s.turns[0].due, .None)?
-    puts_out(mut s, "{\"id\":${last + 1},\"result\":{\"data\":[]}}")?
+    answers_it(mut s, "\"result\":{\"data\":[]}")?
 }
 /// The agent in the background comes to the end of what it was told.
 priv fn finishes(mut s: Service) needs { Here } fails { sql.Error } {
     let .Talking(c) = s.turns[0].step else { assert false; return }
-    let n = c.last
-    if c.protocol == .Acp { return puts_out(mut s, "{\"id\":$n,\"result\":{\"stopReason\":\"end_turn\"}}")? }
-    puts_out(mut s, "{\"id\":$n,\"result\":{\"turn\":{\"id\":\"turn $n\"}}}")?
-    puts_out(mut s, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn $n\",\"status\":\"completed\"}}}")?
+    let turn = "turn ${c.last}"
+    if c.protocol == .Acp { return answers_it(mut s, "\"result\":{\"stopReason\":\"end_turn\"}")? }
+    answers_it(mut s, "\"result\":{\"turn\":{\"id\":\"$turn\"}}")?
+    puts_out(mut s, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"$turn\",\"status\":\"completed\"}}}")?
+    answers_it(mut s, "\"result\":{\"data\":[]}")?
 }
 /// How often the owner is told something with these words.
 priv fn news(s: Service, words: str) -> u64 { s.effects.count({ e => e is .Run { program, .. } && std.json.encode(program).contains(words) }) }
@@ -463,12 +471,181 @@ test "another board does not get in between once the app of a conversation is re
     }
 }
 
+/// An app that is open, with a conversation if it tells that.
+priv fn opens(mut s: Service, call: u64, agent: str, id: str) needs { Here } fails { sql.Error } {
+    let caller = if agent == CLAUDE { Caller { entrance: .Socket { path: "/s", token: "t" }, app: "claude-code", ..claude(id) } } else { Caller { app: "codex-mcp-client" } }
+    s.called(call, std.json.encode(Asking { token: "", call: .Here(caller) }))?
+}
+/// What a seat has at a stage.
+priv fn at_stage(stage: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    [p.n for p in sql"SELECT p.* FROM handovers h JOIN posts p ON p.id = h.post WHERE h.stage = $stage ORDER BY p.n".query_as<Post>()?]
+}
+/// The service goes on after all pauses are over.
+priv fn goes_on_later(mut s: Service) needs { Here } fails { sql.Error } {
+    s.rests.clear()
+    s.plan(moment(), .None)?
+}
+
+/// A service whose conversation has two posts that it has not answered, and one that needs no reply. It has read one of them
+/// before that could arrive. Another conversation of the same agent is open, too.
+priv fn with_open_work(agent: str) -> Service needs { Here } fails { sql.Error } {
+    let s = service_with(board_that("open"))?
+    let _ = s.take_seat("b", known_as("$agent:1"))?
+    for (call, id) in [(1u64, "1"), (2, "2")] { opens(mut s, call, agent, id)? }
+    hears(mut s, .Posts([handed_out(n, TANAKA, for_seat(agent)) for n in 1u64..=3]))?
+    let _ = sql"UPDATE posts SET wants_reply = 0 WHERE n = 2".exec()?
+    uses(mut s, "read", "{\"post\":3}", the_open_one(agent))?
+    s.plan(moment(), .None)?
+    if agent == CODEX { gets_ready(mut s)? }
+    takes_it(mut s)?
+    assert s.turns.is_empty() && at_stage("given")? == [1, 3] && at_stage("handed")? == [2]
+    s
+}
+priv fn the_open_one(agent: str) -> Caller { Caller { identity: known_as("$agent:1").identity, app: "$agent-x" } }
+
+test "a conversation that is closed before it has answered goes on in the background" {
+    for agent in [CLAUDE, CODEX] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = with_open_work(agent)?
+            goes_on_later(mut s)?
+            assert s.turns.is_empty()
+            s.effects.clear()
+            let _ = s.handle(.Gone(1))?
+            // It may be opened again at once.
+            s.plan(moment(), .None)?
+            assert s.turns.is_empty() && s.patience(moment()) <= SETTLING + 1
+            goes_on_later(mut s)?
+            answers_it(mut s, "\"result\":{\"agentCapabilities\":{\"loadSession\":true}}")?
+            if agent == CODEX { answers_it(mut s, "\"result\":{\"data\":[]}")? }
+            answers_it(mut s, "\"result\":{}")?
+            assert gets(s).len() == 1 && gets(s)[0].contains("Post 1 from") && gets(s)[0].contains("Post 3 from") && gets(s)[0].contains("You work in the background here")
+            assert at_stage("handing")? == [1, 3] && seats("b")?[0].turns == 2
+            // It hears once more what it has not answered, and that is the end of it.
+            uses(mut s, "post", "{\"text\":\"done\",\"re\":1}", Caller { seat: seats("b")?[0].id.clone() })?
+            finishes(mut s)?
+            assert gets(s).len() == 1 && gets(s)[0].contains("You have not answered post 3 on") && at_stage("handing")? == [3]
+            finishes(mut s)?
+            goes_on_later(mut s)?
+            assert s.turns.is_empty() && at_stage("handed")? == [1, 2, 3]
+        }
+    }
+}
+
+test "a conversation that is still open, or has answered, does not get its posts again" {
+    for agent in [CLAUDE, CODEX] {
+        for change in ["another one closed", "another app closed", "opened again", "answered"] {
+            provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+                let s = with_open_work(agent)?
+                if change == "answered" { for n in [1u64, 3] { uses(mut s, "post", "{\"text\":\"done\",\"re\":$n}", the_open_one(agent))? } }
+                s.open.push(OpenOne { call: 4, caller: Caller { app: "copilot-cli" } })
+                let _ = s.handle(.Gone(if change == "another one closed" { 2 } else if change == "another app closed" { 4 } else { 1 }))?
+                if change == "opened again" { opens(mut s, 3, agent, "1")? }
+                s.effects.clear()
+                goes_on_later(mut s)?
+                if agent == CODEX && (change == "another one closed" || change == "opened again") {
+                    // Only Codex itself knows whether some app has it open.
+                    assert commands(s).len() == 1 && commands(s)[0].contains("\"app-server\"")
+                    gets_ready(mut s)?
+                    assert s.effects.any({ e => e is .Close { .. } })
+                } else { assert commands(s).is_empty() }
+                goes_on_later(mut s)?
+                assert s.turns.is_empty() && gets(s).is_empty() && seats("b")?[0].turns == 1
+                assert at_stage(if change == "answered" { "handed" } else { "given" })? == (if change == "answered" { [1u64, 2, 3].to_vec() } else { [1u64, 3].to_vec() })
+            }
+        }
+    }
+}
+
+test "what an app takes at its very end goes on in the background" {
+    for agent in [CLAUDE, CODEX] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            let _ = s.take_seat("b", known_as("$agent:1"))?
+            opens(mut s, 1, agent, "1")?
+            hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(agent))]))?
+            s.plan(moment(), .None)?
+            if agent == CODEX { gets_ready(mut s)? }
+            let _ = s.handle(.Gone(1))?
+            takes_it(mut s)?
+            assert s.turns.is_empty() && at_stage("unsure")? == [1] && s.patience(moment()) <= SETTLING + 1
+            s.effects.clear()
+            goes_on_later(mut s)?
+            assert s.turns.len() == 1 && s.turns[0].step is .Talking(_)
+        }
+    }
+}
+
+test "what an app has taken right before it was closed is given again at once" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = with_work_for(CODEX)?
+        gets_ready(mut s)?
+        answers_it(mut s, "\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}")?
+        for (queue, opens) in [("{\"id\":\"q\",\"clientUserMessageId\":\"swarmpeer x\"}", true), ("", false), ("", false)] {
+            assert gets(s).len() == 1 && s.turns[0].posts.len() == 1
+            s.plan(s.turns[0].due, .None)?
+            answers_it(mut s, "\"result\":{\"data\":[$queue]}")?
+            if opens { answers_it(mut s, "\"result\":{}")? }
+        }
+        assert gets(s).len() == 2 && gets(s)[1].contains("\"turn/start\"") && gets(s)[1].contains("Post 1 from") && gets(s)[1].contains("You work in the background here")
+        // It is still the same agent.
+        assert s.turns.len() == 1 && commands(s).len() == 1 && at_stage("handing")? == [1]
+    }
+}
+
+test "the owner hears of what an app does not take for long" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = with_work_for(CODEX)?
+        gets_ready(mut s)?
+        answers_it(mut s, "\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}")?
+        for n in 1u64..=3 {
+            s.turns[0].looks = MANY_LOOKS + n - 3
+            s.plan(s.turns[0].due, .None)?
+            answers_it(mut s, "\"result\":{\"data\":[{\"id\":\"q\",\"clientUserMessageId\":\"swarmpeer x\"}]}")?
+            answers_it(mut s, OPEN_ELSEWHERE)?
+            assert news(s, "Posts wait for your codex. It takes them as soon as it has done what it is doing.") == (if n == 1 { 0u64 } else { 1 })
+        }
+    }
+}
+
+test "a text that Codex does not take is no turn" {
+    for is_open in [true, false] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = with_work_for(CODEX)?
+            answers_it(mut s, "\"result\":{}")?
+            answers_it(mut s, "\"result\":{\"data\":[]}")?
+            answers_it(mut s, if is_open { OPEN_ELSEWHERE } else { "\"result\":{}" })?
+            assert seats("b")?[0].turns == 1 && s.turns[0].posts.len() == 1
+            answers_it(mut s, "\"error\":{\"code\":-32600,\"message\":\"no room\"}")?
+            assert seats("b")?[0].turns == 0 && s.turns.is_empty() && at_stage("waiting")? == [1] && news(s, "(no room)") == 1
+        }
+    }
+}
+
+test "an agent in the background also has to answer what it reads there by itself, but only as the seat that it works for" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = with_work_for(CLAUDE)?
+        work_on_another_board(mut s, "claude:1")?
+        gets_ready(mut s)?
+        hears(mut s, .Posts([handed_out(2, TANAKA, for_seat(CLAUDE))]))?
+        let own = Caller { seat: seats("b")?[0].id.clone(), ..claude("1") }
+        for board in ["API", "Other"] { uses(mut s, "read", "{\"board\":\"$board\"}", own)? }
+        uses(mut s, "post", "{\"board\":\"API\",\"text\":\"done\",\"re\":1}", own)?
+        s.effects.clear()
+        finishes(mut s)?
+        assert gets(s).len() == 1 && gets(s)[0].contains("You have not answered post 2 on the board")
+        finishes(mut s)?
+        // The other board has its own turn.
+        assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && waiting_for(seats("b")?[0], 9)?.is_empty()
+    }
+}
+
 /// Work for a seat on a second board, which it has by these IDs.
 priv fn work_on_another_board(mut s: Service, ids: str) needs { Here } fails { sql.Error } {
     if board("c")? is .None { add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")? }
     let name = s.take_seat("c", known_as(ids))?
     let p = Post { id: random_id(), n: 1, member: TANAKA, kind: "message", seat: "claude", receivers: "[\"$ME/$name\"]", re: "", answers: 0, text: "other work", wants_reply: true, by_owner: false, at: 5, refused: "" }
     assert add_post("c", p)?
+    let _ = sql"UPDATE boards SET seen = 1 WHERE id = 'c'".exec()?
     set_handover(seats("c")?[0], p.id, "waiting")?
 }
 
