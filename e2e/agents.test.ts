@@ -125,7 +125,7 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   // It hears nothing more while it still runs. Whoever writes to it then must not end with it.
   sato.agent('codex', 'read -r line; exec 0<&-; echo \'{"id":1,"result":{}}\'; sleep 0.3; echo "login expired" >&2; exit 1\n')
-  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'one' })
@@ -155,7 +155,7 @@ async function withCodex(env: Record<string, string> = {}) {
   const world = await World.begin()
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.codex()
-  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1', ...env }) })
   await join(a, tanaka, b)
   return { world, sato, a, b }
@@ -171,35 +171,37 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (You have hit your usage limit.)'))
   rmSync(`${sato.home}/limit`)
   const all = await until('it has worked, and has heard that it did not answer', () => heard(sato, 'codex').filter((m) => m.id === 77).length === 2 && heard(sato, 'codex'), 15)
-  const opens = ['initialize', 'thread/queue/list', 'thread/resume', 'turn/start']
-  assert.deepEqual(all.map((m) => m.method ?? m.id), [...opens, ...opens, 77, 'thread/queue/list', 'turn/start', 77])
-  const [open, first, second] = [all[6].params, all[7].params, all[10].params]
-  assert.deepEqual([open.threadId, open.config['mcp_servers.swarmpeer'].args, all[8].result], ['thread-1', ['mcp'], { decision: 'accept' }])
+  const opens = ['initialize', 'thread/resume', 'thread/queue/list', 'turn/start']
+  assert.deepEqual(all.map((m) => m.method ?? m.id), [...opens, 'thread/queue/list', ...opens, 77, 'turn/start', 77])
+  const [open, first, second] = [all[6].params, all[8].params, all[10].params]
+  assert.deepEqual([open.threadId, open.config['mcp_servers.swarmpeer'].args, all[9].result], ['thread-1', ['mcp'], { decision: 'accept' }])
   assert.match(first.input[0].text, /text: "work for you"\n\nYou work in the background here/)
   assert.match(second.input[0].text, /You have not answered post 3/)
   assert.equal(readFileSync(`${sato.home}/codex-home`, 'utf8'), work)
   // It answers with the tools that it was given, as the seat that it works for.
-  const working = await Conversation.open(sato, 'w', { app: 'codex-mcp-client', env: { SWARMPEER_SEAT: open.config['mcp_servers.swarmpeer'].env.SWARMPEER_SEAT } })
+  const working = await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client', env: { SWARMPEER_SEAT: open.config['mcp_servers.swarmpeer'].env.SWARMPEER_SEAT } })
   await working.use('post', { text: 'done', re: 3 })
   assert.match(await b.arrival(1), /from "Sato\/codex"[^]*text: "done"/)
 })
 
-test('what an app leaves in the queue of Codex goes on once that app is closed, after what the user has left there', async (t) => {
-  const { world, sato, b } = await withCodex()
+test('what an app leaves in the queue of Codex goes on once that app is closed, with what the user has left there', async (t) => {
+  const { world, sato, a, b } = await withCodex()
   t.after(() => world.end())
   const queue = () => JSON.parse(readFileSync(`${sato.home}/queue`, 'utf8')).map((item: { input: { text: string }[] }) => item.input[0]!.text) as string[]
   sato.codex('busy')
   writeFileSync(`${sato.home}/queue`, JSON.stringify([{ id: 'own', input: [{ type: 'text', text: 'from the user' }], clientUserMessageId: 'x' }]))
   await b.use('post', { text: 'work for you' })
   await until('it is in the queue', () => queue()[1]?.includes('text: "work for you"'))
-  // Another service knows nothing of that, and still does not put it there twice.
+  // It stays there, also for a service that has just begun.
   await sato.off()
   await sato.on()
-  await until('it is given again', () => heard(sato, 'codex').filter((m) => m.method === 'thread/queue/add').length === 2)
+  await until('Codex is asked for the conversation', () => heard(sato, 'codex').filter((m) => m.method === 'thread/resume').length === 2)
   assert.equal(queue().length, 2)
   rmSync(`${sato.home}/open`)
+  await a.close()
   const worked = await until('all of it', () => sato.got('worked').includes('You have not answered post 3') && sato.got('worked'), 15)
-  assert.match(worked, /^from the user\n\[swarmpeer\] New on the board[^]*text: "work for you"\n\[swarmpeer\] You have not answered post 3[^\n]*\n$/)
+  assert.match(worked, /^from the user\n\[swarmpeer\] New on the board[^]*text: "work for you"\n\nYou work in the background here[^\n]*\n\[swarmpeer\] You have not answered post 3[^\n]*\n$/)
+  assert.deepEqual(queue(), [])
 })
 
 for (const away of ['', ' while the service is away']) test(`a conversation that is closed${away} before it has answered goes on in the background`, async (t) => {

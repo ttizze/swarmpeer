@@ -32,19 +32,20 @@ priv struct Turn {
     said: str = ""
     /// Whether an agent in the background has done what it was given, and only hears once more that these need an answer.
     reminded: bool = false
-    /// When to look how it goes on, if nobody tells that, and how often that was so.
+    /// When to look how it goes on, if nobody tells that.
     due: u64 = NEVER
-    looks: u64 = 0
     /// Whether an app was closed meanwhile that may have the conversation open.
     has_closed: bool = false
 }
 priv enum Step {
     /// T3 says whether the thread waits for an answer. It would take a text for that.
     Looking
-    /// An agent opens the conversation, and then works there or has it taken by the app that has it open.
+    /// An agent opens the conversation, and then works there or gives the text to the app that has it open.
     Talking { client: Client }
     /// A command takes the text.
     Giving
+    /// Nothing more goes on, but the program has not ended yet.
+    Ending
 }
 
 /// A tool that waits for the server of a board.
@@ -105,6 +106,8 @@ pub struct Service {
     priv open: Vec<OpenOne> = []
     /// What the owner was told already, so that it is not told again and again.
     priv told: Vec<str> = []
+    /// Until when whoever was open is taken for open, if nobody has said that they were closed.
+    priv sure: u64 = 0
     /// What goes out as soon as everything is saved.
     priv effects: Vec<Effect> = []
     priv ends: bool = false
@@ -134,8 +137,8 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     // A receipt promises that a post is saved, so it has to survive a loss of power.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     open_store()?
-    // Nobody knows how far the service got before, and what was closed meanwhile.
-    for b in boards()? { for seat in seats(b.id)? { for (from, to) in [("handing", "waiting"), ("given", "unsure")] { let _ = move_handovers(seat, from, to)? } } }
+    // Nobody knows how far the service got before.
+    for b in boards()? { for seat in seats(b.id)? { let _ = move_handovers(seat, "handing", "waiting")? } }
     let net = NetSys.start()
     if net == 0 { fail Denied { why: "this system has no more threads" } }
     let own = open_page_at(net)?
@@ -144,7 +147,8 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     profile.save(CONTROL, std.json.encode(control))?
     let lock = std.sys.Fs.lock_path_within(profile.file(CONTROL), std.time.seconds(3)) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${profile.home}: ${kind.message()}" } }
     defer std.sys.Fs.Lock.release(move lock)
-    let s = Service { net, control, own_path: own_path.clone(), started: moment(), profile: move profile }
+    // Open apps need a moment to find a new service. It hears of it when those are closed.
+    let s = Service { net, control, own_path: own_path.clone(), started: moment(), sure: moment() + SETTLING, profile: move profile }
     s.log("swarmpeer $VERSION runs")
     let event: Option<Event> = .None
     while true {
@@ -226,14 +230,19 @@ fn Service.plan(mut s: Service, now: u64, ready: Option<Turn>) needs { Here } fa
             s.send_next(at, b)?
         }
     }
+    // An app may have been closed while the service was not there, or without anybody noticing.
+    if s.sure <= now {
+        for b in boards()? { for seat in seats(b.id)? { let _ = move_handovers(seat, "given", "unsure")? } }
+        s.sure = now + 60 * MINUTE
+    }
     s.look_after_turns(now)
     s.begin_turns(now, ready)?
 }
 
 /// How long nothing has to be done without an event, after a plan for `now`.
 fn Service.patience(s: Service, now: u64) -> u64 needs { std.sys.Clock } {
-    // Once an hour is enough for what depends on the date.
-    let next = now + 60 * MINUTE
+    // That is once in an hour, which is also enough for what depends on the date.
+    let next = s.sure
     for l in s.lines { next = std.num.min(next, if l.id == 0 { l.again } else { l.due }) }
     for w in s.waiters { next = std.num.min(next, w.until) }
     for t in s.turns { next = std.num.min(next, t.due) }

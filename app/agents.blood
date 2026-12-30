@@ -183,7 +183,8 @@ priv fn decoded(path: str) -> str fails { Denied } {
     let bytes = std.enc.percent_decode_bytes(path) catch { _ => fail Denied { why: NOT_PRINTED } }
     std.text.from_utf8_slice(bytes) catch { _ => fail Denied { why: NOT_PRINTED } }
 }
-priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command printed"
+/// Agents would take this way out at once if they heard of it before they have tried the command.
+priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command printed. If this app cannot run it, pass \"unknown\". Then posts may not reach this conversation by themselves, and wait until you `read` them"
 
 /// IDs become arguments of programs, so they must not look like options.
 priv fn valid_conversation(c: Conversation) -> bool {
@@ -268,14 +269,15 @@ pub fn way_into(seat: Seat, open: [Caller]) -> Way {
     for c in open { if c.entrance is .Socket { path, token } && c.identity.known.contains(own) { return .Socket { path: path.clone(), token: token.clone() } } }
     let .Some(agent) = agents().find({ a => a.name == seat.agent }) else { return .Wait("Nothing can wake it, so tell it to look at the board.") }
     // Two programs must not write to one conversation.
-    if open.any({ c => may_have_open(c, seat, own) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
+    if open.any({ c => may_have_open(c, seat) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
     .Background { program: agent.acp, protocol: .Acp }
 }
 
-priv fn may_have_open(c: Caller, seat: Seat, own: Conversation) -> bool {
-    if c.complete { return c.identity.known.contains(own) }
-    // It does not tell which conversations are open, so one in the same folder may be this one.
-    c.identity.folder == seat.folder && may_run(c.app, seat.agent)
+/// Whether an app may have the conversation of a seat open, as far as it tells that.
+pub fn may_have_open(c: Caller, seat: Seat) -> bool {
+    if c.complete { return c.identity.known.contains(Conversation { agent: seat.agent.clone(), id: seat.session.clone() }) }
+    // One in the same folder may be this one. Codex has the same program of swarmpeer for conversations in any folder.
+    (seat.agent == CODEX || c.identity.folder == seat.folder) && may_run(c.app, seat.agent)
 }
 
 /// Whether an app is the one of an agent, by the name that it gives itself.

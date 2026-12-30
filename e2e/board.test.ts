@@ -223,7 +223,7 @@ test('an app that does not tell the conversation has its agent find out', async 
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.codex(0)
-  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   // Everything that is missing is asked for at once.
   const { failed, text } = await a.try('create_board', { name: 'API' })
   assert.ok(failed && /missing permission[^]*missing conversation[^]*\/swarmpeer whoami\n/.test(text), text)
@@ -231,7 +231,8 @@ test('an app that does not tell the conversation has its agent find out', async 
   assert.match(conversation, /^codex:thread-1 in \/.*\/Sato$/)
   assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:-rf in /' })).text, /exactly what the command printed/)
   assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:x in /nowhere' })).text, /there is no folder/)
-  await a.use('create_board', { name: 'API', permission: 'x', conversation })
+  // An agent may not find it out. Then Codex itself tells enough.
+  await a.use('create_board', { name: 'API', permission: 'x', conversation: 'unknown' })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for Codex' })
   const [got] = await until('Codex has it', () => sato.codexGot().length > 0 && sato.codexGot())
@@ -246,7 +247,7 @@ test('an agent that is a part of an app is found there', async (t) => {
   mkdirSync(`${sato.home}/app`)
   renameSync(`${sato.home}/bin/codex`, `${sato.home}/app/codex`)
   copyFileSync(process.execPath, `${sato.home}/app/node`, constants.COPYFILE_FICLONE)
-  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client', starter: `${sato.home}/app/node` }), await Conversation.open(tanaka, 'b')]
+  const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client', starter: `${sato.home}/app/node` }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for the app' })

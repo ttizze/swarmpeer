@@ -212,7 +212,7 @@ pub fn seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     [seat.clone() for seat in all_seats(board)? if !seat.gone]
 }
 
-/// The ones on open boards for which something waits. Whoever has waited longest comes first.
+/// The ones on open boards for which something waits, or may have to come again. Whoever has waited longest comes first.
 pub fn waiting_seats() -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     sql"SELECT s.* FROM seats s JOIN boards b ON b.id = s.board JOIN handovers h ON h.seat = s.id WHERE b.stage = 'open' AND NOT s.gone AND h.stage IN ('waiting', 'unsure') GROUP BY s.id ORDER BY min(h.rowid)".query_as<Seat>()?
 }
@@ -228,10 +228,11 @@ pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, home, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.home}, ${s.path}, ${s.permission}, ${s.most})".exec()?
 }
 
-/// What is meant for it, and what it has asked, waits for the same conversation to come back.
-pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
+/// What is meant for it, and what it has asked, waits for the same conversation to come back. Returns whether it had something
+/// that it has not answered.
+pub fn remove_seat(s: Seat) -> bool needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE seats SET gone = 1 WHERE id = ${s.id}".exec()?
-    let _ = move_handovers(s, "handing", "waiting")?
+    sql"UPDATE handovers SET stage = 'waiting' WHERE seat = ${s.id} AND stage IN ('handing', 'given', 'unsure')".exec()? > 0
 }
 
 // Posts.
@@ -299,9 +300,8 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
 // background works on it, `given` while an open conversation has it and still has to answer, `unsure` once that may have been
 // closed, and `handed`, which is the end.
 
-/// What a seat has to get. Something `unsure` only stays so until it is clear whether the conversation is open.
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage IN ('waiting', 'unsure') ORDER BY p.n LIMIT $most".query_as<Post>()?
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
 /// What an agent in the background still has to answer. Once a board is over, nobody waits for that.

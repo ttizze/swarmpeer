@@ -140,5 +140,5 @@ pub fn whoami_hint(own_path: str) -> str {
     let command = if own_path.contains(" ") { "\"$own_path\"" } else { own_path.clone() }
     "missing conversation. This app does not tell swarmpeer which conversation this is. Run this command in your shell, from this conversation, and pass the line that it prints as `conversation`:
 $command whoami
-If you cannot run commands, pass \"unknown\". Then posts cannot reach this conversation by themselves, and wait until you `read` them."
+If that fails, pass what went wrong instead."
 }

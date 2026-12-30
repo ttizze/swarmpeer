@@ -21,8 +21,8 @@ function begin(input, clientId) {
   const item = { type: 'userMessage', clientId, content: input }
   for (const method of ['item/started', 'item/completed']) say({ method, params: { threadId, turnId: turn.id, item } })
   if (!isNew) return
-  if (existsSync(`${home}/limit`)) return end('failed', { message: 'You have hit your usage limit.' })
-  say({ id: 77, method: 'item/commandExecution/requestApproval', params: { threadId, command: 'touch x' } })
+  if (existsSync(`${home}/limit`)) setImmediate(() => end('failed', { message: 'You have hit your usage limit.' }))
+  else say({ id: 77, method: 'item/commandExecution/requestApproval', params: { threadId, command: 'touch x' } })
 }
 
 function end(status, error = null) {
@@ -32,12 +32,12 @@ function end(status, error = null) {
   goOn()
 }
 
-/** Codex takes what is in the queue as soon as nothing else goes on. */
+/** Codex begins with what is in the queue as soon as nothing else goes on, and then takes it out. */
 function goOn() {
   const [first, ...others] = queue()
   if (turn || !first) return
-  keep(others)
   begin(first.input, first.clientUserMessageId)
+  keep(others)
 }
 
 writeFileSync(`${home}/codex-home`, process.env.CODEX_HOME ?? '')

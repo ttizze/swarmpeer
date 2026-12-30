@@ -233,6 +233,8 @@ fn Service.identify(s: Service, given: Option<str>, caller: Caller) -> Identity 
     if caller.complete { return caller.identity.clone() }
     let .Some(line) = given else { fail Denied { why: whoami_hint(s.own_path) } }
     let identity = Identity.read(line)?
+    // Codex tells its conversation with each call. The command only knows more in T3.
+    if identity.known.is_empty() { identity.known = caller.identity.known.clone() }
     if identity.folder == "" { identity.folder = caller.identity.folder.clone() }
     for place in [identity.folder.clone(), identity.home.clone()] {
         if place != "" && !(std.sys.Fs.exists(place) ?? false) { fail Denied { why: "there is no folder $place. Pass exactly what the command printed as `conversation`" } }
@@ -273,11 +275,11 @@ fn Service.is_active(mut s: Service, caller: Caller, has_opened: bool) needs { H
     }
 }
 
-/// An app is not open any more. If it does not tell its conversations, it may have been any of its agent.
+/// An app is not open any more.
 fn Service.has_closed(mut s: Service, caller: Caller) needs { Here } fails { sql.Error } {
     for b in boards()? {
         for seat in seats(b.id)? {
-            if !is_seat_of(seat, caller.identity.known) && (caller.complete || !is_app_of(caller.app, seat.agent)) { continue }
+            if !may_have_open(caller, seat) { continue }
             // It may take something at its very end.
             for t in mut s.turns { if t.seat.id == seat.id { t.has_closed = true } }
             s.may_have_closed(seat)?

@@ -148,10 +148,12 @@ export class Conversation {
   private readonly entrance?: Server
   private last = 0
   private readonly app: string
+  private readonly id: string
   readonly owner: string
 
   private constructor(person: Person, id: string, app: string, env: Record<string, string>, starter?: string) {
     this.app = app
+    this.id = id
     this.owner = person.name
     const path = `${person.home}/${id}.sock`
     if (app === 'claude-code') {
@@ -197,6 +199,7 @@ export class Conversation {
       const mcp = 'io.modelcontextprotocol'
       params = { ...params, _meta: { [`${mcp}/protocolVersion`]: '2026-07-28', [`${mcp}/clientInfo`]: { name: this.app, version: '2.1.355' }, [`${mcp}/clientCapabilities`]: {} } }
     }
+    if (this.app === 'codex-mcp-client') params = { ...params, _meta: { 'x-codex-turn-metadata': { thread_id: this.id } } }
     if (this.mcp.exitCode !== null || this.mcp.signalCode !== null) return Promise.resolve(CLOSED)
     this.mcp.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
     return new Promise((done) => this.answers.set(id, done))
