@@ -28,11 +28,11 @@ test "it goes on with the saved conversation, without its history if the agent c
         // The agent may tell the history now, and print what is no JSON.
         assert c.hear("{\"method\":\"session/update\",\"params\":{}}") == .Say([]) && c.hear("Loading…") == .Say([])
         assert c.hear("{\"id\":2,\"result\":{}}") == .Open && !c.is_new()
-        let prompt = std.json.Value.parse(c.tell("the text"))?
+        let prompt = std.json.Value.parse(c.tell("the text", "mark"))?
         assert at(prompt, ["method"]) == "\"session/prompt\"" && at(prompt, ["params", "sessionId"]) == "\"saved\"" && at(prompt, ["params", "prompt"]).contains("\"the text\"")
         assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
         // It can hear more in the same conversation. An answer that comes twice means nothing.
-        assert at(std.json.Value.parse(c.tell("one more thing"))?, ["params", "prompt"]).contains("one more thing")
+        assert at(std.json.Value.parse(c.tell("one more thing", "mark"))?, ["params", "prompt"]).contains("one more thing")
         assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Say([])
         assert c.hear("{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
     }
@@ -46,24 +46,42 @@ test "Codex goes on with the saved conversation too, and tells the end of a turn
     assert c.hear("{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"name\":\"swarmpeer\",\"status\":\"starting\"}}") == .Say([])
     assert c.hear("{\"id\":2,\"result\":{\"thread\":{\"id\":\"saved\",\"turns\":[]}}}") == .Open && !c.is_new()
     for turn in ["t1", "t2"] {
-        let begins = std.json.Value.parse(c.tell("the text"))?
+        let begins = std.json.Value.parse(c.tell("the text", "mark"))?
         assert at(begins, ["method"]) == "\"turn/start\"" && at(begins, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}]}"
         assert c.hear("{\"id\":${at(begins, ["id"])},\"result\":{\"turn\":{\"id\":\"$turn\",\"status\":\"inProgress\"}}}") == .Say([])
         // Something else in this conversation may end meanwhile, such as what an app has put into its queue.
         assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"other\",\"status\":\"completed\"}}}") == .Say([])
         assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"error\":null}}}") == .Done { session: "saved", refused: false }
     }
-    let _ = c.tell("more")
+    let _ = c.tell("more", "mark")
     let _ = c.hear("{\"id\":5,\"result\":{\"turn\":{\"id\":\"t3\"}}}")
     let other = c.clone()
     assert other.hear("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t3\",\"status\":\"interrupted\",\"error\":null}}}") == .Failed("its turn ended as interrupted")
     assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t3\",\"status\":\"failed\",\"error\":{\"message\":\"You’ve hit your usage limit.\"}}}}") == .Failed("You’ve hit your usage limit.")
 }
 
-test "Codex says if an app has the conversation open" {
-    let c = client(.Codex)
-    let _ = c.hear("{\"id\":1,\"result\":{}}")
-    assert c.hear("{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread saved already has an active writer\"}}") == .OpenElsewhere
+test "a text for a conversation that some app has open waits in Codex's queue, until the app takes it or is closed" {
+    let busy = "\"error\":{\"code\":-32600,\"message\":\"thread saved already has an active writer\"}"
+    for ending in ["taken", "closed", "closed after it has taken it"] {
+        let c = client(.Codex)
+        let _ = c.hear("{\"id\":1,\"result\":{}}")
+        assert c.hear("{\"id\":2,$busy}") == .Open && !c.is_in_background() && !c.is_new()
+        let add = std.json.Value.parse(c.tell("the text", "mark"))?
+        assert at(add, ["method"]) == "\"thread/queue/add\"" && at(add, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}],\"clientUserMessageId\":\"mark\"}"
+        assert c.hear("{\"id\":3,\"result\":{\"queuedSubmission\":{\"id\":\"q1\"}}}") == .Later
+        let list = std.json.Value.parse(c.look())?
+        assert at(list, ["method"]) == "\"thread/queue/list\"" && at(list, ["params"]) == "{\"threadId\":\"saved\"}"
+        // It is still there, after one of the app's own.
+        assert at(say(c.hear("{\"id\":4,\"result\":{\"data\":[{\"id\":\"q0\"},{\"id\":\"q1\"}]}}"))?, ["method"]) == "\"thread/resume\""
+        if ending == "taken" { assert c.hear("{\"id\":5,$busy}") == .Later && !c.is_in_background() } else {
+            assert c.hear("{\"id\":5,\"result\":{\"thread\":{\"id\":\"saved\"}}}") == .Later && c.is_in_background()
+        }
+        // Codex goes on with what is in the queue by itself.
+        if ending == "closed" { assert c.hear("{\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"t1\"}}}") == .Say([]) }
+        let _ = c.look()
+        assert c.hear("{\"id\":6,\"result\":{\"data\":[]}}") == (if ending == "closed" { Heard.Say([]) } else { .Taken })
+        if ending == "closed" { assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"completed\"}}}") == .Done { session: "saved", refused: false } }
+    }
 }
 
 test "a new conversation begins if the app does not have the old one any more, and only then" {
@@ -80,13 +98,13 @@ test "a new conversation begins if the app does not have the old one any more, a
         assert at(open, ["params", "sessionId"]) == "" && at(open, ["params", "threadId"]) == ""
         let never = c.clone()
         assert never.hear("{\"id\":3,$gone}") is .Failed(_)
-        assert c.hear("{\"id\":3,\"result\":$result}") == .Open && c.is_new() && c.tell("x").contains("\"fresh\"")
+        assert c.hear("{\"id\":3,\"result\":$result}") == .Open && c.is_new() && c.tell("x", "mark").contains("\"fresh\"")
     }
     // An agent may be unable to go on with any.
     let c = client(.Acp)
     assert at(say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":false}}}"))?, ["method"]) == "\"session/new\""
     assert c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}") == .Open && c.is_new()
-    let _ = c.tell("x")
+    let _ = c.tell("x", "mark")
     assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done { session: "fresh", refused: false }
 }
 
@@ -116,6 +134,6 @@ test "a failure has the agent's words, and who refuses has finished" {
     let c = client(.Acp)
     assert c.hear("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
     let other = opened(.Acp)
-    let _ = other.tell("x")
+    let _ = other.tell("x", "mark")
     assert other.hear("{\"id\":3,\"error\":null,\"result\":{\"stopReason\":\"refusal\"}}") == .Done { session: "saved", refused: true }
 }

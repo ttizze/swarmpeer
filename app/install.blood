@@ -201,11 +201,11 @@ priv fn App.with_rules(name: str, tools: Result<bool, Denied>, path: str, rules:
 /// `wanted` is false to take them away. An update leaves everything as the user has it.
 priv fn give_tools(user: str, own_path: str, wanted: bool, without_rules: Vec<str>) -> Vec<App> needs { System } {
     let all: Vec<App> = []
-    let (claude, state) = if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
+    let (claude, state) = if std.sys.Env.var_non_empty(CLAUDE_HOME) is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
     if is_there(claude) {
         all.push(App.with_rules("Claude Code", try for_claude(state, own_path, wanted), "$claude/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted, without_rules.contains("Claude Code")))
     }
-    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
+    let codex = std.sys.Env.var_non_empty(CODEX_HOME) ?? "$user/.codex"
     if is_there(codex) { all.push(App { name: "Codex", tools: try for_codex("$codex/config.toml", own_path, wanted) }) }
     let folder = "$user/.gemini"
     if is_there("$folder/config") {

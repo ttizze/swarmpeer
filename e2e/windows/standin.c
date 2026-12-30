@@ -7,11 +7,17 @@
 int main(void) {
     int n; wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
     if (n > 2 && !wcscmp(w[1], L"thread") && !wcscmp(w[2], L"show")) { puts("{\"thread\":{\"pendingRequestCount\":0}}"); return 0; }
-    /* Codex says that some app has the conversation open. Then the text comes into its queue. */
+    /* Codex, while some app has the conversation open. That app takes at once what comes into the queue. */
     if (n > 2 && !wcscmp(w[2], L"app-server")) {
         static char line[200000];
         while (fgets(line, sizeof line, stdin)) {
-            puts(strstr(line, "\"method\":\"initialize\"") ? "{\"id\":1,\"result\":{}}" : "{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}}");
+            int id = atoi(strstr(line, "\"id\":") + 5);
+            if (strstr(line, "\"method\":\"initialize\"")) printf("{\"id\":%d,\"result\":{}}\n", id);
+            else if (strstr(line, "thread/resume")) printf("{\"id\":%d,\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}}\n", id);
+            else if (strstr(line, "thread/queue/add")) {
+                FILE *f = fopen(getenv("GOT"), "ab"); fputs(line, f); fclose(f);
+                printf("{\"id\":%d,\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}}\n", id);
+            } else printf("{\"id\":%d,\"result\":{\"data\":[]}}\n", id);
             fflush(stdout);
         }
         return 0;

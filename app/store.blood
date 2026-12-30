@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS members(
     here INTEGER NOT NULL, seats TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(board, id));
 CREATE TABLE IF NOT EXISTS seats(
     id TEXT PRIMARY KEY, board TEXT NOT NULL, name TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
-    also TEXT NOT NULL, folder TEXT NOT NULL, path TEXT NOT NULL, permission TEXT NOT NULL,
+    also TEXT NOT NULL, folder TEXT NOT NULL, home TEXT NOT NULL DEFAULT '', path TEXT NOT NULL, permission TEXT NOT NULL,
     read INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
     most INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, UNIQUE(board, name));
 CREATE TABLE IF NOT EXISTS posts(
@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS page(port INTEGER NOT NULL, view TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS questions(
     n INTEGER PRIMARY KEY, seat TEXT NOT NULL, text TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0);
 "
+
+/// Make the tables, or bring those of an older version up to date.
+pub fn open_store() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'seats' AND sql LIKE '%home%'".scalar<u64>()? == 0 { sql.exec_script("ALTER TABLE seats ADD COLUMN home TEXT NOT NULL DEFAULT ''")? }
+}
 
 /// `stage` is one of these: `new` until the server has created it, `joining` until the server has let this
 /// computer in, `open`, and `over`.
@@ -83,6 +89,8 @@ pub struct Seat {
     /// All IDs of the same conversation, as JSON.
     also: str
     folder: str
+    /// Where its agent keeps its settings and conversations, if that is not the usual place.
+    home: str
     /// Where its agent finds programs.
     path: str
     permission: str
@@ -217,7 +225,7 @@ pub fn all_seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.path}, ${s.permission}, ${s.most})".exec()?
+    let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, home, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.home}, ${s.path}, ${s.permission}, ${s.most})".exec()?
 }
 
 /// What is meant for it, and what it has asked, waits for the same conversation to come back.
@@ -293,15 +301,20 @@ pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
+/// Those that have an answer from this seat.
+pub fn answered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let done: Vec<Post> = []
+    for p in posts {
+        if sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND re = ${p.id} AND member = ${b.member} AND seat = ${s.name}".scalar<u64>()? > 0 { done.push(p.clone()) }
+    }
+    done
+}
+
 /// Those that want a reply and have none from this seat. Once a board is over, nobody waits for one.
 pub fn unanswered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    let open: Vec<Post> = []
-    if b.stage != "open" { return open }
-    for p in posts {
-        let answers = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND re = ${p.id} AND member = ${b.member} AND seat = ${s.name}".scalar<u64>()?
-        if p.wants_reply && answers == 0 { open.push(p.clone()) }
-    }
-    open
+    if b.stage != "open" { return [] }
+    let done = answered(b, s, posts)?
+    [p.clone() for p in posts if p.wants_reply && !done.any({ d => d.id == p.id })]
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {

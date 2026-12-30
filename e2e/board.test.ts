@@ -234,8 +234,8 @@ test('an app that does not tell the conversation has its agent find out', async 
   await a.use('create_board', { name: 'API', permission: 'x', conversation })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for Codex' })
-  const got = await until('Codex has it', () => sato.got('codex').includes('for Codex') && sato.got('codex'))
-  assert.ok(got.startsWith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'), got)
+  const [got] = await until('Codex has it', () => sato.codexGot().length > 0 && sato.codexGot())
+  assert.ok(got!.threadId === 'thread-1' && got!.text.startsWith('[swarmpeer]') && got!.text.endsWith('text: "for Codex"'), got!.text)
 })
 
 test('an agent that is a part of an app is found there', async (t) => {
@@ -250,7 +250,7 @@ test('an agent that is a part of an app is found there', async (t) => {
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for the app' })
-  await until('the app has it', () => sato.got('codex').includes('for the app'))
+  await until('the app has it', () => sato.codexGot()[0]?.text.includes('for the app'))
 })
 
 test('a thread of T3 that waits for an answer is left alone', async (t) => {

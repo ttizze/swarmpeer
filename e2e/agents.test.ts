@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
 import { Conversation, type Person, World, board, join, until } from './people.ts'
 
@@ -28,6 +28,7 @@ const startsItsTools = (program: string) => `seat=\${line#*'"SWARMPEER_SEAT","va
       sleep 0.5`
 /** Codex has a protocol of its own. This one goes on with a conversation that nobody has open, unless there is a file `limit`. */
 const speaksCodex = `
+echo "$CODEX_HOME" > "$HOME/codex-home"
 while read -r line; do
   printf '%s\\n' "$line" >> "$GOT"
   id=\${line#*'"id":'}; id=\${id%%,*}
@@ -147,8 +148,8 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (login expired)'))
   await b.use('post', { text: 'two' })
   sato.codex()
-  const got = await until('both', () => sato.got('codex').includes('"two"') && sato.got('codex'))
-  assert.match(got, /text: "one"[^]*text: "two"/)
+  const [got] = await until('both', () => sato.codexGot().length > 0 && sato.codexGot())
+  assert.match(got!.text, /text: "one"[^]*text: "two"/)
   assert.equal(sato.log().split('did not reach your codex').length, 2, 'the owner hears of it once')
 })
 
@@ -172,7 +173,9 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.agent('codex', speaksCodex)
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  // Somebody has another Codex for work.
+  mkdirSync(`${sato.home}/work codex`)
+  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1', CODEX_HOME: `${sato.home}/work codex` }) })
   await join(a, tanaka, b)
   writeFileSync(`${sato.home}/limit`, '')
   await b.use('post', { text: 'work for you' })
@@ -183,10 +186,38 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   assert.deepEqual([all[4].params.threadId, all[4].params.config['mcp_servers.swarmpeer'].args, all[6].result], ['thread-1', ['mcp'], { decision: 'accept' }])
   assert.match(all[5].params.input[0].text, /text: "work for you"\n\nYou work in the background here/)
   assert.match(all[7].params.input[0].text, /You have not answered post 3/)
+  assert.equal(readFileSync(`${sato.home}/codex-home`, 'utf8').trim(), `${sato.home}/work codex`)
   // It answers with the tools that it was given, as the seat that it works for.
   const working = await Conversation.open(sato, 'w', { app: 'codex-mcp-client', env: { SWARMPEER_SEAT: all[4].params.config['mcp_servers.swarmpeer'].env.SWARMPEER_SEAT } })
   await working.use('post', { text: 'done', re: 3 })
   assert.match(await b.arrival(1), /from "Sato\/codex"[^]*text: "done"/)
+})
+
+test('what an app has not taken out of the queue of Codex goes on once that app is closed', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  // The app is busy, and then it is closed. Codex goes on with its queue as soon as somebody opens the conversation.
+  sato.agent('codex', `while read -r line; do
+  printf '%s\\n' "$line" >> "$GOT"
+  id=\${line#*'"id":'}; id=\${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{}}';;
+    *'"method":"thread/resume"'*) if [ -e "$HOME/closed" ]; then echo '{"id":'"$id"',"result":{"thread":{"id":"thread-1"}}}'; echo '{"method":"turn/started","params":{"turn":{"id":"t"}}}'
+      sleep 0.3; echo '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}'
+      else echo '{"id":'"$id"',"error":{"code":-32600,"message":"thread thread-1 already has an active writer"}}'; fi;;
+    *'"method":"thread/queue/add"'*) echo '{"id":'"$id"',"result":{"queuedSubmission":{"id":"q"}}}';;
+    *'"method":"thread/queue/list"'*) echo '{"id":'"$id"',"result":{"data":[{"id":"q"}]}}'; touch "$HOME/closed";;
+    *'"method":"turn/start"'*) echo '{"id":'"$id"',"result":{"turn":{"id":"t2"}}}';;
+  esac
+done\n`)
+  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await join(a, tanaka, b)
+  await b.use('post', { text: 'work for you' })
+  const all = await until('it has worked, and hears that it did not answer', () => heard(sato, 'codex').some((m) => m.method === 'turn/start') && heard(sato, 'codex'), 12)
+  assert.deepEqual(all.map((m) => m.method), ['initialize', 'thread/resume', 'thread/queue/add', 'thread/queue/list', 'thread/resume', 'turn/start'])
+  assert.match(all[5].params.input[0].text, /You have not answered post 3/)
 })
 
 test('a conversation of the Antigravity app gets posts through the program that runs beside the app', async (t) => {

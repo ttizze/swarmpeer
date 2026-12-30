@@ -9,6 +9,8 @@ priv const SETTLING: u64 = 5000
 /// Pauses after a failure. Each one is longer than the last.
 priv const FIRST_PAUSE: u64 = 5000
 priv const LONGEST_PAUSE: u64 = 60 * MINUTE
+/// How often to look whether the app that has a conversation open has taken a text. It looks every 10 seconds itself.
+priv const LOOK: u64 = 1000
 /// Of what a command puts out, only the beginning matters. In bytes.
 priv const LONGEST_OUTPUT: u64 = 1000000
 
@@ -80,21 +82,37 @@ fn Service.gets_ready(mut s: Service, seat: Seat, way: Way) -> bool needs { std.
 
 /// A conversation gets a text, from an app that is `ready` if it had to get ready.
 fn Service.give(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way, ready: Option<Turn>) needs { Here } fails { sql.Error } {
-    if way is .Background { .. } && ready is .Some(r) && r.step is .Talking(client) {
-        let going = client.clone()
-        s.effects.push(.Send { id: r.id, text: going.tell(in_background(b, people(b)?, text, if going.is_new() { latest_posts(b, 20)? } else { [] }, wall_time())) })
-        s.turns.push(Turn { id: r.id, seat: seat.clone(), posts: posts.clone(), step: .Talking(going) })
-        return
-    }
     let id = s.number()
-    s.effects.push(match way {
-        .T3 => .Run { id, program: send_to_thread(t3(), seat, text) }
-        .Background { .. } => .Run { id, program: queue_for_codex(seat, text) }
-        .Antigravity(env) => .Run { id, program: send_to_antigravity(env, seat, text) }
-        .Socket { path, token } => .Tell { id, path: path.clone(), text: socket_lines(token, text) }
+    let step: Step = .Giving
+    match way {
+        .T3 => s.effects.push(.Run { id, program: send_to_thread(t3(), seat, text) })
+        .Antigravity(env) => s.effects.push(.Run { id, program: send_to_antigravity(env, seat, text) })
+        .Socket { path, token } => s.effects.push(.Tell { id, path: path.clone(), text: socket_lines(token, text) })
+        .Background { .. } => {
+            let .Some(r) = ready else { return }
+            let .Talking(client) = r.step else { return }
+            let going = client.clone()
+            let whole = if going.is_in_background() { in_background(b, people(b)?, text, if going.is_new() { latest_posts(b, 20)? } else { [] }, wall_time()) } else { text.clone() }
+            id = r.id
+            s.effects.push(.Send { id, text: going.tell(whole, random_id()) })
+            step = .Talking(going)
+        }
         .Wait { .. } => return
-    })
-    s.turns.push(Turn { id, seat: seat.clone(), posts: posts.clone(), step: .Giving })
+    }
+    s.turns.push(Turn { id, seat: seat.clone(), posts: posts.clone(), step })
+}
+
+/// Look how it goes on where nobody tells that.
+fn Service.look_after_turns(mut s: Service, now: u64) {
+    for t in mut s.turns {
+        if t.due > now { continue }
+        t.due = NEVER
+        if t.step is .Talking(client) {
+            let going = client.clone()
+            s.effects.push(.Send { id: t.id, text: going.look() })
+            t.step = .Talking(going)
+        }
+    }
 }
 
 priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -151,10 +169,13 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs {
                 true
             }
             .Open => return .Some(move t)
-            .OpenElsewhere => {
-                s.effects.push(.Close(t.id))
-                t.step = .OpenElsewhere
-                return .Some(move t)
+            .Later => {
+                t.due = moment() + LOOK
+                true
+            }
+            .Taken => {
+                s.handed(t.seat)?
+                false
             }
             .Done { session, refused } => s.has_more_for(mut t, session, refused)?
             .Failed(why) => {
@@ -195,7 +216,7 @@ fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool
     let .Talking(client) = t.step else { return false }
     let going = client.clone()
     count_turn(t.seat)?
-    s.effects.push(.Send { id: t.id, text: going.tell(reminder(b, t.seat, open)) })
+    s.effects.push(.Send { id: t.id, text: going.tell(reminder(b, t.seat, open), random_id()) })
     t.step = .Talking(going)
     t.posts = open
     t.reminded = true
@@ -231,10 +252,13 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
 
 /// An agent in the background could not go on.
 fn Service.broke_off(mut s: Service, t: Turn, why: str) needs { Here } fails { sql.Error } {
-    if t.reminded {
-        if board(t.seat.board)? is .Some(b) { s.tell_of_silence(b, t.seat, unanswered(b, t.seat, t.posts)?) }
-        return
-    }
+    let .Some(b) = board(t.seat.board)? else { return }
+    let open = unanswered(b, t.seat, t.posts)?
+    if t.reminded { return s.tell_of_silence(b, t.seat, open) }
+    // What it has answered is done, whatever has gone wrong after that.
+    let done = answered(b, t.seat, t.posts)?
+    if open.is_empty() && !done.is_empty() { return s.handed(t.seat)? }
+    for p in done { set_handover(t.seat, p.id, "handed")? }
     // The owner has not started anything there, and may wonder why an app complains.
     s.failed(t.seat, "its app could not go on with the conversation in the background ($why)")?
 }

@@ -71,8 +71,9 @@ code = re.search(r'swarmpeer://\S+', a.use('invite')).group()
 b.use('join', code=code, permission='x', conversation=whob)
 until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))
 print(b.use('post', text='いつ公開？\n"引用" %PATH%', seat='t3'))
-got = until('Codex has it', lambda: '=====' in read(sato.home + '/got') and read(sato.home + '/got'))
-assert got.startswith(win(sato.home + '/bin/' + CODEX) + '\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
+got = until('Codex has it', lambda: read(sato.home + '/got').endswith('\n') and json.loads(read(sato.home + '/got')))['params']
+got = got['threadId'] == 'thread-1' and got['input'][0]['text']
+assert got and got.startswith('[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
 print('Codex got it, with all of its lines')
 print(a.use('post', text='金曜です', seat='codex', re=int(re.search(r're (\d+)', got).group(1))))
 got = until('T3 has it', lambda: '=====' in read(tanaka.home + '/got') and read(tanaka.home + '/got'))

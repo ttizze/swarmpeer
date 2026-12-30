@@ -4,7 +4,7 @@ namespace swarmpeer
 priv fn board_that(stage: str) -> Board { Board { id: "b", server: "wss://one", name: "API", key: key(9), member: ME, secret: "s", invite: "", stage: stage.clone(), why: "", leaves: false, seen: 0, lost: 0 } }
 /// A service that has a connection to the server of the board, without anything around it.
 priv fn service_with(b: Board) -> Service needs { sql.Db } fails { sql.Error } {
-    sql.exec_script(SCHEMA)?
+    open_store()?
     add_board(b, "Sato")?
     Service { net: 0, profile: Profile { home: "/nowhere" }, control: Control { port: 1, token: "", view: "" }, own_path: "", started: 0, lines: [Line { board: "b", id: 1 }] }
 }
@@ -38,6 +38,15 @@ priv fn gets_ready(mut s: Service) needs { Here } fails { sql.Error } {
     let seat = s.turns[0].seat.clone()
     if seat.agent == CLAUDE { s.called(99, std.json.encode(Asking { token: "", call: .Here(Caller { seat: seat.id.clone(), entrance: .Socket { path: "/its own", token: "t" }, ..claude(seat.session) }) }))? }
     puts_out(mut s, if s.turns[0].seat.agent == CODEX { "{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}}" } else { "{\"id\":2,\"result\":{}}" })?
+}
+/// The first conversation takes what it is given. Codex's app takes it out of the queue.
+priv fn takes_it(mut s: Service) needs { Here } fails { sql.Error } {
+    let .Talking(c) = s.turns[0].step else { return ends(mut s, 0)? }
+    let last = c.last
+    puts_out(mut s, "{\"id\":$last,\"result\":{\"queuedSubmission\":{\"id\":\"q\"}}}")?
+    assert s.patience(moment()) <= LOOK + 1
+    s.plan(s.turns[0].due, .None)?
+    puts_out(mut s, "{\"id\":${last + 1},\"result\":{\"data\":[]}}")?
 }
 /// The agent in the background comes to the end of what it was told.
 priv fn finishes(mut s: Service) needs { Here } fails { sql.Error } {
@@ -293,6 +302,27 @@ test "an agent in the background that comes to its end late changes nothing that
     }
 }
 
+test "what an agent in the background has answered is done, whatever goes wrong after that" {
+    for (answers_all, fails_before) in [(true, false), (false, false), (false, true)] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = with_work_for(CLAUDE)?
+            hears(mut s, .Posts([handed_out(2, TANAKA, for_seat(CLAUDE))]))?
+            if fails_before { s.rests.push(Rest { seat: seats("b")?[0].id.clone(), until: 0, failures: 3 }) }
+            gets_ready(mut s)?
+            assert s.turns[0].posts.len() == 2
+            let own = Caller { seat: seats("b")?[0].id.clone(), ..claude("1") }
+            for n in 1u64..=2 { if n == 1 || answers_all { uses(mut s, "post", "{\"text\":\"done\",\"re\":$n}", own)? } }
+            // It looks around too. That ends no pause.
+            uses(mut s, "read", "{}", own)?
+            s.effects.clear()
+            ends(mut s, 1)?
+            let left = waiting_for(seats("b")?[0], 9)?
+            if answers_all { assert left.is_empty() && s.rests.is_empty() && news(s, "did not reach") == 0 }
+            else { assert left.len() == 1 && left[0].n == 2 && s.rests[0].failures == (if fails_before { 4u64 } else { 1 }) && news(s, "did not reach") == 1 }
+        }
+    }
+}
+
 test "a conversation that somebody opens while an agent gets ready for it takes the text itself" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = with_work_for(CLAUDE)?
@@ -337,8 +367,8 @@ test "a conversation that is open tells where its programs are, and may try agai
         let app = Caller { app: "codex-mcp-client", path: "/new" }
         // It may be another installation than the one of these conversations, and does not say which one is open.
         s.is_active(app, false)?
-        s.is_active(Caller { seat: "started by the service", ..app.clone() }, true)?
-        assert s.rests.len() == 3
+        for identity in [Identity {}, known_as("codex:2").identity] { s.is_active(Caller { seat: "started by the service", identity: identity.clone(), ..app.clone() }, true)? }
+        assert s.rests.len() == 3 && seats("b")?[1].path == ""
         s.is_active(Caller { identity: Identity { known: [Conversation { agent: CODEX, id: "2" }] }, ..app.clone() }, false)?
         assert [seat.path.clone() for seat in seats("b")?] == ["", "/new", ""] && s.rests.len() == 2
         s.is_active(app, true)?
@@ -410,8 +440,8 @@ test "a conversation that sits down in another way while its app gets ready has 
             s.rests.clear()
             s.plan(moment(), ready)?
             gets_ready(mut s)?
-            ends(mut s, 0)?
-            assert commands(s).len() == 3 && commands(s)[1].contains("\"app-server\"") && commands(s)[2].contains("\"queue\"") && gets(s).len() == 1
+            takes_it(mut s)?
+            assert commands(s).len() == 2 && commands(s)[1].contains("\"app-server\"") && gets(s).len() == 1 && gets(s)[0].contains("thread/queue/add")
             assert s.turns.is_empty() && seats("b")?[0].turns == 1 && waiting_for(seats("b")?[0], 9)?.is_empty()
         }
     }
@@ -427,8 +457,8 @@ test "another board does not get in between once the app of a conversation is re
         s.plan(moment(), .None)?
         hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
         gets_ready(mut s)?
-        assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && s.turns[0].step is .Giving
-        ends(mut s, 0)?
+        assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && s.turns[0].posts.len() == 1
+        takes_it(mut s)?
         assert s.turns.len() == 1 && s.turns[0].seat.board == "b" && s.turns[0].posts.is_empty()
     }
 }
@@ -452,11 +482,11 @@ test "a conversation on two boards has one turn at a time, and each board gets i
                 s.plan(moment(), .None)?
                 assert s.turns.len() == 1 && s.turns[0].posts.is_empty()
                 gets_ready(mut s)?
-                assert s.turns.len() == 1 && s.turns[0].step is .Giving
+                assert s.turns.len() == 1 && s.turns[0].posts.len() > 0
                 // The first board always has something more.
                 hears(mut s, .Posts([handed_out(n, TANAKA, for_seat(CODEX))]))?
                 if n == 4 { work_on_another_board(mut s, ids)? }
-                let _ = s.turn_ended(0, 0, "")?
+                takes_it(mut s)?
             }
             assert waiting_for(seats("c")?[0], 9)?.is_empty() && seats("c")?[0].turns == 2 && seats("b")?[0].turns == 4
         }

@@ -32,14 +32,14 @@ priv struct Turn {
     said: str = ""
     /// Whether an agent in the background has done what it was given, and only hears once more that these need an answer.
     reminded: bool = false
+    /// When to look how it goes on, if nobody tells that.
+    due: u64 = NEVER
 }
 priv enum Step {
     /// T3 says whether the thread waits for an answer. It would take a text for that.
     Looking
-    /// An agent in the background opens the conversation, and then works there.
+    /// An agent opens the conversation, and then works there or has it taken by the app that has it open.
     Talking { client: Client }
-    /// An app has the conversation of Codex open.
-    OpenElsewhere
     /// A command takes the text.
     Giving
 }
@@ -130,7 +130,7 @@ fn Service.log(s: Service, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys
 pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqlite } fails { Denied, sql.Error } {
     // A receipt promises that a post is saved, so it has to survive a loss of power.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-    sql.exec_script(SCHEMA)?
+    open_store()?
     // Nobody knows how far the service got before.
     for b in boards()? { for seat in seats(b.id)? { end_handing(seat, "waiting")? } }
     let net = NetSys.start()
@@ -222,6 +222,7 @@ fn Service.plan(mut s: Service, now: u64, ready: Option<Turn>) needs { Here } fa
             s.send_next(at, b)?
         }
     }
+    s.look_after_turns(now)
     s.begin_turns(now, ready)?
 }
 
@@ -231,6 +232,7 @@ fn Service.patience(s: Service, now: u64) -> u64 needs { std.sys.Clock } {
     let next = now + 60 * MINUTE
     for l in s.lines { next = std.num.min(next, if l.id == 0 { l.again } else { l.due }) }
     for w in s.waiters { next = std.num.min(next, w.until) }
+    for t in s.turns { next = std.num.min(next, t.due) }
     for r in s.rests { if r.until > now { next = std.num.min(next, r.until) } }
     std.u64.saturating_sub(next, moment()) + 1
 }

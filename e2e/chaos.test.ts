@@ -26,9 +26,8 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  // Handing over takes a moment, so that it can be interrupted. Two of these may write at the same time, and a shell writes
-  // line by line.
-  sato.codex('sleep 0.1; for last; do :; done; printf "%s\\n=====\\n" "$last" > "$GOT.$$"; cat "$GOT.$$" >> "$GOT"')
+  // Handing over takes a moment, so that it can be interrupted.
+  sato.codex('sleep 0.1')
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await a.use('set_permission', { board: 'API', seat: 'codex', turns_per_day: 1_000_000 })
@@ -40,14 +39,13 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
     for (let i = 1; Date.now() < end; i++) {
       const { failed } = await b.try('post', { text: `job ${i}.` })
       if (!failed) accepted.push(`job ${i}.`)
-      await pause(Math.random() * 100)
+      await pause(Math.random() * 200)
     }
   })()
   const [, killed] = await Promise.all([writing, kill(world, [sato, tanaka], end)])
 
-  // After the last line is what somebody is still writing.
-  const got = () => sato.got('codex').split('=====\n').slice(0, -1)
-  await until('all of it', () => accepted.every((job) => got().some((text) => text.includes(`"${job}"`))), 20)
+  const got = () => sato.codexGot().map((one) => one.text)
+  await until('all of it', () => accepted.every((job) => got().some((text) => text.includes(`"${job}"`))), 20 + LENGTH / 1000)
   // Some may come twice. A command that was running at the end of a service may even come through after the next
   // attempt. So each time, the agent hears what to do then.
   for (const text of got()) assert.ok(text.includes('If you have had one of these posts before'))

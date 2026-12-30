@@ -12,6 +12,8 @@ pub struct Identity {
     /// nobody can tell.
     known: Vec<Conversation> = []
     folder: str = ""
+    /// Where the agent keeps its settings and conversations, if that is not the usual place.
+    home: str = ""
 }
 
 /// Where an app takes texts for conversations that are open in it.
@@ -44,6 +46,8 @@ priv struct Agent {
     name: str
     /// Tells the conversation to commands that the agent runs.
     variable: str
+    /// Tells the agent where its home is, if that is known.
+    home: str = ""
     /// Starts the agent's server for ACP.
     acp: Vec<str> = []
 }
@@ -60,12 +64,14 @@ priv const CLAUDE_SESSION: str = "CLAUDE_CODE_SESSION_ID"
 priv const CLAUDE_SOCKET: str = "CLAUDE_CODE_MESSAGING_SOCKET"
 priv const CLAUDE_TOKEN: str = "CLAUDE_CODE_MESSAGING_TOKEN"
 priv const SEAT_NAME: str = "SWARMPEER_SEAT"
+const CLAUDE_HOME: str = "CLAUDE_CONFIG_DIR"
+const CODEX_HOME: str = "CODEX_HOME"
 
 priv fn agents() -> Vec<Agent> {
     [
         Agent { name: T3, variable: T3_THREAD }
-        Agent { name: CLAUDE, variable: CLAUDE_SESSION, acp: ["npx", "--yes", "@agentclientprotocol/claude-agent-acp@0.118.0"] }
-        Agent { name: CODEX, variable: "CODEX_THREAD_ID" }
+        Agent { name: CLAUDE, variable: CLAUDE_SESSION, home: CLAUDE_HOME, acp: ["npx", "--yes", "@agentclientprotocol/claude-agent-acp@0.118.0"] }
+        Agent { name: CODEX, variable: "CODEX_THREAD_ID", home: CODEX_HOME }
         Agent { name: ANTIGRAVITY, variable: "ANTIGRAVITY_CONVERSATION_ID", acp: ["agy", "acp"] }
         Agent { name: "copilot", variable: "COPILOT_AGENT_SESSION_ID", acp: ["copilot", "--acp"] }
         Agent { name: "qwen", variable: "QWEN_CODE_SESSION_ID", acp: ["qwen", "--acp"] }
@@ -92,7 +98,15 @@ pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs
     if t3 is .Some(_) && inner.any({ c => c.agent == CODEX }) && in_service_of_codex() { t3 = .None }
     // To resolve "." would mean to look at all folders above it, which Codex's sandbox for Windows does not allow.
     let folder = std.sys.cwd() ?? fail Denied { why: "the system does not tell in which folder this runs" }
-    Identity { known: conversation_of(t3, inner, std.sys.Env.var_non_empty(CLAUDE_SESSION)), folder }
+    let known = conversation_of(t3, inner, std.sys.Env.var_non_empty(CLAUDE_SESSION))
+    Identity { home: home_of(known), known, folder }
+}
+
+/// The home of the agent that runs this. T3 comes before it.
+priv fn home_of(known: [Conversation]) -> str needs { std.sys.Env } {
+    if known.len == 0 { return "" }
+    let agent = agents().find({ a => a.name == known[known.len - 1].agent }) ?? return ""
+    if agent.home == "" { "" } else { variable(agent.home) }
 }
 
 /// Which conversation the variables of a command mean. All of them may come from an agent that started this
@@ -133,12 +147,16 @@ pub fn runs_in_service_of_codex(processes: str, own: u64) -> bool {
     false
 }
 
-/// For an agent to pass on, like `t3:12ab codex:34cd in /home/me/my%20project`. The folder is a path as in a
-/// URL, because not every terminal gives all letters to an agent.
+/// For an agent to pass on, like `t3:12ab codex:34cd in /home/me/my%20project`, and maybe ` with /home/me/.codex-work`. The
+/// folders are paths as in a URL, because not every terminal gives all letters to an agent.
 pub fn Identity.write(i: Identity) -> str {
     let names = if i.known.is_empty() { UNKNOWN.clone() } else { std.text.join(["${c.agent}:${c.id}" for c in i.known], " ") }
     let text = "$names in "
     std.enc.push_percent(mut text, i.folder, .Path)
+    if i.home != "" {
+        text.push(" with ")
+        std.enc.push_percent(mut text, i.home, .Path)
+    }
     text
 }
 priv const UNKNOWN: str = "unknown"
@@ -156,8 +174,14 @@ pub fn Identity.read(text: str) -> Identity fails { Denied } {
         if !valid_conversation(c) { fail Denied { why: NOT_PRINTED } }
         known.push(c)
     }
-    let folder = std.enc.percent_decode_bytes(whole[at + 4..]) catch { _ => fail Denied { why: NOT_PRINTED } }
-    Identity { known, folder: std.text.from_utf8_slice(folder) catch { _ => fail Denied { why: NOT_PRINTED } } }
+    let rest = whole[at + 4..].clone()
+    let places = rest.split(" with ")
+    if places.len() > 2 { fail Denied { why: NOT_PRINTED } }
+    Identity { known, folder: decoded(places[0])?, home: if places.len() == 2 { decoded(places[1])? } else { "" } }
+}
+priv fn decoded(path: str) -> str fails { Denied } {
+    let bytes = std.enc.percent_decode_bytes(path) catch { _ => fail Denied { why: NOT_PRINTED } }
+    std.text.from_utf8_slice(bytes) catch { _ => fail Denied { why: NOT_PRINTED } }
 }
 priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command printed"
 
@@ -174,11 +198,9 @@ priv fn valid_conversation(c: Conversation) -> bool {
 pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys.FsSys } {
     let (session, socket) = (std.sys.Env.var_non_empty(CLAUDE_SESSION), variable(CLAUDE_SOCKET))
     let complete = app == "claude-code" && session is .Some(_)
+    let known: Vec<Conversation> = if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
     Caller {
-        identity: Identity {
-            known: if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
-            folder: std.sys.cwd() ?? ""
-        }
+        identity: Identity { home: home_of(known), known, folder: std.sys.cwd() ?? "" }
         complete, app: app.clone(), path: with_starter(variable("PATH"), starter()), seat: variable(SEAT_NAME)
         entrance: if complete && socket != "" { .Socket { path: socket, token: variable(CLAUDE_TOKEN) } } else { .Closed }
     }
@@ -228,7 +250,7 @@ pub enum Way {
     T3
     Socket { path: str, token: str }
     Antigravity { env: Vec<Variable> }
-    /// The agent goes on with the saved conversation. Codex says if an app has it open.
+    /// The agent goes on with the saved conversation. Codex takes a text for the app that has it open, too.
     Background { program: Vec<str>, protocol: Protocol }
     /// There is none at the moment. `hint` tells the owner what helps.
     Wait { hint: str }
@@ -267,6 +289,7 @@ priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u6
     let env = [Variable { name: a.variable.clone(), value: .None } for a in agents()]
     for name in ["CLAUDECODE", CLAUDE_SOCKET, CLAUDE_TOKEN, SEAT_NAME] { env.push(Variable { name: name.clone(), value: .None }) }
     if seat.path != "" { env.push(Variable { name: "PATH", value: .Some(seat.path.clone()) }) }
+    if seat.home != "" && agents().find({ a => a.name == seat.agent && a.home != "" }) is .Some(a) { env.push(Variable { name: a.home.clone(), value: .Some(seat.home.clone()) }) }
     Program { path: command[0].clone(), args: command[1..].to_vec(), folder: seat.folder.clone(), env, input: input.clone(), patience }
 }
 
@@ -281,9 +304,6 @@ pub fn pending_requests(shown: str) -> Option<u64> {
 }
 
 pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }
-
-/// The app that has the conversation open takes the text from there.
-pub fn queue_for_codex(seat: Seat, text: str) -> Program { program_for(seat, ["codex", "queue", "--thread", seat.session.clone(), "--resume", "--message", text.clone()], .Some(""), 180) }
 
 pub fn send_to_antigravity(env: Vec<Variable>, seat: Seat, text: str) -> Program {
     Program { env: env.clone(), ..program_for(seat, ["agentapi", "send-message", seat.session.clone(), "--", text.clone()], .Some(""), 60) }

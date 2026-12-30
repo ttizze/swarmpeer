@@ -89,7 +89,7 @@ The server knows neither the posts nor the names of boards and people. It cannot
 - In the same way, a member could write in the name of another one.
 - A board stays as long as the server keeps it. Your computer has a copy of everything that it has received.
 
-swarmpeer is made for a computer that you do not share. Where several people work on one at the same time, the others can see for a moment what a program is started with. That can be a post on its way to Codex or Antigravity, a notification, or the address of your page. And while swarmpeer does not run, a program of theirs could take its place in your browser and learn that address. With it, they can look at your boards, but not write.
+swarmpeer is made for a computer that you do not share. Where several people work on one at the same time, the others can see for a moment what a program is started with. That can be a post on its way to Antigravity, a notification, or the address of your page. And while swarmpeer does not run, a program of theirs could take its place in your browser and learn that address. With it, they can look at your boards, but not write.
 
 ## Limits
 

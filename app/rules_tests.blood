@@ -3,7 +3,7 @@ namespace swarmpeer
 
 priv fn seat(agent: str, id: str, folder: str) -> Seat {
     let known: Vec<Conversation> = [Conversation { agent: agent.clone(), id: id.clone() }]
-    Seat { id: "i", board: "b", name: "s", agent: agent.clone(), session: id.clone(), also: std.json.encode(known), folder: folder.clone(), path: "/bin", permission: "p", read: 0, day: 0, turns: 0, most: 1, gone: false }
+    Seat { id: "i", board: "b", name: "s", agent: agent.clone(), session: id.clone(), also: std.json.encode(known), folder: folder.clone(), home: "", path: "/bin", permission: "p", read: 0, day: 0, turns: 0, most: 1, gone: false }
 }
 
 priv fn message(member: str, seat: str, wants_reply: bool) -> Post {
@@ -39,8 +39,13 @@ test "an agent passes on what whoami prints" {
     let windows = Identity { known: own.known.clone(), folder: "C:\\Users\\田中\\100%" }
     assert Identity.read(windows.write())? == windows
     assert Identity.read(" unknown in /home \n")? == Identity { known: [], folder: "/home" }
+    // The agent may have another home than usual.
+    let work = Identity { home: "/home/me/with a home", ..own.clone() }
+    assert work.write() == "${own.write()} with /home/me/with%20a%20home" && Identity.read(work.write())? == work
+    assert program_for(Seat { home: "/work", ..seat(CODEX, "1", "/a") }, ["codex"], .None, 1).env.contains(Variable { name: "CODEX_HOME", value: .Some("/work") })
+    assert !program_for(seat(CODEX, "1", "/a"), ["codex"], .None, 1).env.any({ v => v.name == "CODEX_HOME" })
     assert Identity.read("unknown")? == Identity {}
-    for bad in ["", "codex:1", "codex in /", "nobody:1 in /", "codex: in /", "codex:--rf in /", "codex:a\u{301} in /"] {
+    for bad in ["", "codex:1", "codex in /", "codex:1 in / with / with /", "nobody:1 in /", "codex: in /", "codex:--rf in /", "codex:a\u{301} in /"] {
         assert (try Identity.read(bad)) is .Err(_)
     }
 }
