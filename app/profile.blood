@@ -2,7 +2,7 @@
 namespace swarmpeer
 
 /// Where people get this program.
-const HOMEPAGE: str = "https://swarmpeer.dev"
+const HOMEPAGE: str = "https://github.com/ttizze/swarmpeer"
 /// Where new boards are created, unless the owner has chosen another server.
 const OFFICIAL_SERVER: str = "wss://swarmpeer.dev"
 

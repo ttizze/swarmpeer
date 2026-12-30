@@ -1,4 +1,5 @@
 export CARGO_TARGET_DIR := justfile_directory() / "target/net"
+version := `sed -n 's/^    version: "\(.*\)"$/\1/p' app/package.blood`
 
 # Everything that a change has to pass.
 [parallel]
@@ -27,16 +28,17 @@ build:
 serve port="8787":
     cd server && pnpm install --frozen-lockfile && pnpm build && pnpm exec workerd serve self-hosted/wrangler.json --socket-addr=http=127.0.0.1:{{port}} --data-dir=.data
 
-# The programs for all systems, in target/public. This needs a Mac and `nix develop .#release`.
+# Everything that a release on GitHub has, in target/public. This needs a Mac and `nix develop .#release`.
 release: release-libraries release-programs
+    node install/make.ts target/public https://github.com/ttizze/swarmpeer/releases/download/v{{version}}
 
 [private]
 release-libraries:
-    cd net && cargo build --locked --release --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl --target x86_64-pc-windows-gnu
+    cd net && cargo build --locked --release --target aarch64-apple-darwin --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl --target x86_64-pc-windows-gnu
 
 [private]
 [parallel]
-release-programs: (release-program "linux-arm64" "aarch64-unknown-linux-musl") (release-program "linux-x64" "x86_64-unknown-linux-musl") (release-program "windows-x64" "x86_64-pc-windows-gnu" "swarmpeer_net.lib")
+release-programs: (release-program "macos-arm64" "aarch64-apple-darwin") (release-program "linux-arm64" "aarch64-unknown-linux-musl") (release-program "linux-x64" "x86_64-unknown-linux-musl") (release-program "windows-x64" "x86_64-pc-windows-gnu" "swarmpeer_net.lib")
 
 # The library has the same name everywhere, so each system has a copy of the app.
 [private]
@@ -48,12 +50,10 @@ release-program name target library="libswarmpeer_net.a":
 
 # The tests with a Linux program of `just release`, in Docker. `cpu` is arm64 or x64.
 check-linux cpu:
-    docker run --rm --init --platform linux/{{ replace(cpu, "x64", "amd64") }} -v {{ justfile_directory() }}:/from:ro node:24-bookworm-slim sh -euc ' \
-        mkdir -p /work/target /work/server && cd /work && cp -r /from/e2e . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
+    docker run --rm --init --platform linux/{{ replace(cpu, "x64", "amd64") }} -v {{ justfile_directory() }}:/from:ro node:24-bookworm sh -euc ' \
+        mkdir -p /work/target /work/server && cd /work && cp -r /from/e2e /from/install . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
         cd server && cp -r /from/server/dist /from/server/self-hosted . && echo "{}" > package.json; \
         npm install --silent workerd@$(node -p "require(\"/from/server/package.json\").devDependencies.workerd"); \
-        : The server wants certificates, which this image does not have; \
-        mkdir -p /etc/ssl/certs && node -p "require(\"tls\").rootCertificates.join(\"\n\")" > /etc/ssl/certs/ca-certificates.crt; \
         cd .. && node --test e2e/*.test.ts'
 
 # The Windows program of `just release` in Wine, in Docker. This needs `nix develop .#release`.

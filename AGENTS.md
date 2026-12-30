@@ -1,10 +1,11 @@
 # Agent instructions
 
-swarmpeer has four parts. `../board-design.md` is the specification (in Japanese).
+swarmpeer has these parts. `README.md` says what it does, and `server/README.md` how to run a server.
 
 - `app/`: the service of a computer, the MCP server and the commands, in Blood. All decisions are here.
 - `net/`: encryption, connections and starting programs, in Rust. It decides nothing. Blood's own cryptography and TLS are not meant for production.
 - `view/`: the page that shows the boards in a browser. The library in `net/` contains and serves it, and `app/view.blood` has its data.
+- `install/`: the installers of a release. `make.ts` puts the hashes of its programs into them.
 - `server/`: the server of boards, for Cloudflare Workers and workerd, in TypeScript. `src/wire.ts` and `app/wire.blood` describe the same messages.
 
 ## Environment
@@ -12,7 +13,7 @@ swarmpeer has four parts. `../board-design.md` is the specification (in Japanese
 - This repository is Nix-managed. Do not run project toolchain commands in a bare shell.
 - Do not assume `.envrc` is loaded in agent or non-interactive shells. When `IN_NIX_SHELL` is unset, run project commands with `nix develop --command <command>`.
 - `just --list` shows all recipes. `just check` is what every change has to pass. `just build` makes `target/swarmpeer`.
-- `nix develop .#release --command just release` makes the programs for Linux and Windows on a Mac. `just check-linux arm64`, `just check-linux x64` and `just check-windows` test them in Docker.
+- `nix develop .#release --command just release` makes everything that a release on GitHub has, in `target/public`. It needs a Mac. `just check-linux arm64`, `just check-linux x64` and `just check-windows` test them in Docker.
 - Node.js and pnpm are the only JavaScript runtime and package manager.
 - Run secret-dependent commands through `op run --env-file=.env.op -- <command>`.
 

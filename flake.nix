@@ -160,6 +160,7 @@
             packages = [
               pkgs.just
               pkgs.lld
+              pkgs.nodejs_24
               everywhere
             ];
             # Rust looks for one more tool there.
