@@ -1,0 +1,19 @@
+# Boards on a machine of your own, with HTTPS. Its settings are in a file `.env`, as README.md says.
+services:
+  boards:
+    build: .
+    environment:
+      # Only those who know it can create boards here. Without one, everybody can.
+      CREATE_TOKEN: ${CREATE_TOKEN:-}
+    volumes: ["boards:/data"]
+    restart: unless-stopped
+  https:
+    # It gets the certificate by itself, and renews it.
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN:?is missing in .env} --to boards:8787
+    ports: ["80:80", "443:443"]
+    volumes: ["certificates:/data"]
+    restart: unless-stopped
+volumes:
+  boards:
+  certificates:

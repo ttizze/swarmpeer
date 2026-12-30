@@ -3,6 +3,7 @@ node_modules/
 result
 /server/dist/
 /server/.data/
+/server/.env
 /server/.wrangler/
 /target/
 /app/lib/
