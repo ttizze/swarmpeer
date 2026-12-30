@@ -56,11 +56,11 @@ fn Service.called(mut s: Service, call: u64, text: str) needs { Here } fails { s
         let said: Option<str> = match asking.call {
             .Here(caller) => {
                 s.open.push(OpenOne { call, caller: caller.clone() })
-                s.is_active(caller)?
+                s.is_active(caller, true)?
                 .None
             }
             .Tool { name, given, caller } => {
-                s.is_active(caller)?
+                s.is_active(caller, false)?
                 // An agent waits, so this is a good moment to try the servers again.
                 for l in mut s.lines { l.again = 0 }
                 let read: Given = std.json.decode(given) catch { e => fail Denied { why: "these arguments do not fit: ${e.format()}" } }
@@ -254,16 +254,16 @@ fn Service.take_seat(mut s: Service, board: str, who: Newcomer) -> str needs { H
     name
 }
 
-/// An app is open. It knows best where its programs are, and what has failed before may work now.
-fn Service.is_active(mut s: Service, caller: Caller) needs { Here } fails { sql.Error } {
-    // Without a conversation, it may be any one of its agent.
-    let agent: Option<str> = if caller.identity.known.is_empty() { agent_of(caller.app) } else { .None }
+/// A conversation is open. It knows best where its programs are, and what has failed before may work now. That may be so for
+/// all conversations of an agent when its app `has_opened`.
+fn Service.is_active(mut s: Service, caller: Caller, has_opened: bool) needs { Here } fails { sql.Error } {
+    // The service has started this one, with what it knows already.
+    let is_news = caller.seat == ""
     for b in boards()? {
         for seat in seats(b.id)? {
-            if !is_seat_of(seat, caller.identity.known) && !(agent is .Some(agent) && seat.agent.starts_with(agent)) { continue }
-            // One that the service has started only knows what the service has told it.
-            if caller.path != "" && caller.seat == "" { let _ = sql"UPDATE seats SET path = ${caller.path} WHERE id = ${seat.id}".exec()? }
-            s.rests.retain({ r => r.seat != seat.id || r.failures == 0 })
+            let is_own = is_seat_of(seat, caller.identity.known)
+            if is_own && is_news && caller.path != "" { let _ = sql"UPDATE seats SET path = ${caller.path} WHERE id = ${seat.id}".exec()? }
+            if is_own || (is_news && has_opened && is_app_of(caller.app, seat.agent)) { s.rests.retain({ r => r.seat != seat.id || r.failures == 0 }) }
         }
     }
 }

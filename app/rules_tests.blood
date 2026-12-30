@@ -82,6 +82,20 @@ test "an app that does not tell its conversations may have the seat's one open" 
     assert way_into(app, [Caller { app: ANTIGRAVITY_APP, entrance: .Antigravity(env.clone()) }]) == .Antigravity(env)
 }
 
+test "a program is looked for where its conversation finds it, and then where its app was opened last" {
+    assert with_starter("/bin", "/an app/codex") == "/bin:/an app" && with_starter("/bin", "/a:b/codex") == "/bin"
+    assert with_starter("", "/a/codex") == "/a" && with_starter("/bin", "") == "/bin"
+    let (own, app) = (seat(CODEX, "1", "/a"), Caller { app: "codex-mcp-client", path: "/new" })
+    assert places_for(own, []) == "/bin"
+    assert places_for(own, [Caller { path: "/old", ..app.clone() }, app.clone(), Caller { app: "some-app", path: "/x" }, Caller { seat: "i", path: "/y", ..app.clone() }]) == "/bin:/new"
+}
+
+test "Codex says whether it keeps a text" {
+    let kept = "Warning: message was queued, but could not resume thread 1: start a local daemon or specify a server with --remote"
+    assert is_kept_by_codex(kept) && is_kept_by_codex("an active writer\n$kept\nand more")
+    assert !is_kept_by_codex("Warning: message was queued, but could not resume thread 1: thread/resume failed: thread 1 already has an active writer (code -32600)") && !is_kept_by_codex("")
+}
+
 test "a thread of T3 only gets a post if it certainly waits for no answer" {
     assert pending_requests("{\"thread\":{\"pendingRequestCount\":2}}") == .Some(2) && pending_requests("{\"thread\":{\"pendingRequestCount\":0}}") == .Some(0)
     for unknown in ["{}", "no JSON", "{\"thread\":{}}", "{\"thread\":{\"pendingRequestCount\":\"0\"}}", "{\"thread\":{\"pendingRequestCount\":0}"] { assert pending_requests(unknown) is .None }

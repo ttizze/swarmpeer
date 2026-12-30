@@ -252,18 +252,75 @@ test "an agent only takes away what waits for a seat if that is certainly its ow
     }
 }
 
-test "an open app tells where the programs of its conversations are, and no other app does" {
+test "a conversation that is open tells where its programs are, and may try again what has failed" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
         for (agent, id) in [(CODEX, "1"), (CODEX, "2"), (CLAUDE, "3")] {
             let _ = s.take_seat("b", Newcomer { identity: Identity { known: [Conversation { agent: agent.clone(), id: id.clone() }], folder: "/" }, ..someone(id) })?
+            s.rests.push(Rest { seat: seats("b")?[s.rests.len()].id.clone(), until: NEVER, failures: 3 })
         }
-        // The app has moved with an update. It does not say which conversation is open.
         let app = Caller { app: "codex-mcp-client", path: "/new" }
-        for c in [app.clone(), Caller { app: "some-app", path: "/other" }, Caller { seat: "one that the service has started", path: "/other", ..app.clone() }, Caller { path: "", ..app.clone() }] { s.is_active(c)? }
-        assert [seat.path.clone() for seat in seats("b")?] == ["/new", "/new", ""]
-        s.is_active(Caller { path: "/its own", identity: someone("3").identity, ..app.clone() })?
-        assert [seat.path.clone() for seat in seats("b")?] == ["/new", "/new", "/its own"]
+        // It may be another installation than the one of these conversations, and does not say which one is open.
+        s.is_active(app, false)?
+        s.is_active(Caller { seat: "started by the service", ..app.clone() }, true)?
+        assert s.rests.len() == 3
+        s.is_active(Caller { identity: Identity { known: [Conversation { agent: CODEX, id: "2" }] }, ..app.clone() }, false)?
+        assert [seat.path.clone() for seat in seats("b")?] == ["", "/new", ""] && s.rests.len() == 2
+        s.is_active(app, true)?
+        assert [seat.path.clone() for seat in seats("b")?] == ["", "/new", ""] && s.rests.len() == 1 && s.rests[0].seat == seats("b")?[2].id
+    }
+}
+
+/// A service that has work for a conversation of an agent, whose app gets ready.
+priv fn with_work_for(agent: str) -> Service needs { Here } fails { sql.Error } {
+    let s = service_with(board_that("open"))?
+    let _ = s.take_seat("b", Newcomer { identity: Identity { known: [Conversation { agent: agent.clone(), id: "1" }], folder: "/" }, ..someone("1") })?
+    hears(mut s, .Posts([handed_out(1, TANAKA, .Message { seat: "claude", to: ["$ME/$agent"], re: "", text: "work", wants_reply: true, by_owner: false, at: 5 })]))?
+    s.effects.clear()
+    s.plan()?
+    s
+}
+/// The commands for an agent that go out, each as JSON.
+priv fn commands(s: Service) -> Vec<str> { [std.json.encode(program) for e in s.effects if e is .Run { program, .. } && (program.path == "codex" || program.path.ends_with("t3"))] }
+
+test "what a conversation gets is decided when its app is ready, by what its owner allows then" {
+    for (agent, first, second) in [(CODEX, "\"daemon\",\"start\"", "\"queue\""), (T3, "\"thread\",\"show\",\"1\"", "\"thread\",\"send\",\"1\"")] {
+        for (change, permission) in [("", "p"), ("UPDATE seats SET permission = 'only the weather'", "only the weather"), ("UPDATE seats SET most = 0", "")] {
+            provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+                let s = with_work_for(agent)?
+                assert commands(s).len() == 1 && commands(s)[0].contains(first)
+                // It gets ready once, and until then this is no turn.
+                s.plan()?
+                assert s.turns.len() == 1 && seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
+                if change != "" { sql.exec_script(change)? }
+                s.effects.clear()
+                if agent == T3 { s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")? }
+                s.turn_ended(0, 0, "")?
+                s.plan()?
+                let own = seats("b")?[0].clone()
+                if permission == "" {
+                    s.plan()?
+                    assert commands(s).is_empty() && s.turns.is_empty() && own.turns == 0
+                } else {
+                    assert commands(s).len() == 1 && commands(s)[0].contains(second) && commands(s)[0].contains("this board: \\\"$permission\\\"")
+                    assert s.turns.len() == 1 && own.turns == 1 && waiting_for(own, 9)?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "a thread of T3 that waits for an answer, or may do so, gets nothing for a while" {
+    for (said, code, failures) in [("{\"thread\":{\"pendingRequestCount\":2}}", 0u64, 0u64), ("something else", 0, 1), ("", 1, 1)] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = with_work_for(T3)?
+            s.effects.clear()
+            s.turn_said(0, said)?
+            s.turn_ended(0, code, "")?
+            s.plan()?
+            assert commands(s).is_empty() && s.turns.is_empty() && s.rests.len() == 1 && s.rests[0].failures == failures
+            assert seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
+        }
     }
 }
 

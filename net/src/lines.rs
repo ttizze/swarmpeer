@@ -26,8 +26,8 @@ const GRACE: Duration = Duration::from_secs(10);
 const REST: Duration = Duration::from_secs(1);
 /// So many messages can wait for a server or a program. One that takes none of them for so long is broken.
 const WAITING: usize = 1000;
-/// What a program complains about is only for people, so the end of it is enough.
-const COMPLAINT: usize = 2000;
+/// Of what a program complains about, the end of it is enough.
+const COMPLAINT: usize = 20_000;
 
 #[derive(Serialize)]
 pub enum Event {

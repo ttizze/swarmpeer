@@ -34,10 +34,9 @@ priv struct Turn {
     reminded: bool = false
 }
 priv enum Step {
-    /// T3 says whether the thread waits for an answer. If it does not, it gets this.
-    Looking { text: str }
-    /// Codex starts its own service, which goes on with conversations that no app has open. Then it gets this.
-    Starting { text: str }
+    /// Its app gets ready. T3 says whether the thread waits for an answer. Codex starts its own service, which goes on with
+    /// conversations that no app has open.
+    Preparing
     /// A command takes the text.
     Giving
     Talking { acp: Acp }
@@ -98,6 +97,8 @@ pub struct Service {
     priv turns: Vec<Turn> = []
     priv waiters: Vec<Waiter> = []
     priv rests: Vec<Rest> = []
+    /// The seat whose app has just got ready.
+    priv prepared: str = ""
     priv open: Vec<OpenOne> = []
     /// What the owner was told already, so that it is not told again and again.
     priv told: Vec<str> = []
@@ -220,6 +221,7 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
         }
         if b.stage == "open" { s.begin_turns(b)? }
     }
+    s.prepared = ""
 }
 
 /// How long nothing has to be done without an event.

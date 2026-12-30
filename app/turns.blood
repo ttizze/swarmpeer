@@ -20,7 +20,8 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         if s.rests.any({ r => r.seat == seat.id && r.until > now }) { continue }
         let posts = waiting_for(seat, AT_ONCE)?
         if posts.is_empty() { continue }
-        let way = way_into(seat, [o.caller.clone() for o in s.open])
+        let open = [o.caller.clone() for o in s.open]
+        let way = way_into(seat, open)
         if way is .Wait(hint) {
             s.notify_once("waits ${seat.id}", b.name, "Posts wait for your ${seat.name}. $hint")
             continue
@@ -29,7 +30,10 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
             s.pause(seat, s.started + SETTLING, 0)
             continue
         }
-        if !s.count_turn(b, seat)? { continue }
+        if !s.may_have_turn(b, seat)? { continue }
+        let seat = Seat { path: places_for(seat, open), ..seat.clone() }
+        if !s.make_ready(seat, way) { continue }
+        count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
         let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
         posts = posts.slice(0, count)
@@ -38,20 +42,37 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
     }
 }
 
-/// Whether a seat may have one more turn today, which counts from now on.
-fn Service.count_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { Here } fails { sql.Error } {
+/// Whether a seat may have one more turn today.
+fn Service.may_have_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { Here } fails { sql.Error } {
     let day = wall_time() / DAY
     let _ = sql"UPDATE seats SET day = $day, turns = 0 WHERE id = ${seat.id} AND day <> $day".exec()?
-    let may = sql"UPDATE seats SET turns = turns + 1 WHERE id = ${seat.id} AND turns < most".exec()? == 1
+    let may = sql"SELECT count(*) FROM seats WHERE id = ${seat.id} AND turns < most".scalar<u64>()? == 1
     if !may { s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.") }
     may
+}
+priv fn count_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = turns + 1 WHERE id = ${seat.id}".exec()? }
+/// The conversation has nothing of what it should get, so this was none.
+priv fn uncount_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()? }
+
+/// Some apps have to do something before they can take a text, and that can take long. What a seat gets is only decided
+/// after it, because until then its owner may change what it may do. Returns whether the app is ready.
+fn Service.make_ready(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let program = match way {
+        .T3 => look_at_thread(t3(), seat)
+        .Codex => start_service_of_codex(seat)
+        _ => return true
+    }
+    if s.prepared == seat.id { return true }
+    let id = s.start(program)
+    s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Preparing })
+    false
 }
 
 fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way) needs { Here } fails { sql.Error } {
     let id = s.number()
     let (effect, step): (Effect, Step) = match way {
-        .T3 => (.Run { id, program: look_at_thread(t3(), seat) }, .Looking(text.clone()))
-        .Codex => (.Run { id, program: start_service_of_codex(seat) }, .Starting(text.clone()))
+        .T3 => (.Run { id, program: send_to_thread(t3(), seat, text) }, .Giving)
+        .Codex => (.Run { id, program: queue_for_codex(seat, text) }, .Giving)
         .Antigravity(env) => (.Run { id, program: send_to_antigravity(env, seat, text) }, .Giving)
         .Socket { path, token } => (.Tell { id, path: path.clone(), text: socket_lines(token, text) }, .Giving)
         .Acp(program) => {
@@ -85,13 +106,6 @@ fn Service.handed(mut s: Service, seat: Seat) needs { Here } fails { sql.Error }
     s.told.retain({ t => !t.ends_with(seat.id) })
 }
 
-/// The conversation has nothing of it. Try again later. This was no turn.
-fn Service.put_back(mut s: Service, seat: Seat, pause: u64) needs { Here } fails { sql.Error } {
-    end_handing(seat, "waiting")?
-    let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()?
-    s.pause(seat, moment() + pause, 0)
-}
-
 fn Service.pause(mut s: Service, seat: Seat, until: u64, failures: u64) {
     s.rests.retain({ r => r.seat != seat.id })
     s.rests.push(Rest { seat: seat.id.clone(), until, failures })
@@ -105,10 +119,10 @@ fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Erro
     s.rests.retain({ r => r.seat != seat.id })
 }
 
-/// Something went wrong. Try again after a pause. If the conversation may have begun to work, this was a turn.
-fn Service.failed(mut s: Service, seat: Seat, why: str, has_begun: bool) needs { Here } fails { sql.Error } {
+/// Something went wrong. Try again after a pause.
+fn Service.failed(mut s: Service, seat: Seat, why: str) needs { Here } fails { sql.Error } {
+    end_handing(seat, "waiting")?
     let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
-    if has_begun { end_handing(seat, "waiting")? } else { s.put_back(seat, 0)? }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
     let name = if board(seat.board)? is .Some(b) { b.name } else { "" }
     s.notify_once("failed ${seat.id}", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
@@ -135,7 +149,8 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
                 // It would do the same again, and nothing else could get through.
                 if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
                 let open = unanswered(b, t.seat, t.posts)?
-                if !open.is_empty() && !refused && !t.reminded && s.count_turn(b, t.seat)? {
+                if !open.is_empty() && !refused && !t.reminded && s.may_have_turn(b, t.seat)? {
+                    count_turn(t.seat)?
                     s.effects.push(.Send { id, text: going.tell(reminder(b, t.seat, open)) })
                     t.posts = open
                     t.reminded = true
@@ -159,20 +174,24 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
     let t = s.turns.try_remove(at) ?? return
     let why = if complaint == "" { "its program ended with $code" } else { begun(complaint, 300) }
     match t.step {
-        .Looking(text) => {
-            if code != 0 { return s.failed(t.seat, why, false)? }
-            match pending_requests(t.said) {
-                .Some(0) => ()
-                // It may take a while until somebody answers.
-                .Some(_) => return s.put_back(t.seat, MINUTE / 2)?
-                .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer", false)?
+        .Preparing => {
+            if t.seat.agent == T3 {
+                if code != 0 { return s.failed(t.seat, why)? }
+                match pending_requests(t.said) {
+                    .Some(0) => ()
+                    // It may take a while until somebody answers.
+                    .Some(_) => return s.pause(t.seat, moment() + MINUTE / 2, 0)
+                    .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer")?
+                }
             }
-            s.give(t, send_to_thread(t3(), t.seat, text))
+            // If Codex's service has not started, an app may still have the conversation open.
+            s.prepared = t.seat.id.clone()
         }
-        // If it has not started, an app may still have the conversation open.
-        .Starting(text) => s.give(t, queue_for_codex(t.seat, text))
         .Giving => {
-            if code != 0 { return s.failed(t.seat, why, code == STOPPED)? }
+            if code != 0 {
+                if code != STOPPED { uncount_turn(t.seat)? }
+                return s.failed(t.seat, why)?
+            }
             s.handed(t.seat)?
             if t.seat.agent == CODEX && is_kept_by_codex(complaint) && board(t.seat.board)? is .Some(b) {
                 s.notify(b.name, "Posts wait for your ${t.seat.name}. Open its conversation in Codex, and it goes on by itself.")
@@ -182,20 +201,15 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
     }
 }
 
-/// Now a command gives the conversation its text.
-fn Service.give(mut s: Service, t: Turn, move program: Program) {
-    let id = s.start(move program)
-    s.turns.push(Turn { id, step: .Giving, ..t.clone() })
-}
-
 /// An agent in the background could not go on.
 fn Service.broke_off(mut s: Service, t: Turn, acp: Acp, why: str) needs { Here } fails { sql.Error } {
     if t.reminded {
         if board(t.seat.board)? is .Some(b) { s.tell_of_silence(b, t.seat, unanswered(b, t.seat, t.posts)?) }
         return
     }
+    if !acp.has_begun() { uncount_turn(t.seat)? }
     // The owner has not started anything there, and may wonder why an app complains.
-    s.failed(t.seat, "its conversation is closed, and the app could not go on with it in the background ($why)", acp.has_begun())?
+    s.failed(t.seat, "its conversation is closed, and the app could not go on with it in the background ($why)")?
 }
 
 fn Service.tell_of_silence(mut s: Service, b: Board, seat: Seat, open: Vec<Post>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {

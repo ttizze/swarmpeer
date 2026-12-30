@@ -179,21 +179,40 @@ pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys
             known: if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
             folder: std.sys.cwd() ?? ""
         }
-        complete, app: app.clone(), path: places_of_programs(), seat: variable(SEAT_NAME)
+        complete, app: app.clone(), path: with_starter(variable("PATH"), starter()), seat: variable(SEAT_NAME)
         entrance: if complete && socket != "" { .Socket { path: socket, token: variable(CLAUDE_TOKEN) } } else { .Closed }
     }
 }
 
 priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
 
-/// Where an app finds programs. An agent that is a part of an app may be nowhere else, but it is what has started this
-/// program.
-priv fn places_of_programs() -> str needs { NetSys, std.sys.Env } {
+/// The program that has started this one.
+priv fn starter() -> str needs { NetSys } {
     let room = std.Vec.filled<u8>(100000, 0)
     let length = NetSys.starter(mut room)
-    let flavor = std.path.host_flavor()
-    let folder = std.path.parent_in(flavor, std.text.from_utf8_lossy(room.view_of()[0..length])) ?? ""
-    std.text.join([place.clone() for place in [variable("PATH"), folder] if place != ""], if flavor is .Windows { ";" } else { ":" })
+    std.text.from_utf8_lossy(room.view_of()[0..length])
+}
+
+/// Where an app finds programs. An agent that is a part of an app may be nowhere in its PATH, but it is what has started
+/// this program.
+pub fn with_starter(path: str, starter: str) -> str {
+    let folder = std.path.parent_in(std.path.host_flavor(), starter) ?? ""
+    // With this letter in its name, it would be taken for two.
+    if folder.contains(separator()) { path.clone() } else { and_then_in(path, folder) }
+}
+
+/// What is between the folders of a PATH.
+priv fn separator() -> str { if std.os.target() is .Windows { ";" } else { ":" } }
+
+/// First look for programs in the places of one PATH, and then in those of another one.
+pub fn and_then_in(path: str, other: str) -> str { if path == "" || other == "" { "$path$other" } else { "$path${separator()}$other" } }
+
+/// Where the programs for a seat are. Its app may have moved with an update since then, so the one that was opened last is
+/// asked too.
+pub fn places_for(seat: Seat, open: [Caller]) -> str {
+    let path = seat.path.clone()
+    for c in open { if c.seat == "" && c.path != seat.path && is_app_of(c.app, seat.agent) { path = and_then_in(seat.path, c.path) } }
+    path
 }
 
 /// Runs beside the Antigravity app, which gives its programs a way to its conversations.
@@ -240,11 +259,11 @@ priv fn may_have_open(c: Caller, seat: Seat, own: Conversation) -> bool {
     c.identity.folder == seat.folder && may_run(c.app, seat.agent)
 }
 
-/// Whether an app can be the one of an agent.
-pub fn may_run(app: str, agent: str) -> bool { agent.starts_with(agent_of(app) ?? return true) }
+/// Whether an app is the one of an agent, by the name that it gives itself.
+pub fn is_app_of(app: str, agent: str) -> bool { agents().any({ a => app.contains(a.name) && agent.starts_with(a.name) }) }
 
-/// What the name that an app gives itself says about its agent. The names of its seats begin with this.
-pub fn agent_of(app: str) -> Option<str> { if agents().find({ a => app.contains(a.name) }) is .Some(a) { .Some(a.name.clone()) } else { .None } }
+/// The same, or nobody knows which one it is.
+pub fn may_run(app: str, agent: str) -> bool { is_app_of(app, agent) || !agents().any({ a => app.contains(a.name) }) }
 
 /// A program for a seat's conversation. It has to know nothing about the one in which the service was started.
 priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u64) -> Program {
@@ -272,7 +291,7 @@ pub fn start_service_of_codex(seat: Seat) -> Program { program_for(seat, ["codex
 
 /// Whether Codex keeps a text until somebody opens the conversation, by what the command below complains about. An app that
 /// has it open is an active writer, and takes the text itself.
-pub fn is_kept_by_codex(complaint: str) -> bool { complaint.contains("could not resume thread") && !complaint.contains("active writer") }
+pub fn is_kept_by_codex(complaint: str) -> bool { complaint.lines().any({ line => line.contains("could not resume thread") && !line.contains("active writer") }) }
 
 pub fn queue_for_codex(seat: Seat, text: str) -> Program { program_for(seat, ["codex", "queue", "--thread", seat.session.clone(), "--resume", "--message", text.clone()], .Some(""), 180) }
 
