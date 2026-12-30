@@ -6,6 +6,7 @@
 
 mod keys;
 mod lines;
+mod relay;
 mod starter;
 mod toml;
 
@@ -50,6 +51,7 @@ functions! {
     sp_read_toml(doc doc_length, path path_length) => toml::read(doc, path);
     sp_edit_toml(doc doc_length, path path_length, new new_length) => toml::edit(doc, path, new);
     sp_starter() => starter::starter();
+    sp_relay(path path_length, token token_length) => relay::relay(path, token);
 }
 
 // Connections. A handle is the address of its `Lines`, which live until `sp_stop`.

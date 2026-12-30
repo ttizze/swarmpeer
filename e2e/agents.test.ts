@@ -236,7 +236,9 @@ test('a conversation of the Antigravity app gets posts through the program that 
   sato.agent('agy', `echo "$*" > "$HOME/agy.args"\n${speaksAcp('{"sessionCapabilities":{"resume":{}}}', '', startsItsTools(sato.program, 'antigravity-client'))}`)
   const app = sato.start(['sidecar'], { ANTIGRAVITY_LS_ADDRESS: 'the app' })
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'antigravity-client' }), await Conversation.open(tanaka, 'b')]
-  const conversation = sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1' })
+  // T3 Code and others give the CLI a folder of their own.
+  assert.match(sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1', ANTIGRAVITY_APP_DATA_DIR: '/x/antigravity-acp' }), /^antigravity:chat-1 in /)
+  const conversation = sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1', ANTIGRAVITY_APP_DATA_DIR: `${sato.home}/.gemini/antigravity` })
   assert.match(conversation, /^antigravity-app:chat-1 in /)
   await a.use('create_board', { name: 'API', permission: 'x', conversation })
   await join(a, tanaka, b)

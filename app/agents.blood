@@ -92,8 +92,8 @@ pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs
         if a.name == T3 || a.name == CLAUDE { continue }
         let .Some(id) = std.sys.Env.var_non_empty(a.variable) else { continue }
         // The app and the CLI of Antigravity use the same variable, but keep their conversations apart.
-        let is_of_cli = std.sys.Fs.exists("${std.sys.home_dir() ?? ""}/.gemini/antigravity-cli/conversations/$id.db") ?? false
-        if a.name == (if is_of_cli { ANTIGRAVITY_APP } else { ANTIGRAVITY }) { continue }
+        let is_of_app = (std.path.file_name_in(std.path.host_flavor(), variable("ANTIGRAVITY_APP_DATA_DIR")) ?? "") == "antigravity"
+        if a.name == (if is_of_app { ANTIGRAVITY } else { ANTIGRAVITY_APP }) { continue }
         inner.push(Conversation { agent: a.name.clone(), id })
     }
     let t3 = std.sys.Env.var_non_empty(T3_THREAD)
@@ -205,8 +205,15 @@ pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys
     Caller {
         identity: Identity { home: home_of(known), known, folder: std.sys.cwd() ?? "" }
         complete, app: app.clone(), path: with_starter(variable("PATH"), starter()), seat: variable(SEAT_NAME)
-        entrance: if complete && socket != "" { .Socket { path: socket, token: variable(CLAUDE_TOKEN) } } else { .Closed }
+        entrance: if complete && socket != "" { .Socket { path: way_through(socket, variable(CLAUDE_TOKEN)), token: variable(CLAUDE_TOKEN) } } else { .Closed }
     }
+}
+
+/// Where the service writes to get to the socket of a session. On some systems, that leads through this program.
+priv fn way_through(socket: str, token: str) -> str needs { NetSys } {
+    let room = std.Vec.filled<u8>(1000, 0)
+    let length = NetSys.relay(socket, token, mut room)
+    if length == 0 { socket.clone() } else { std.text.from_utf8_lossy(room.view_of()[0..length]) }
 }
 
 priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
@@ -270,7 +277,10 @@ pub fn way_into(seat: Seat, open: [Caller]) -> Way {
     }
     let .Some(agent) = agents().find({ a => a.name == seat.agent }) else { return .Wait("Nothing can wake it, so tell it to look at the board.") }
     // Two programs must not write to one conversation.
-    if open.any({ c => may_have_open(c, seat) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
+    if open.any({ c => may_have_open(c, seat) }) {
+        let old = if seat.agent == CLAUDE { " If its version is older than 2.1.224, an update lets posts in while it is open." } else { "" }
+        return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.$old")
+    }
     .Background { program: agent.acp, protocol: .Acp }
 }
 

@@ -12,12 +12,12 @@ use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWr
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 /// To reach a server or an app, and for a server to answer a sign of life.
-const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+pub const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// How often to look whether a server is still there. A computer that has slept looks at once.
 const LOOK: Duration = Duration::from_secs(45);
 const TICK: Duration = Duration::from_secs(5);
 /// More than any message or line that swarmpeer needs.
-const LONGEST: usize = 16 << 20;
+pub const LONGEST: usize = 16 << 20;
 /// For all events together that nobody has asked for yet. Who says more than fits has to wait.
 const ROOM: usize = 4 * LONGEST;
 /// For a program to end by itself after its conversation is closed.
@@ -505,9 +505,22 @@ pub fn ask(port: u16, text: &[u8], patience: Duration) -> io::Result<Vec<u8>> {
     })
 }
 
+/// On Linux, a name with this sign is no file. `relay` makes such ones.
+#[cfg(target_os = "linux")]
+fn connect(path: &str) -> io::Result<std::os::unix::net::UnixStream> {
+    use std::os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixStream}};
+    match path.strip_prefix('@') {
+        Some(name) => UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?),
+        None => UnixStream::connect(path),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn connect(path: &str) -> io::Result<std::os::unix::net::UnixStream> { std::os::unix::net::UnixStream::connect(path) }
+
 #[cfg(unix)]
 fn entrance(path: &str) -> io::Result<impl Write> {
-    let stream = std::os::unix::net::UnixStream::connect(path)?;
+    let stream = connect(path)?;
     stream.set_write_timeout(Some(REACH))?;
     Ok(stream)
 }

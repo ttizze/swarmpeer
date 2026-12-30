@@ -10,6 +10,7 @@ shareable extern service NetSys {
     fn read_toml(doc: [u8], path: [u8], mut out: [u8]) -> u64 = "sp_read_toml"
     fn edit_toml(doc: [u8], path: [u8], new: [u8], mut out: [u8]) -> u64 = "sp_edit_toml"
     fn starter(mut out: [u8]) -> u64 = "sp_starter"
+    fn relay(path: [u8], token: [u8], mut out: [u8]) -> u64 = "sp_relay"
     fn start() -> u64 = "sp_start"
     fn stop(net: u64) = "sp_stop"
     fn next(net: u64, patience: u64) -> u64 = "sp_next"
