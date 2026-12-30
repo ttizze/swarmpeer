@@ -143,10 +143,11 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     s.log("swarmpeer $VERSION runs")
     let event: Option<Event> = .None
     while true {
+        let now = moment()
         sql.tx { tx => provide { sql.InTx(tx.id()) } {
             if event is .Some(event) { s.handle(event)? }
-            s.stop_waiting()
-            s.plan()?
+            s.stop_waiting(now)
+            s.plan(now)?
         } }?
         for effect in s.effects { effect.perform(net) }
         s.effects.clear()
@@ -155,7 +156,7 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
             std.sys.Clock.sleep(std.time.millis(200))
             return
         }
-        event = next_event(net, s.patience())
+        event = next_event(net, s.patience(now))
     }
 }
 
@@ -204,9 +205,8 @@ fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error
     }
 }
 
-/// Start whatever can go on now.
-fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
-    let now = moment()
+/// Start whatever can go on `now`.
+fn Service.plan(mut s: Service, now: u64) needs { Here } fails { sql.Error } {
     for b in boards()? {
         if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
@@ -217,22 +217,21 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
             s.make_requests(at)
             s.send_next(at, b)?
         }
-        s.begin_turns(b, .None)?
     }
+    s.begin_turns(now, .None)?
 }
 
-/// How long nothing has to be done without an event.
-fn Service.patience(s: Service) -> u64 needs { std.sys.Clock } {
+/// How long nothing has to be done without an event, after a plan for `now`.
+fn Service.patience(s: Service, now: u64) -> u64 needs { std.sys.Clock } {
     // Once an hour is enough for what depends on the date.
-    let next = moment() + 60 * MINUTE
+    let next = now + 60 * MINUTE
     for l in s.lines { next = std.num.min(next, if l.id == 0 { l.again } else { l.due }) }
     for w in s.waiters { next = std.num.min(next, w.until) }
-    for r in s.rests { if r.until > moment() { next = std.num.min(next, r.until) } }
+    for r in s.rests { if r.until > now { next = std.num.min(next, r.until) } }
     std.u64.saturating_sub(next, moment()) + 1
 }
 
-fn Service.stop_waiting(mut s: Service) needs { std.sys.Clock } {
-    let now = moment()
+fn Service.stop_waiting(mut s: Service, now: u64) {
     let late = [w.clone() for w in s.waiters if w.until <= now]
     s.waiters.retain({ w => w.until > now })
     for w in late {

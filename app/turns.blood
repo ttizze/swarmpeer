@@ -12,14 +12,13 @@ priv const LONGEST_PAUSE: u64 = 60 * MINUTE
 /// Of what a command puts out, only the beginning matters. In bytes.
 priv const LONGEST_OUTPUT: u64 = 1000000
 
-/// Give the seats of a board what waits for them, one turn at a time for each conversation. The app of one of them may have
-/// just got `ready`.
-fn Service.begin_turns(mut s: Service, b: Board, ready: Option<Seat>) needs { Here } fails { sql.Error } {
-    if b.stage != "open" { return }
-    let now = moment()
-    for seat in seats(b.id)? {
-        // It may have sat down again in another way since that turn began.
-        if s.turns.any({ t => t.seat.id == seat.id || is_shared(t.seat, seat) }) { continue }
+/// Give conversations what waits for them, one turn at a time for each. Whoever has waited longest comes first, so no board
+/// keeps a conversation for itself. The app of one seat may have just got `ready`.
+fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Seat>) needs { Here } fails { sql.Error } {
+    for seat in waiting_seats()? {
+        let .Some(b) = board(seat.board)? else { continue }
+        // It may be on several boards, and may have sat down again in another way since that turn began.
+        if s.turns.any({ t => t.seat.id == seat.id || is_seat_of(seat, t.seat.known()) }) { continue }
         if s.rests.any({ r => r.seat == seat.id && r.until > now }) { continue }
         let posts = waiting_for(seat, AT_ONCE)?
         if posts.is_empty() { continue }
@@ -33,9 +32,9 @@ fn Service.begin_turns(mut s: Service, b: Board, ready: Option<Seat>) needs { He
             s.pause(seat, s.started + SETTLING, 0)
             continue
         }
-        if !s.may_have_turn(b, seat)? { continue }
+        if !s.may_have_turn(b, seat) { continue }
         let seat = Seat { path: places_for(seat, open), ..seat.clone() }
-        let is_ready = ready is .Some(r) && r.id == seat.id && is_shared(r, seat)
+        let is_ready = ready is .Some(r) && r.id == seat.id && r.agent == seat.agent && r.session == seat.session
         if !is_ready && s.prepares(seat, way) { continue }
         count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
@@ -46,18 +45,18 @@ fn Service.begin_turns(mut s: Service, b: Board, ready: Option<Seat>) needs { He
     }
 }
 
-/// Whether two seats, on one board or on two, are those of one conversation.
-priv fn is_shared(a: Seat, b: Seat) -> bool { a.agent == b.agent && a.session == b.session }
-
-/// Whether a seat may have one more turn today.
-fn Service.may_have_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { Here } fails { sql.Error } {
+/// Whether a seat, as it is now, may have one more turn today.
+fn Service.may_have_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let day = wall_time() / DAY
-    let _ = sql"UPDATE seats SET day = $day, turns = 0 WHERE id = ${seat.id} AND day <> $day".exec()?
-    let may = sql"SELECT count(*) FROM seats WHERE id = ${seat.id} AND turns < most".scalar<u64>()? == 1
-    if !may { s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.") }
-    may
+    let turns = if seat.day == day { seat.turns } else { 0 }
+    if turns < seat.most { return true }
+    s.notify_once("limit ${seat.id} $day", b.name, "Your ${seat.name} has had $turns turns today because of posts, and its limit is ${seat.most}. The others wait until tomorrow. You can tell it to raise the limit.")
+    false
 }
-priv fn count_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = turns + 1 WHERE id = ${seat.id}".exec()? }
+priv fn count_turn(seat: Seat) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let day = wall_time() / DAY
+    let _ = sql"UPDATE seats SET turns = 1 + CASE day WHEN $day THEN turns ELSE 0 END, day = $day WHERE id = ${seat.id}".exec()?
+}
 /// The conversation has nothing of what it should get, so this was none.
 priv fn uncount_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()? }
 
@@ -106,8 +105,13 @@ priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// The conversation has what it was given.
-fn Service.handed(mut s: Service, seat: Seat) needs { Here } fails { sql.Error } {
+fn Service.handed(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Error } {
     end_handing(seat, "handed")?
+    s.forget_trouble(seat)
+}
+
+/// Whatever was wrong with a seat is over. If something is wrong again, its owner hears of it again.
+fn Service.forget_trouble(mut s: Service, seat: Seat) {
     s.rests.retain({ r => r.seat != seat.id })
     s.told.retain({ t => !t.ends_with(seat.id) })
 }
@@ -136,44 +140,55 @@ fn Service.failed(mut s: Service, seat: Seat, why: str) needs { Here } fails { s
 
 fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { sql.Error } {
     let t = s.turns.try_remove(at) ?? return
-    let id = t.id
-    if t.step is .Talking(acp) {
-        let going = acp.clone()
-        match going.hear(line) {
-            .Say(lines) => for l in lines { s.effects.push(.Send { id, text: l.clone() }) }
-            .Done { session, refused } => {
-                let .Some(b) = board(t.seat.board)? else { return s.effects.push(.Close(id)) }
-                s.handed(t.seat)?
-                // From now on the seat belongs to the conversation that the agent has begun.
-                if session != t.seat.session {
-                    let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
-                    let also = std.json.encode(known)
-                    let _ = sql"UPDATE seats SET session = $session, also = $also WHERE id = ${t.seat.id}".exec()?
-                    t.seat.session = session.clone()
-                    s.notify(b.name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
+    match t.step {
+        .Preparing => if t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
+        .Giving => ()
+        .Talking(acp) => {
+            let going = acp.clone()
+            let goes_on = match going.hear(line) {
+                .Say(lines) => {
+                    for l in lines { s.effects.push(.Send { id: t.id, text: l.clone() }) }
+                    true
                 }
-                // It would do the same again, and nothing else could get through.
-                if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
-                let open = unanswered(b, t.seat, t.posts)?
-                if !open.is_empty() && !refused && !t.reminded && s.may_have_turn(b, t.seat)? {
-                    count_turn(t.seat)?
-                    s.effects.push(.Send { id, text: going.tell(reminder(b, t.seat, open)) })
-                    t.posts = open
-                    t.reminded = true
-                    t.step = .Talking(going)
-                    return s.turns.push(move t)
+                .Done { session, refused } => s.has_more_for(mut t, mut going, session, refused)?
+                .Failed(why) => {
+                    s.broke_off(t, going, why)?
+                    false
                 }
-                s.tell_of_silence(b, t.seat, open)
-                return s.effects.push(.Close(id))
             }
-            .Failed(why) => {
-                s.broke_off(t, going, why)?
-                return s.effects.push(.Close(id))
-            }
+            if !goes_on { return s.effects.push(.Close(t.id)) }
+            t.step = .Talking(going)
         }
-        t.step = .Talking(going)
-    } else if t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
+    }
     s.turns.push(move t)
+}
+
+/// An agent in the background has done what it was given, in this `session`. Returns whether it hears once more, because
+/// somebody still waits for an answer.
+fn Service.has_more_for(mut s: Service, mut t: Turn, mut acp: Acp, session: str, refused: bool) -> bool needs { Here } fails { sql.Error } {
+    s.handed(t.seat)?
+    let .Some(b) = board(t.seat.board)? else { return false }
+    // From now on the seat belongs to the conversation that the agent has begun. But the old one may have sat down again in
+    // another way.
+    if session != t.seat.session {
+        let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
+        if sql"UPDATE seats SET session = $session, also = ${std.json.encode(known)} WHERE id = ${t.seat.id} AND also = ${t.seat.also}".exec()? == 1 {
+            s.notify(b.name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
+        }
+    }
+    t.seat = seat_by_id(t.seat.id)? ?? return false
+    // It would do the same again, and nothing else could get through.
+    if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
+    let open = unanswered(b, t.seat, t.posts)?
+    if open.is_empty() || refused || t.reminded || !s.may_have_turn(b, t.seat) {
+        s.tell_of_silence(b, t.seat, open)
+        return false
+    }
+    count_turn(t.seat)?
+    s.effects.push(.Send { id: t.id, text: acp.tell(reminder(b, t.seat, open)) })
+    t.posts = open
+    t.reminded = true
+    true
 }
 
 fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs { Here } fails { sql.Error } {
@@ -190,9 +205,8 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
                     .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer")?
                 }
             }
-            // If Codex's service has not started, an app may still have the conversation open. This goes on at once, or the
-            // same conversation could begin with something of another board.
-            if board(t.seat.board)? is .Some(b) { s.begin_turns(b, .Some(t.seat.clone()))? }
+            // If Codex's service has not started, an app may still have the conversation open.
+            s.begin_turns(moment(), .Some(t.seat.clone()))?
         }
         .Giving => {
             if code != 0 {

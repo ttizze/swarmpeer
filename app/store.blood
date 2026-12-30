@@ -204,6 +204,13 @@ pub fn seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     [seat.clone() for seat in all_seats(board)? if !seat.gone]
 }
 
+/// The ones on open boards for which something waits. Whoever has waited longest comes first.
+pub fn waiting_seats() -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.* FROM seats s JOIN boards b ON b.id = s.board JOIN handovers h ON h.seat = s.id WHERE b.stage = 'open' AND NOT s.gone AND h.stage = 'waiting' GROUP BY s.id ORDER BY min(h.rowid)".query_as<Seat>()?
+}
+
+pub fn seat_by_id(id: str) -> Option<Seat> needs { sql.Db } fails { sql.Error } { sql"SELECT * FROM seats WHERE id = $id".query_opt<Seat>()? }
+
 /// Also those that are gone.
 pub fn all_seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM seats WHERE board = $board ORDER BY rowid".query_as<Seat>()?
@@ -286,9 +293,10 @@ pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
-/// Those that want a reply and have none from this seat.
+/// Those that want a reply and have none from this seat. Once a board is over, nobody waits for one.
 pub fn unanswered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     let open: Vec<Post> = []
+    if b.stage != "open" { return open }
     for p in posts {
         let answers = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND re = ${p.id} AND member = ${b.member} AND seat = ${s.name}".scalar<u64>()?
         if p.wants_reply && answers == 0 { open.push(p.clone()) }
