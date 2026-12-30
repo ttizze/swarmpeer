@@ -9,12 +9,16 @@ test "people with the same name get numbers in the order in which they came, and
         sql.exec_script(SCHEMA)?
         add_board(HERE, "Sato")?
         add_seat(Seat { id: "i", board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1, gone: false })?
-        for (id, name) in [("third", "Sato"), ("first", "Sato"), ("silent", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
+        for (id, name) in [("third", "Sato"), ("first", "Sato"), ("0123456789", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
         assert set_since("b", "first", 1)? && set_since("b", "me", 2)? && set_since("b", "third", 3)? && !set_since("b", "third", 4)?
+        assert set_since("b", "third", 9)? == false && set_since("b", "me", 5)? == false
         let all = people(HERE)?
-        assert [m.name.clone() for m in all] == ["Sato", "Sato2", "Sato3", ""]
+        assert [m.name.clone() for m in all] == ["Sato", "Sato2", "Sato3", "somebody-01234567"]
         assert all[1].id == "me" && all[1].seats == ["codex"] && all[2].seats == ["claude"]
-        assert seat_name(all, "me/codex") == "Sato2/codex" && seat_name(all, "silent/claude") == "somebody/claude"
+        assert seat_name(all, "me/codex") == "Sato2/codex" && seat_name(all, "0123456789/claude") == "somebody-01234567/claude"
+        // Nobody can take the name of somebody who has not said theirs, and nobody is left out.
+        let _ = sql"INSERT INTO members(board, id, name, here, since) VALUES('b', 'evil', 'somebody-01234567', 1, 9)".exec()?
+        assert [m.name.clone() for m in people(HERE)? if m.id == "0123456789"] == ["somebody-012345672"] && seat_name(all, "unknown-1/x") == "somebody-unknown-/x"
     } }
 }
 
@@ -30,10 +34,10 @@ test "posts are there once, by number, and what was not sent is marked when the 
         assert posts_before(HERE, 99, 9)?.len() == 3 && posts_on_the_way(HERE, 9)? == [written("unsent", 0), written("early", 7)]
         assert latest_posts(Board { seen: 7, ..HERE.clone() }, 1)? == [written("early", 7)]
         assert unsent_posts("b", 9)? == [written("unsent", 0)]
-        set_over(HERE, "gone")?
-        assert unsent_posts("b", 9)?.is_empty() && boards()?[0].stage == "over"
+        set_over(HERE, "gone", true)?
+        assert unsent_posts("b", 9)?.is_empty() && boards()?[0].stage == "over" && boards()?[0].leaves
         // Nothing stays of a board that nobody could ever read.
-        set_over(Board { key: "", ..HERE.clone() }, "gone")?
+        set_over(Board { key: "", ..HERE.clone() }, "gone", true)?
         assert boards()?.is_empty() && post("b", "one")? is .None
     } }
 }

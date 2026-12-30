@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { makeInstallers } from '../install/make.ts'
 import { Person, World } from './people.ts'
@@ -77,7 +77,7 @@ esac\n`)
   assert.equal(sato.runProgram(program, 'install').status, 0)
   assert.deepEqual({ codex: text('.codex/config.toml'), claude: text('.claude/settings.json') }, own)
   // Another program, such as one that was built from the source, takes nothing of this one away.
-  assert.match(sato.run('uninstall').text, /Codex: its tools start another program/)
+  assert.match(sato.run('uninstall').text, /Codex: its entry `swarmpeer` does not start this program, so it stays/)
   assert.equal(text('.codex/config.toml'), own.codex)
   assert.equal(sato.runProgram(program, 'install').status, 0)
 
@@ -88,8 +88,19 @@ esac\n`)
   assert.ok(!existsSync(at('.gemini/config/sidecars/swarmpeer')))
   assert.ok(existsSync(`${sato.env.SWARMPEER_HOME}/boards.db`), 'what swarmpeer remembers stays')
 
+  // What fails in the middle is made good the next time.
+  rmdirSync(at('.gemini/config/sidecars'))
+  writeFileSync(at('.gemini/config/sidecars'), 'in the way')
+  assert.match(sato.run('install').text, /Antigravity: cannot create /)
+  rmSync(at('.gemini/config/sidecars'))
+  assert.match(sato.run('install').text, /Antigravity has the tools\./)
+  assert.ok(existsSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json')))
+
   // Settings that somebody else looks after are left alone.
-  writeFileSync(at('.gemini/config/mcp_config.json'), '{"mcpServers":{"swarmpeer":{"command":"my-own"}}}')
+  const mine = '{"mcpServers":{"swarmpeer":{"command":"my-own"}}}'
+  writeFileSync(at('.gemini/config/mcp_config.json'), mine)
+  rmSync(at('.claude.json'))
+  writeFileSync(at('.codex/config.toml'), settings['.codex/config.toml']!)
   writeFileSync(at('.claude/settings.json'), '// not plain JSON\n{}')
   chmodSync(at('.codex/config.toml'), 0o444)
   const { status, text: told } = sato.run('install')
@@ -98,5 +109,6 @@ esac\n`)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.match(told, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
   assert.equal(text('.claude/settings.json'), '// not plain JSON\n{}')
-  assert.match(text('.gemini/config/mcp_config.json'), /target\/swarmpeer/, 'installing means that this one is wanted')
+  assert.match(told, /Antigravity: its entry `swarmpeer` does not start this program, so it stays/)
+  assert.equal(text('.gemini/config/mcp_config.json'), mine)
 })

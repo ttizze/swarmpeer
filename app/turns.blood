@@ -101,9 +101,10 @@ fn Service.failed(mut s: Service, seat: Seat, why: str, has_begun: bool) needs {
     let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
     if has_begun { end_handing(seat, "waiting")? } else { s.put_back(seat, 0)? }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
-    let name = if board(seat.board)? is .Some(b) { b.name } else { "" }
-    s.notify_once("failed ${seat.id}", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
+    s.notify_once("failed ${seat.id}", board_name(seat)?, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
 }
+
+priv fn board_name(seat: Seat) -> str needs { sql.Db } fails { sql.Error } { if board(seat.board)? is .Some(b) { b.name } else { "" } }
 
 fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { sql.Error } {
     let t = s.turns.try_remove(at) ?? return
@@ -112,14 +113,18 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
         let going = acp.clone()
         match going.hear(line) {
             .Say(lines) => for l in lines { s.effects.push(.Send { id, text: l.clone() }) }
-            .Done(session) => {
+            .Done { session, refused } => {
                 s.handed(t.seat)?
+                let name = board_name(t.seat)?
                 // From now on the seat belongs to the conversation that the agent has begun.
                 if session != t.seat.session {
                     let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
                     let also = std.json.encode(known)
                     let _ = sql"UPDATE seats SET session = $session, also = $also WHERE id = ${t.seat.id}".exec()?
+                    s.notify(name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
                 }
+                // It would refuse the same again, and nothing else could get through.
+                if refused { s.notify(name, "Your ${t.seat.name} refused to go on with what has arrived. Look at the board, because somebody may wait for an answer.") }
                 return s.effects.push(.Close(id))
             }
             .Failed(why) => {

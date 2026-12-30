@@ -84,7 +84,8 @@ export class Person {
     mkdirSync(`${this.home}/.t3/bin`, { recursive: true })
     mkdirSync(`${this.home}/data`, { mode: 0o700 })
     writeFileSync(`${this.home}/data/settings.json`, JSON.stringify({ name, server: `ws://127.0.0.1:${world.port}`, token: '', notifications: false }))
-    this.env = { HOME: this.home, PATH: `${this.home}/bin:/usr/bin:/bin`, SWARMPEER_HOME: `${this.home}/data` }
+    // On Linux, a browser only opens where there is a screen.
+    this.env = { HOME: this.home, PATH: `${this.home}/bin:/usr/bin:/bin`, SWARMPEER_HOME: `${this.home}/data`, DISPLAY: ':0' }
   }
 
   async on() {
@@ -128,6 +129,8 @@ export class Person {
   }
 }
 
+const CLOSED = { error: { message: 'this conversation is closed' } }
+
 /** A conversation in an app. Claude Code takes texts for it at a socket while it is open. */
 export class Conversation {
   readonly got: string[] = []
@@ -156,6 +159,9 @@ export class Conversation {
     }
     this.mcp = person.world.start(program, ['mcp'], { env: { ...person.env, ...env }, cwd: person.home, stdio: ['pipe', 'pipe', 'inherit'] })
     createInterface({ input: this.mcp.stdout! }).on('line', (l) => { const m = JSON.parse(l); this.answers.get(m.id)?.(m) })
+    // Whoever still waits for an answer hears that there will be none.
+    this.mcp.stdin!.on('error', () => {})
+    this.mcp.on('exit', () => { for (const done of this.answers.values()) done(CLOSED) })
   }
 
   static async open(person: Person, id: string, { app = 'claude-code', env = {} } = {}) {
@@ -177,6 +183,7 @@ export class Conversation {
       const mcp = 'io.modelcontextprotocol'
       params = { ...params, _meta: { [`${mcp}/protocolVersion`]: '2026-07-28', [`${mcp}/clientInfo`]: { name: this.app, version: '2.1.355' }, [`${mcp}/clientCapabilities`]: {} } }
     }
+    if (this.mcp.exitCode !== null || this.mcp.signalCode !== null) return Promise.resolve(CLOSED)
     this.mcp.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
     return new Promise((done) => this.answers.set(id, done))
   }

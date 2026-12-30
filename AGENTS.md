@@ -14,6 +14,7 @@ swarmpeer has these parts. `README.md` says what it does, and `server/README.md`
 - Do not assume `.envrc` is loaded in agent or non-interactive shells. When `IN_NIX_SHELL` is unset, run project commands with `nix develop --command <command>`.
 - `just --list` shows all recipes. `just check` is what every change has to pass. `just build` makes `target/swarmpeer`.
 - `nix develop .#release --command just release` makes everything that a release on GitHub has, in `target/public`. It needs a Mac. `just check-linux arm64`, `just check-linux x64` and `just check-windows` test them in Docker.
+- After a change to how posts, members or connections are handled, let the random tests run for longer: `CHAOS=300 node --test e2e/chaos.test.ts` takes five minutes, and `SEEDS=1-2500` does the same for the tests of the server.
 - Node.js and pnpm are the only JavaScript runtime and package manager.
 - Run secret-dependent commands through `op run --env-file=.env.op -- <command>`.
 

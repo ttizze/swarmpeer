@@ -9,11 +9,12 @@ while read -r line; do
   printf '%s\\n' "$line" >> "$GOT"
   case "$line" in
     *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":${able}}}';;
-    *'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fresh"}}';;
-    *'"method":"session/resume"'*|*'"method":"session/load"'*) echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
+    *'"method":"session/new"'*) id=\${line#*'"id":'}; echo '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"result":{"sessionId":"fresh"}}';;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+      [ -e "$HOME/forgotten" ] && echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Resource not found: saved"}}' || echo '{"jsonrpc":"2.0","id":2,"result":{}}';;
     *'"method":"session/prompt"'*) ${more}
       echo '{"jsonrpc":"2.0","id":77,"method":"session/request_permission","params":{"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"}]}}';;
-    *'"id":77'*) echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}';;
+    *'"id":77'*) echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"'"$(cat "$HOME/ends" 2>/dev/null || echo end_turn)"'"}}';;
   esac
 done
 `
@@ -62,6 +63,20 @@ test('an agent that cannot go on gets the latest posts in a new conversation', a
   assert.equal(all[1].method, 'session/new')
   assert.equal(all[2].params.sessionId, 'fresh')
   assert.match(all[2].params.prompt[0].text, /You are in a new conversation\. These were the latest posts:[^]*text: "first"/)
+})
+
+test('a conversation that the app has forgotten begins again, and what the agent refuses does not keep the rest away', async (t) => {
+  const { world, sato, a, b } = await withCopilot('{"loadSession":true}')
+  t.after(() => world.end())
+  writeFileSync(`${sato.home}/forgotten`, '')
+  writeFileSync(`${sato.home}/ends`, 'refusal')
+  await a.close()
+  await b.use('post', { text: 'something odd' })
+  await until('the owner hears of both', () => ['goes on in a new conversation', 'refused to go on with what has arrived'].every((news) => sato.log().includes(`Your copilot ${news}`)), 12)
+  await b.use('post', { text: 'the next one' })
+  const all = await until('the next one', () => heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').length === 2 && heard(sato, 'copilot'), 12)
+  assert.deepEqual(all.filter((m) => m.method === 'session/load').map((m) => m.params.sessionId), ['saved', 'fresh'], 'the seat belongs to the new one')
+  assert.match(all.findLast((m) => m.method === 'session/prompt').params.prompt[0].text, /re \d+\.[^]*text: "the next one"/)
 })
 
 test('a turn that was interrupted goes on, and the agent always hears that it may have begun already', async (t) => {

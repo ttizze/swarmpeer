@@ -1,7 +1,8 @@
 """The Windows program in Wine: two people, a board, and an installation. `just check-windows` runs it in Docker.
 
 There is no working PowerShell in Wine, so notifications and the usual way to start the service are not covered.
-On a Mac, Wine itself ends now and then with "rosetta error: invalid gdt selector index". That is no failure of swarmpeer.
+On a Mac, Wine itself ends now and then with "rosetta error: invalid gdt selector index". That is no failure of swarmpeer,
+so an installation that has met it is repeated.
 """
 import json, os, re, subprocess, sys, threading, time
 EXE = '/tmp/people/swarmpeer.exe'
@@ -69,11 +70,11 @@ print(a.use('create_board', name='API', permission='話してよい', conversati
 code = re.search(r'swarmpeer://\S+', a.use('invite')).group()
 b.use('join', code=code, permission='x', conversation=whob)
 until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))
-print(b.use('post', text='いつ公開？\n"引用" %PATH%'))
+print(b.use('post', text='いつ公開？\n"引用" %PATH%', seat='t3'))
 got = until('Codex has it', lambda: '=====' in read(sato.home + '/got') and read(sato.home + '/got'))
 assert got.startswith(win(sato.home + '/bin/' + CODEX) + '\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
 print('Codex got it, with all of its lines')
-print(a.use('post', text='金曜です', re=int(re.search(r're (\d+)', got).group(1))))
+print(a.use('post', text='金曜です', seat='codex', re=int(re.search(r're (\d+)', got).group(1))))
 got = until('T3 has it', lambda: '=====' in read(tanaka.home + '/got') and read(tanaka.home + '/got'))
 assert got.startswith('thread\nsend\nmcp:12%3A\n-\n[swarmpeer]') and 'text: "金曜です"' in got, got
 print('t3.cmd got the answer on stdin')
@@ -82,12 +83,13 @@ sato.service.kill(); subprocess.run(['pkill', '-f', 'swarmpeer.exe'])
 time.sleep(1)
 def expect(command, wanted, code=0):
     got = sato.run(command)
+    if command == 'install' and 'rosetta error' in got[1]: got = sato.run(command)
     if got[0] != code or not got[1].startswith(wanted): sys.exit(f"FAILED: {command}: {got}\n{read(sato.home + '/data/log')[-600:]}")
     print(f'{command}:', got[1].splitlines()[0])
 expect('install', 'The service runs, and starts with your login.')
 login = subprocess.run(['wine', 'reg', 'query', r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'], env=BASE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
 assert login.split('REG_SZ')[1].strip() == r'"Z:\tmp\people\swarmpeer.exe" run --background', login
-expect('status', 'API: ')
+expect('status', '"API": ')
 expect('install', 'The service runs, and starts with your login.')
 expect('uninstall', 'The service is gone.')
 time.sleep(1)

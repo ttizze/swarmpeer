@@ -144,7 +144,7 @@ pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
 }
 
 /// What was not sent until now is not said any more. Nothing stays of a board that has never been open.
-pub fn set_over(b: Board, why: str) needs { sql.Db } fails { sql.Error } {
+pub fn set_over(b: Board, why: str, leaves: bool) needs { sql.Db } fails { sql.Error } {
     if b.stage == "new" || b.key == "" {
         let _ = sql"DELETE FROM boards WHERE id = ${b.id}".exec()?
         let _ = sql"DELETE FROM members WHERE board = ${b.id}".exec()?
@@ -152,27 +152,31 @@ pub fn set_over(b: Board, why: str) needs { sql.Db } fails { sql.Error } {
         let _ = sql"DELETE FROM posts WHERE board = ${b.id}".exec()?
         return
     }
-    let _ = sql"UPDATE boards SET stage = 'over', why = $why WHERE id = ${b.id}".exec()?
+    let _ = sql"UPDATE boards SET stage = 'over', why = $why, leaves = $leaves WHERE id = ${b.id}".exec()?
     let _ = sql"UPDATE posts SET refused = $why WHERE board = ${b.id} AND n = 0 AND refused = ''".exec()?
 }
 
-/// Somebody says who they are with post `n`. Returns whether it is the first time.
+/// Somebody says who they are with post `n`. Returns whether it is the first time. This computer may hear later of an
+/// earlier one that it has sent itself.
 pub fn set_since(board: str, member: str, n: u64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"UPDATE members SET since = $n WHERE board = $board AND id = $member AND since = 0".exec()? == 1
+    sql"UPDATE members SET since = $n WHERE board = $board AND id = $member AND (since = 0 OR since > $n)".exec()? == 1
 }
 
-/// Everybody who is or was on a board. Names that are the same get numbers, in the order in which people have
-/// come. So every computer shows the same ones.
+/// Everybody who is or was on a board, each with a name of their own. Names that are the same get numbers, in the order
+/// in which people have come. So every computer shows the same ones.
 pub fn people(b: Board) -> Vec<Member> needs { sql.Db } fails { sql.Error } {
     let all: Vec<Member> = []
     for m in sql"SELECT * FROM members WHERE board = ${b.id} ORDER BY CASE WHEN since = 0 THEN 1 ELSE 0 END, since, rowid".query_as<StoredMember>()? {
-        let name = if m.name == "" { "" } else { free_name(m.name, [other.name.clone() for other in all]) }
+        let name = free_name(if m.name == "" { nameless(m.id) } else { m.name.clone() }, [other.name.clone() for other in all])
         // This computer knows its own seats best.
         let names = if m.id == b.member { [seat.name.clone() for seat in seats(b.id)?] } else { names_in(m.seats) }
         all.push(Member { id: m.id.clone(), name, here: m.here, seats: names })
     }
     all
 }
+
+/// What to call somebody who has not said who they are, such as a computer that has just joined.
+pub fn nameless(id: str) -> str { "somebody-${id[..id.floor_char_boundary(8)]}" }
 
 /// A name that nobody has yet: the wanted one, or the same with a number.
 pub fn free_name(wanted: str, taken: Vec<str>) -> str {
@@ -200,11 +204,10 @@ pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.path}, ${s.permission}, ${s.most})".exec()?
 }
 
-/// What was meant for it, and what it has asked, goes with it.
+/// What is meant for it, and what it has asked, waits for the same conversation to come back.
 pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE seats SET gone = 1 WHERE id = ${s.id}".exec()?
-    let _ = sql"DELETE FROM handovers WHERE seat = ${s.id}".exec()?
-    let _ = sql"DELETE FROM questions WHERE seat = ${s.id}".exec()?
+    end_handing(s, "waiting")?
 }
 
 // Posts.
@@ -271,7 +274,7 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
 // What has to get into conversations. `stage` is `waiting`, `handing` or `handed`.
 
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' AND p.n > 0 ORDER BY p.n LIMIT $most".query_as<Post>()?
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {

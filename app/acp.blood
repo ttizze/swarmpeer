@@ -18,8 +18,8 @@ priv enum AcpStep { Greeting, Opening, Working }
 @derive(Eq, Show)
 pub enum Heard {
     Say { lines: Vec<str> }
-    /// The agent has finished its turn. If it went on in a new conversation, this is its ID.
-    Done { session: str }
+    /// The agent has finished its turn in this conversation, which may be a new one. Maybe it `refused` to do anything.
+    Done { session: str, refused: bool }
     /// In the agent's words.
     Failed { why: str }
 }
@@ -53,21 +53,20 @@ pub fn Acp.hear(mut a: Acp, line: str) -> Heard {
     let m = std.json.Value.parse(line) catch { _ => return .Say { lines: [] } }
     let id = if m.get_view("id") is .Some(id) && !id.is_null() { id.encode() } else { return .Say { lines: [] } }
     if m.get_view("method") is .Some(_) { return .Say { lines: [reaction(id, m)] } }
-    if m.get_view("error") is .Some(error) && !error.is_null() { return .Failed { why: text_of(m, ["error", "message"]) } }
+    if m.get_view("error") is .Some(error) && !error.is_null() {
+        // Apps do not keep conversations for ever.
+        if a.step is .Opening && a.session != "" && value_at(m, ["error", "code"]) is .Some(code) && code.encode() == NOT_FOUND { return a.begin_new(4) }
+        return .Failed { why: text_of(m, ["error", "message"]) }
+    }
     match (a.step, id) {
         (.Greeting, "1") => {
             a.step = .Opening
-            let where_and_tools = "\"cwd\":${std.json.encode(a.folder)},\"mcpServers\":${a.servers}"
             let method = if value_at(m, ["result", "agentCapabilities", "sessionCapabilities", "resume"]) is .Some(can) && !can.is_null() { "session/resume" }
                 else if value_at(m, ["result", "agentCapabilities", "loadSession"]) is .Some(can) && can.as_bool() == .Some(true) { "session/load" }
-                else { "session/new" }
-            if method == "session/new" {
-                a.session = ""
-                return .Say { lines: [request(2, method, "{$where_and_tools}")] }
-            }
-            .Say { lines: [request(2, method, "{\"sessionId\":${std.json.encode(a.session)},$where_and_tools}")] }
+                else { return a.begin_new(2) }
+            .Say { lines: [request(2, method, "{\"sessionId\":${std.json.encode(a.session)},${a.where_and_tools()}}")] }
         }
-        (.Opening, "2") => {
+        (.Opening, "2") | (.Opening, "4") => {
             a.step = .Working
             let text = if a.session == "" { a.text_for_new.clone() } else { a.text.clone() }
             if a.session == "" { a.session = text_of(m, ["result", "sessionId"]) }
@@ -76,12 +75,21 @@ pub fn Acp.hear(mut a: Acp, line: str) -> Heard {
         }
         (.Working, "3") => {
             let reason = text_of(m, ["result", "stopReason"])
-            if reason == "refusal" || reason == "cancelled" { return .Failed { why: "it ended with $reason" } }
-            .Done { session: a.session.clone() }
+            if reason == "cancelled" { return .Failed { why: "it was cancelled" } }
+            .Done { session: a.session.clone(), refused: reason == "refusal" }
         }
         _ => .Say { lines: [] }
     }
 }
+
+priv fn Acp.where_and_tools(a: Acp) -> str { "\"cwd\":${std.json.encode(a.folder)},\"mcpServers\":${a.servers}" }
+
+priv fn Acp.begin_new(mut a: Acp, id: u64) -> Heard {
+    a.session = ""
+    .Say { lines: [request(id, "session/new", "{${a.where_and_tools()}}")] }
+}
+/// How ACP says that something does not exist.
+priv const NOT_FOUND: str = "-32002"
 
 /// Answer what the agent asks. It may do whatever it wants to: the owner has let everybody on the board ask for
 /// work here. But nothing is allowed for good, because that would stay in the owner's settings.

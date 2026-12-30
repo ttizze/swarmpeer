@@ -20,7 +20,7 @@ test "it goes on with the saved conversation, without its history if the agent c
         assert c.hear("{\"method\":\"session/update\",\"params\":{}}") == .Say([]) && c.hear("Loading…") == .Say([])
         let prompt = say(c.hear("{\"id\":2,\"result\":{}}"))?
         assert at(prompt, ["params", "prompt"]).contains("\"the text\"") && c.has_begun()
-        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done("saved")
+        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
     }
 }
 
@@ -30,7 +30,20 @@ test "an agent that cannot go on begins a new conversation, which hears what was
     assert at(open, ["method"]) == "\"session/new\"" && at(open, ["params", "sessionId"]) == ""
     let prompt = say(c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"))?
     assert at(prompt, ["params", "sessionId"]) == "\"fresh\"" && at(prompt, ["params", "prompt"]).contains("what was before")
-    assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done("fresh")
+    assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done { session: "fresh", refused: false }
+}
+
+test "a new conversation begins if the app does not have the old one any more, and only then" {
+    let c = client()
+    let _ = c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")
+    let other = c.clone()
+    assert other.hear("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
+    let gone = "\"error\":{\"code\":-32002,\"message\":\"Resource not found: saved\"}"
+    let open = say(c.hear("{\"id\":2,$gone}"))?
+    assert at(open, ["method"]) == "\"session/new\"" && at(open, ["id"]) == "4"
+    assert !c.has_begun() && c.hear("{\"id\":4,$gone}") == .Failed("Resource not found: saved")
+    let prompt = say(c.hear("{\"id\":4,\"result\":{\"sessionId\":\"fresh\"}}"))?
+    assert at(prompt, ["params", "sessionId"]) == "\"fresh\"" && at(prompt, ["params", "prompt"]).contains("what was before")
 }
 
 test "a permission is given for one time only, and nothing else is supported" {
@@ -43,11 +56,11 @@ test "a permission is given for one time only, and nothing else is supported" {
     assert at(say(c.hear("{\"id\":6,\"method\":\"fs/read_text_file\"}"))?, ["error", "code"]) == "-32601"
 }
 
-test "what an agent refuses is a failure, with its words" {
+test "a failure has the agent's words, and who refuses has finished" {
     let c = client()
     assert c.hear("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
     let other = client()
     let _ = other.hear("{\"id\":1,\"error\":null,\"result\":{}}")
     let _ = other.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}")
-    assert other.hear("{\"id\":3,\"result\":{\"stopReason\":\"refusal\"}}") is .Failed { .. }
+    assert other.hear("{\"id\":3,\"result\":{\"stopReason\":\"refusal\"}}") == .Done { session: "fresh", refused: true }
 }

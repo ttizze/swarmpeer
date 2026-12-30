@@ -172,20 +172,27 @@ priv fn give_tools(user: str, own_path: str, wanted: bool) -> Vec<(str, Result<(
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-/// Whether there is something to do. `now` is the program that an app starts for its tools at the moment, as JSON. If
-/// that is this one, an update leaves everything as the user has it, and only then does uninstalling take it away.
-priv fn has_to_change(now: str, own_path: str, wanted: bool) -> bool fails { Denied } {
-    let is_ours = now == std.json.encode(own_path)
-    if !wanted && !is_ours && now != "" && now != "null" { fail Denied { why: "its tools start another program, $now, so they stay" } }
-    is_ours != wanted
+/// Whether there is something to do. `entry` is what an app has for the tools at the moment, as JSON. If that starts this
+/// program, an update leaves everything as the user has it. So the entry has to be the last thing that changes, or a
+/// failure before it would never be made good.
+priv fn has_to_change(entry: str, own_path: str, wanted: bool) -> bool fails { Denied } {
+    if entry == "" || entry == "null" { return wanted }
+    let started = text_of(std.json.Value.parse(entry) catch { _ => .Null }, ["command"])
+    if started == own_path { return !wanted }
+    // Installing takes the place of a swarmpeer that is somewhere else. Anything else is what the user has made.
+    let program = std.path.file_name_in(std.path.host_flavor(), started) ?? ""
+    if wanted && (program == NAME || program == "$NAME.exe") { return true }
+    fail Denied { why: "its entry `$NAME` does not start this program, so it stays" }
 }
 
 /// Its own command changes its settings, because running conversations change them too.
 priv fn for_claude(folder: str, state: str, own_path: str, wanted: bool) needs { System } fails { Denied } {
-    if !has_to_change(in_json(read_file(state)? ?? "", ["mcpServers", NAME, "command"]) ?? "", own_path, wanted)? { return }
+    if !has_to_change(in_json(read_file(state)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)? { return }
+    // Without these, it has the tools all the same, and asks before it uses them.
+    let allowed = try allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)
     let _ = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
     if wanted { let _ = run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? }
-    allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)?
+    allowed?
 }
 
 priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sys.Fs } fails { Denied } {
@@ -193,7 +200,7 @@ priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sy
     let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"tools\":{$tools}}"
     let before = read_file(path)? ?? ""
     let room = std.Vec.filled<u8>(before.len() * 2 + server.len() * 4 + 1000, 0)
-    let length = NetSys.read_toml(before, "[\"mcp_servers\",\"$NAME\",\"command\"]", mut room)
+    let length = NetSys.read_toml(before, "[\"mcp_servers\",\"$NAME\"]", mut room)
     if length > 0 && !has_to_change(std.text.from_utf8_lossy(room.view_of()[0..length]), own_path, wanted)? { return }
     length = NetSys.edit_toml(before, "[\"mcp_servers\",\"$NAME\"]", if wanted { server } else { "" }, mut room)
     if length == 0 { fail Denied { why: "cannot change $path: it is not plain TOML" } }
@@ -208,8 +215,8 @@ priv fn replace_file(path: str, before: str, after: str) needs { std.sys.Fs } fa
 
 priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
     let (path, server) = ("$folder/config/mcp_config.json", "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}")
-    if !has_to_change(in_json(read_file(path)? ?? "", ["mcpServers", NAME, "command"]) ?? "", own_path, wanted)? { return }
-    change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })?
+    if !has_to_change(in_json(read_file(path)? ?? "", ["mcpServers", NAME]) ?? "", own_path, wanted)? { return }
+    let allowed: Result<(), Denied> = if is_there("$folder/antigravity-cli") { try allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted) } else { .Ok(()) }
     if is_there("$folder/antigravity") {
         let sidecar = "$folder/config/sidecars/$NAME"
         if wanted {
@@ -221,7 +228,8 @@ priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sy
         }
         change_json("$folder/config/config.json", ["sidecars", NAME], { _ => .Some(if wanted { "{\"enabled\":true}" } else { "" }) })?
     }
-    if is_there("$folder/antigravity-cli") { allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)? }
+    change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })?
+    allowed?
 }
 
 /// Add these rules to what an agent may do without asking, or take them away.

@@ -89,17 +89,18 @@ test "a thread of T3 only gets a post if it certainly waits for no answer" {
 
 // Who hears of a post?
 
+priv fn post_to(receivers: str, wants_reply: bool) -> Post { Post { receivers: receivers.clone(), ..message("you", "x", wants_reply) } }
+
 test "a conversation gets what needs a reply and the answers that it asked for, and nothing else" {
     let own = seat(CLAUDE, "1", "/a")
-    let question = message("me", "s", true)
-    assert concerns(own, "me", ["me/s"], true, .None)
-    assert concerns(own, "me", ["you/x", "me/s"], false, .Some(question.clone()))
+    assert concerns(own, "me", post_to("[\"me/s\"]", true), .None)
+    assert concerns(own, "me", post_to("[\"you/x\",\"me/s\"]", false), .Some(message("me", "s", true)))
     // Thanks for an answer, news, and what is for others.
-    assert !concerns(own, "me", ["me/s"], false, .Some(message("me", "s", false)))
-    assert !concerns(own, "me", ["me/s"], false, .None)
-    assert !concerns(own, "me", ["me/other"], true, .None) && !concerns(own, "me", [], true, .None)
-    assert !concerns(own, "me", ["me/s"], false, .Some(message("me", "other", true)))
-    assert !concerns(own, "me", ["me/s"], false, .Some(message("you", "s", true)))
+    assert !concerns(own, "me", post_to("[\"me/s\"]", false), .Some(message("me", "s", false)))
+    assert !concerns(own, "me", post_to("[\"me/s\"]", false), .None)
+    assert !concerns(own, "me", post_to("[\"me/other\"]", true), .None) && !concerns(own, "me", post_to("[]", true), .None)
+    assert !concerns(own, "me", post_to("[\"me/s\"]", false), .Some(message("me", "other", true)))
+    assert !concerns(own, "me", post_to("[\"me/s\"]", false), .Some(message("you", "s", true)))
 }
 
 priv fn member(id: str, name: str, seats: Vec<str>) -> Member { Member { id: id.clone(), name: name.clone(), here: true, seats: seats.clone() } }
@@ -150,11 +151,22 @@ priv fn given(posts: Vec<Post>) -> str {
 test "whoever asks for something gets an answer of their own" {
     let (one, two) = (Post { n: 4, ..message("you", "claude", true) }, Post { n: 6, ..message("they", "claude", true) })
     let reply = Post { n: 5, answers: 2, ..message("you", "claude", false) }
-    assert given([one.clone()]).contains("board \"API\", re 4.")
+    assert given([one.clone()]).contains("board \"API\", seat \"s\", re 4.")
     let both = given([one.clone(), reply.clone(), two.clone()])
     assert both.contains("answer each of the posts 4, 6 by itself") && both.contains("The rest is what you asked for") && both.contains("answers post 2)")
     let answer = given([reply.clone()])
     assert answer.contains("This is what you asked for") && !answer.contains("Then answer")
+}
+
+test "however much others write, a command can take it on Windows too, and the permission is whole" {
+    let (quotes, name) = (std.text.join(["\"" for _ in 0..20000], ""), std.text.join(["\\" for _ in 0..100], ""))
+    let b = Board { id: "b", server: "", name: name.clone(), key: "", member: ME, secret: "", invite: "", stage: "open", why: "", leaves: false, seen: 0, lost: 0 }
+    let own = Seat { permission: checked_permission(.Some(quotes[..1999].clone()))?, ..seat(CLAUDE, "1", "/a") }
+    let to = std.json.encode(["$YOU/a-name-of-a-seat-with-forty-letters-$i" for i in 0..200])
+    let posts = [Post { text: quotes.clone(), receivers: to.clone(), ..message(YOU, "claude", true) } for _ in 0..10]
+    let shown = prompt(b, [member("$i", name, []) for i in 0..20], own, posts, 5, 0)
+    assert shown.len() <= LONGEST_PROMPT + 4 && shown.contains(std.json.encode(own.permission))
+    assert (try checked_permission(.Some(quotes[..2000].clone()))) is .Err(_) && (try checked_permission(.Some(" "))) is .Err(_)
 }
 
 test "a long text is cut between two characters, and an old one shows its age" {

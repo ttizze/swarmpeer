@@ -81,17 +81,14 @@ pub fn Profile.control(p: Profile) -> Control needs { std.sys.Fs } fails { Denie
     std.json.decode<Control>(text) catch { _ => fail Denied { why: "the swarmpeer service is just starting" } }
 }
 
-/// A log that has become long begins again with the service. In bytes.
+/// In bytes. After that a new log begins, and only the one before it stays.
 priv const LONG_LOG: u64 = 1000000
-priv const LOG: str = "log"
-
-pub fn Profile.begin_log(p: Profile) needs { std.sys.Fs } {
-    if (try std.sys.Fs.stat(p.file(LOG))) is .Ok(old) && old.len > LONG_LOG { let _ = try remove_file(p.file(LOG)) }
-}
 
 /// If this fails, there is nobody to tell.
 pub fn Profile.add_to_log(p: Profile, text: str) needs { std.sys.Fs } {
-    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.file(LOG)), .Append, PRIVATE) catch { _ => return }
+    let path = p.file("log")
+    if (try std.sys.Fs.stat(path)) is .Ok(old) && old.len > LONG_LOG { let _ = try std.sys.Fs.rename(path, p.file("log.old")) }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE) catch { _ => return }
     defer std.sys.Fs.close_quiet(move file)
     let _ = try std.sys.Fs.write_all(file, "$text\n")
 }

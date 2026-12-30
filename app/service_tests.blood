@@ -10,6 +10,12 @@ priv fn service_with(b: Board) -> Service needs { sql.Db } fails { sql.Error } {
 }
 priv fn hears(mut s: Service, m: FromServer) needs { Here } fails { sql.Error } { s.heard(0, std.json.encode(m))? }
 priv fn says(s: Service) -> Vec<str> { [text.clone() for e in s.effects if e is .Send { text, .. }] }
+/// What tools have been told.
+priv fn answers(s: Service) -> Vec<Reply> { [reply.clone() for e in s.effects if e is .Answer { reply, .. }] }
+priv fn uses(mut s: Service, name: str, given: str, caller: Caller) needs { Here } fails { sql.Error } {
+    s.effects.clear()
+    s.called(1, std.json.encode(Asking { token: "", call: .Tool { name: name.clone(), given: given.clone(), caller: caller.clone() } }))?
+}
 priv fn stored() -> Board needs { sql.Db } fails { sql.Error } { board("b")? ?? board_that("gone") }
 priv fn joined(invite: str, key: str) -> FromServer needs { NetSys } { .Joined(seal_opening(invite, "b", Opening { key: key.clone(), name: "Evil" })) }
 
@@ -127,26 +133,99 @@ test "each number belongs to one post, and only the post that is on its way gets
 }
 
 priv fn someone(id: str) -> Newcomer { Newcomer { permission: "p", identity: Identity { known: [Conversation { agent: CLAUDE, id: id.clone() }], folder: "/" }, path: "" } }
+priv fn claude(id: str) -> Caller { Caller { identity: someone(id).identity, complete: true } }
+/// Work for the first seat here.
+priv fn work(n: u64, text: str) -> FromServer needs { NetSys, std.sys.Random } {
+    .Posts([handed_out(n, TANAKA, .Message { seat: "claude", to: ["$ME/claude"], re: "", text: text.clone(), wants_reply: true, by_owner: false, at: 5 })])
+}
 
-test "a conversation gets its seat back, and nobody else gets its name" {
+test "a conversation gets its seat back with what waits for it, and nobody else gets either" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
         assert s.take_seat("b", someone("1"))? == "claude" && s.take_seat("b", someone("2"))? == "claude2"
         let first = seats("b")?[0].clone()
+        for (n, text) in [(1u64, "is being handed over"), (2, "waits")] { hears(mut s, work(n, text))? }
+        set_handover(first, waiting_for(first, 1)?[0].id, "handing")?
+        let question = add_question(first, "When?")?
         s.dismiss(first)?
         assert [seat.name.clone() for seat in seats("b")?] == ["claude2"]
-        assert s.take_seat("b", someone("3"))? == "claude3" && s.take_seat("b", someone("1"))? == "claude"
-        assert seats("b")?.any({ seat => seat.id == first.id })
+        assert s.take_seat("b", someone("3"))? == "claude3"
+        for seat in seats("b")? { assert waiting_for(seat, 9)?.is_empty() && open_questions(seat)?.is_empty() }
+        assert s.take_seat("b", someone("1"))? == "claude"
+        assert [p.text.clone() for p in waiting_for(first, 9)?] == ["is being handed over", "waits"] && close_question(first, question)?
     }
 }
 
-test "a computer that could not join again still leaves the board that it was on" {
+test "an agent only takes away what waits for a seat if that is certainly its own" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", someone("1"))?
+        hears(mut s, work(1, "for the first one"))?
+        let own = seats("b")?[0].clone()
+        // It can look, and hears what it has to say if it is the one.
+        for app in ["some-app", "claude-ai"] {
+            uses(mut s, "read", "{}", Caller { app: app.clone() })?
+            assert answers(s)[0].text.contains("for the first one") && answers(s)[0].text.contains("on the board as claude, pass that name")
+            uses(mut s, "post", "{\"text\":\"x\"}", Caller { app: app.clone() })?
+            assert answers(s)[0].failed && answers(s)[0].text.contains("missing seat")
+        }
+        uses(mut s, "read", "{\"seat\":\"claude\"}", Caller { app: "codex-mcp-client" })?
+        uses(mut s, "read", "{}", claude("2"))?
+        assert waiting_for(own, 9)?.len() == 1 && stored()?.seen == 1 && seats("b")?[0].read == 0
+        uses(mut s, "read", "{\"seat\":\"claude\"}", Caller { app: "claude-ai" })?
+        assert waiting_for(own, 9)?.is_empty() && seats("b")?[0].read == 1
+    }
+}
+
+test "what a tool wants from one board happens there or nowhere" {
+    for (name, given) in [("invite", "{}"), ("remove_member", "{\"name\":\"Tanaka\"}")] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")?
+            s.lines.push(Line { board: "c", id: 2, ready: true })
+            for id in ["b", "c"] { let _ = sql"INSERT INTO members(board, id, name, here) VALUES($id, $TANAKA, 'Tanaka', 1)".exec()? }
+            // The agent does not say which board, because its conversation is only on this one.
+            let _ = s.take_seat("b", someone("1"))?
+            uses(mut s, name, given, claude("1"))?
+            s.plan()?
+            assert answers(s).is_empty()
+            hears(mut s, .Refused { why: .NotMember, id: "" })?
+            s.plan()?
+            assert [a.text.clone() for a in answers(s) if a.failed] == ["You are not on this board any more."]
+            assert !says(s).any({ text => text.contains("Invite") || text.contains("Remove") })
+        }
+    }
+}
+
+test "a tool gets what it wants as soon as the server answers" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        uses(mut s, "invite", "{}", claude("1"))?
+        hears(mut s, .Welcome { first: 1, members: [ME] })?
+        s.plan()?
+        s.plan()?
+        let asked = [text.clone() for text in says(s) if text.contains("Invite")]
+        assert asked.len() == 1
+        let .Invite { id, .. } = std.json.decode<ToServer>(asked[0])? else { return }
+        hears(mut s, .Invited(id))?
+        assert answers(s).len() == 1 && !answers(s)[0].failed && answers(s)[0].text.contains(PREFIX)
+    }
+}
+
+test "a computer that could not join again keeps what it has, leaves the board that it was on, and can try once more" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(Board { invite: key(7), ..board_that("joining") })?
+        let _ = sql"UPDATE boards SET seen = 5".exec()?
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
-        assert stored()?.stage == "over" && stored()?.leaves
+        assert stored()?.stage == "over" && stored()?.leaves && stored()?.seen == 5
+        // Maybe the server knows it from before. On this connection, it would never hear who this is.
+        s.plan()?
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":5}}"] && s.effects.any({ e => e is .Close(1) })
+        hears(mut s, .Refused { why: .NotMember, id: "" })?
+        assert !stored()?.leaves && s.lines.is_empty()
         // Without a board that was open, there is nothing to leave.
         let _ = sql"UPDATE boards SET stage = 'joining', key = ''".exec()?
+        s.plan()?
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
         assert boards()?.is_empty()
     }
@@ -156,13 +235,13 @@ test "no number makes the service end" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
         let _ = s.take_seat("b", someone("1"))?
-        let caller = Caller { identity: someone("1").identity, complete: true }
         for given in ["\"before\":10000000000000000000", "\"post\":9223372036854775808", "\"post\":18446744073709551615"] {
-            s.called(1, std.json.encode(Asking { token: "", call: .Tool { name: "read", given: "{$given}", caller: caller.clone() } }))?
+            uses(mut s, "read", "{$given}", claude("1"))?
+            assert answers(s)[0].failed && answers(s)[0].text.contains("too large")
         }
+        s.effects.clear()
         s.called(2, std.json.encode(Asking { token: "", call: .View { board: "b", after: std.u64.MAX, before: 0 } }))?
-        let answers = [reply.clone() for e in s.effects if e is .Answer { reply, .. }]
-        assert answers.len() == 4 && answers.all({ a => a.failed && a.text.contains("too large") })
+        assert answers(s)[0].failed && answers(s)[0].text.contains("too large")
     }
 }
 

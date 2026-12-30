@@ -11,8 +11,8 @@ use std::{collections::HashMap, convert::Infallible, io::{self, Write}, process:
 use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}, time::{sleep_until, timeout}};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-/// To reach a server, and for it to answer a sign of life.
-const REACH: Duration = Duration::from_secs(20);
+/// To reach a server or an app, and for a server to answer a sign of life.
+const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// How often to look whether a server is still there. A computer that has slept looks at once.
 const LOOK: Duration = Duration::from_secs(45);
 const TICK: Duration = Duration::from_secs(5);
@@ -162,12 +162,15 @@ impl Lines {
     /// Write to a socket on this computer. It ends like a program does.
     pub fn tell(&self, id: u64, path: String, text: String) {
         let teller = self.teller.clone();
-        self.runtime.spawn_blocking(move || {
-            let (code, why) = match entrance(&path) {
-                Ok(mut there) => there.write_all(text.as_bytes()).map_or_else(|e| (STOPPED, e.to_string()), |()| (0, String::new())),
-                Err(e) => (NOT_STARTED, e.to_string()),
-            };
-            teller.tell_later(Event::Closed { id, code, why });
+        // Windows cannot interrupt this. If the app takes nothing, it goes on until the app ends, but nobody waits for it.
+        let writing = self.runtime.spawn_blocking(move || match entrance(&path) {
+            Ok(mut there) => there.write_all(text.as_bytes()).map_or_else(|e| (STOPPED, e.to_string()), |()| (0, String::new())),
+            Err(e) => (NOT_STARTED, e.to_string()),
+        });
+        self.runtime.spawn(async move {
+            let ended = timeout(REACH, writing).await.ok().and_then(Result::ok);
+            let (code, why) = ended.unwrap_or_else(|| (STOPPED, "the app does not take it".into()));
+            teller.tell(Event::Closed { id, code, why }).await;
         });
     }
 
@@ -486,9 +489,7 @@ pub fn ask(port: u16, text: &[u8], patience: Duration) -> io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn entrance(path: &str) -> io::Result<impl Write> {
-    let stream = std::os::unix::net::UnixStream::connect(path)?;
-    stream.set_write_timeout(Some(REACH))?;
-    Ok(stream)
+    std::os::unix::net::UnixStream::connect(path)
 }
 
 #[cfg(windows)]
@@ -646,9 +647,15 @@ mod tests {
         lines.tell(2, path.clone(), "値".into());
         let mut got = String::new();
         listener.accept().unwrap().0.read_to_string(&mut got).unwrap();
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         assert_eq!(got, "値");
         assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 2, "code": 0, "why": "" }));
+        // Nobody reads there, so it may have arrived or not.
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        lines.tell(3, path.clone(), "x".repeat(10_000_000));
+        let _open = listener.accept().unwrap();
+        assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 3, "code": 1001, "why": "the app does not take it" }));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

@@ -36,16 +36,23 @@ priv enum Step {
     Talking { acp: Acp }
 }
 
-/// A tool that waits for a server. If it knows already what to say then, that is `answer`.
-priv struct Waiter { call: u64, until: u64, goal: Goal, answer: str = "" }
+/// A tool that waits for the server of a board.
+priv struct Waiter {
+    call: u64
+    board: str
+    until: u64
+    goal: Goal
+    /// What to tell it then, if that is known already.
+    answer: str
+    /// What the server has to do for it, until it has heard that.
+    request: Option<ToServer>
+}
 @derive(Eq)
 priv enum Goal {
-    /// The server answers again. Then this call can be handled.
-    Reachable { board: str, text: str }
-    Opened { board: str }
+    Opened
     Invited { id: str }
-    Removed { board: str, member: str }
-    Posted { board: str, id: str }
+    Removed { member: str }
+    Posted { id: str }
 }
 
 /// A seat that has to wait before the next attempt, and how often it has failed.
@@ -126,7 +133,6 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     let lock = std.sys.Fs.lock_path_within(profile.file(CONTROL), std.time.seconds(3)) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${profile.home}: ${kind.message()}" } }
     defer std.sys.Fs.Lock.release(move lock)
     let s = Service { net, control, own_path: own_path.clone(), started: moment(), profile: move profile }
-    s.profile.begin_log()
     s.log("swarmpeer $VERSION runs")
     let event: Option<Event> = .None
     while true {
@@ -194,14 +200,15 @@ fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error
 /// Start whatever can go on now.
 fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
     let now = moment()
-    let all = [b.clone() for b in boards()? if b.stage != "over" || b.leaves]
-    for l in s.lines { if l.id != 0 && !all.any({ b => b.id == l.board }) { s.effects.push(.Close(l.id)) } }
-    s.lines.retain({ l => all.any({ b => b.id == l.board }) })
-    for b in all {
+    for b in boards()? {
+        if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
         if at == s.lines.len() { s.lines.push(Line { board: b.id.clone() }) }
         if s.lines[at].id == 0 && s.lines[at].again <= now { s.connect(at, b) }
-        if s.lines[at].ready { s.send_next(at, b)? }
+        if s.lines[at].ready {
+            s.make_requests(at)
+            s.send_next(at, b)?
+        }
         if b.stage == "open" { s.begin_turns(b)? }
     }
 }
@@ -222,25 +229,29 @@ fn Service.stop_waiting(mut s: Service) needs { std.sys.Clock } {
     s.waiters.retain({ w => w.until > now })
     for w in late {
         match w.goal {
-            .Opened { .. } => s.answer(w.call, "Saved. The server does not answer at the moment. The board opens by itself once it does.", false)
+            .Opened => s.answer(w.call, "Saved. The server does not answer at the moment. The board opens by itself once it does.", false)
             .Posted { .. } => s.answer(w.call, "Saved. The server does not answer at the moment. The post is sent by itself once it does, so do not post it again.", false)
-            .Removed { .. } => s.answer(w.call, "The server has not confirmed it yet. `boards` shows who is still there.", true)
+            .Removed { .. } if w.request is .None => s.answer(w.call, "The server has not confirmed it yet. `boards` shows who is still there.", true)
             _ => s.answer(w.call, "Nothing has changed, because the server does not answer at the moment. Try again later.", true)
         }
     }
 }
 
-/// Handle the calls that need the server of a board, now that it answers or will never do so.
-fn Service.go_on(mut s: Service, board: str) needs { Here } fails { sql.Error } {
-    let waiting = [w.clone() for w in s.waiters if w.goal is .Reachable { board: wanted, .. } && wanted == board]
-    s.waiters.retain({ w => !waiting.any({ other => other.call == w.call }) })
-    for w in waiting { if w.goal is .Reachable { text, .. } { s.called(w.call, text)? } }
+/// Tell the server of a board what tools want from it, now that it answers.
+fn Service.make_requests(mut s: Service, at: u64) needs { std.sys.Clock } {
+    for i in 0..s.waiters.len() {
+        if s.waiters[i].board != s.lines[at].board { continue }
+        let m = s.waiters[i].request.clone() ?? continue
+        s.say(at, m)
+        s.waiters[i].request = .None
+        s.waiters[i].until = moment() + PATIENCE
+    }
 }
 
 /// Tell the tools that wait for something how it went. Without a text, they know what to say.
-fn Service.reached(mut s: Service, goal: Goal, text: str, failed: bool) {
-    let done = [w.clone() for w in s.waiters if w.goal == goal]
-    s.waiters.retain({ w => w.goal != goal })
+fn Service.reached(mut s: Service, board: str, goal: Goal, text: str, failed: bool) {
+    let done = [w.clone() for w in s.waiters if w.board == board && w.goal == goal]
+    s.waiters.retain({ w => w.board != board || w.goal != goal })
     for w in done { s.answer(w.call, if text == "" { w.answer } else { text }, failed) }
 }
 
@@ -259,10 +270,11 @@ fn Service.start(mut s: Service, move program: Program) -> u64 {
 }
 
 /// Show the owner something that needs no answer.
-fn Service.notify(mut s: Service, board: str, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn Service.notify(mut s: Service, board: str, whole: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let text = begun(whole, 300)
     s.log("$board: $text")
     if !s.settings().notifications { return }
-    if notification(board, begun(text, 300)) is .Some(program) { let _ = s.start(program) }
+    if notification(board, text) is .Some(program) { let _ = s.start(program) }
 }
 
 /// They are read whenever they are needed, because a command may change them.

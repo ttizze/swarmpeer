@@ -144,6 +144,15 @@ test('an invitation is used up by whoever joins, and those of somebody who was r
   mallory.joins(hers)
   await connected(server, mallory)
   assert.ok(mallory.welcome)
+  // However many codes nobody has used, there can always be another one. The oldest one goes for it.
+  const codes: string[] = []
+  for (let i = 0; i <= limits.invites; i++) codes.push(await invite(alice, line))
+  for (const [code, works] of [[codes[0]!, false], [codes[1]!, true], [codes.at(-1)!, true]] as const) {
+    const guest = new Person('guest')
+    guest.joins(code)
+    await connected(server, guest)
+    assert.equal(guest.welcome, works)
+  }
 })
 
 test('who was removed or has left is out at once, and the last one ends the board', async () => {

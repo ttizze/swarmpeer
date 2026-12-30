@@ -14,11 +14,15 @@ test "a JSON file keeps everything else, as it was written" {
 }
 
 test "an update leaves alone what the user has, and uninstalling only takes away what is ours" {
-    let (ours, other) = ("\"/me/swarmpeer\"", "\"/other/swarmpeer\"")
+    let (ours, other) = ("{\"args\":[\"mcp\"],\"command\":\"/me/swarmpeer\"}", "{\"command\":\"/other/swarmpeer\"}")
     assert has_to_change("", "/me/swarmpeer", true)? && has_to_change("null", "/me/swarmpeer", true)? && has_to_change(other, "/me/swarmpeer", true)?
     assert !has_to_change(ours, "/me/swarmpeer", true)? && has_to_change(ours, "/me/swarmpeer", false)?
     assert !has_to_change("", "/me/swarmpeer", false)? && !has_to_change("null", "/me/swarmpeer", false)?
     assert (try has_to_change(other, "/me/swarmpeer", false)) is .Err(_)
+    // Somebody starts it in their own way, for example with other variables.
+    for own in ["{\"command\":\"op\"}", "{\"command\":\"/me/my-swarmpeer\"}", "{\"url\":\"https://a\"}", "{}", "1"] {
+        for wanted in [true, false] { assert (try has_to_change(own, "/me/swarmpeer", wanted)) is .Err(_) }
+    }
 }
 
 test "a JSON file that has something unexpected is left alone" {

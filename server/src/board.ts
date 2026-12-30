@@ -16,7 +16,7 @@ export const LIMITS = {
   /** Of what an invitation has for a new member. */
   welcome: 4000,
   members: 20,
-  /** Those that nobody has used yet. */
+  /** Those that nobody has used yet. Beyond that, the oldest ones go. */
   invites: 20,
   /** For how long an invitation can be used, in milliseconds. */
   invited: DAY,
@@ -169,8 +169,8 @@ export class Board extends DurableObject<Env> {
 
   private async invite(ws: WebSocket, issuer: string, { id, box }: NonNullable<ToServer['Invite']>) {
     if (!isId(id) || !isBox(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
-    if (this.sql.exec<{ c: number }>("SELECT count(*) AS c FROM invites WHERE member = ''").one().c >= LIMITS.invites) return refuse(ws, 'TooMany', id)
     this.sql.exec('INSERT INTO invites(id, issuer, until, box) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING', id, issuer, Date.now() + LIMITS.invited, box)
+    this.sql.exec("DELETE FROM invites WHERE member = '' AND rowid NOT IN (SELECT rowid FROM invites WHERE member = '' ORDER BY rowid DESC LIMIT ?)", LIMITS.invites)
     tell(ws, { Invited: { id } })
     await this.schedule()
   }

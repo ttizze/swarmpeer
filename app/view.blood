@@ -54,7 +54,7 @@ priv fn Service.show_board(s: Service, b: Board) -> ShownBoard needs { sql.Db } 
     for seat in seats(b.id)? { for q in open_questions(seat)? { questions.push("${seat.name}: ${q.text}") } }
     ShownBoard {
         id: b.id.clone(), name: b.name.clone(), state: s.state_of(b), questions,
-        people: [ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() } for m in people(b)? if m.here && m.name != ""],
+        people: [ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() } for m in people(b)? if m.here],
     }
 }
 
