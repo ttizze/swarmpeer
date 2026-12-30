@@ -1,4 +1,4 @@
-//! What swarmpeer does not do in Blood: encryption and connections. Nothing here decides anything.
+//! What swarmpeer does not do in Blood: encryption, connections, programs and TOML. Nothing here decides anything.
 //! `app/net.blood` declares the functions with C names.
 
 // Every pointer and length comes from a slice that Blood lends for the length of a call.
@@ -6,6 +6,7 @@
 
 mod keys;
 mod lines;
+mod toml;
 
 use lines::Lines;
 use std::{cell::RefCell, slice, time::Duration};
@@ -28,7 +29,7 @@ unsafe fn give(result: Option<Vec<u8>>, at: *mut u8, room: usize) -> u64 {
 }
 
 /// Functions that take slices and give a result.
-macro_rules! keys {
+macro_rules! functions {
     ($($name:ident($($arg:ident $length:ident),*) => $body:expr;)*) => {$(
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name($($arg: *const u8, $length: usize,)* out: *mut u8, room: usize) -> u64 {
@@ -40,11 +41,12 @@ macro_rules! keys {
     )*};
 }
 
-keys! {
+functions! {
     sp_seal(key key_length, context context_length, what what_length) => keys::seal(key, context, what);
     sp_open(key key_length, context context_length, sealed sealed_length) => keys::open(key, context, sealed);
     sp_derive(secret secret_length, label label_length) => keys::derive(secret, label);
     sp_hash(what what_length) => Some(keys::hash(what));
+    sp_edit_toml(doc doc_length, path path_length, new new_length) => toml::edit(doc, path, new);
 }
 
 // Connections. A handle is the address of its `Lines`, which live until `sp_stop`.
@@ -97,10 +99,10 @@ pub extern "C" fn sp_close(handle: u64, id: u64) {
     lines(handle).close(id);
 }
 
-/// Take calls from programs on this computer, at this port if it is free. Returns the port, or 0.
+/// Take calls from programs on this computer. Returns the port for them, or 0.
 #[unsafe(no_mangle)]
-pub extern "C" fn sp_listen(handle: u64, port: u64) -> u64 {
-    lines(handle).listen(port as u16).map_or(0, u64::from)
+pub extern "C" fn sp_listen(handle: u64) -> u64 {
+    lines(handle).listen().map_or(0, u64::from)
 }
 
 #[unsafe(no_mangle)]

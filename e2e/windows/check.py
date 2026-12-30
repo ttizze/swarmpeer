@@ -5,6 +5,7 @@ On a Mac, Wine itself ends now and then with "rosetta error: invalid gdt selecto
 """
 import json, os, re, subprocess, sys, threading, time
 EXE = '/tmp/people/swarmpeer.exe'
+CODEX = 'node_modules/@openai/codex/bin/codex.js'
 win = lambda p: 'Z:' + p.replace('/', '\\')
 # Wine's own PowerShell does nothing, and reports that all of it went well. So there should be none.
 BASE = {'HOME': '/root', 'WINEPREFIX': '/tmp/w', 'WINEDEBUG': '-all', 'WINEDLLOVERRIDES': 'powershell.exe=n', 'PATH': os.environ['PATH']}
@@ -22,7 +23,11 @@ class Person:
         os.makedirs(s.home + '/data'); os.makedirs(s.home + '/bin')
         s.env = {**BASE, 'SWARMPEER_HOME': win(s.home + '/data'), 'WINEPATH': win(s.home + '/bin'), 'GOT': win(s.home + '/got')}
         json.dump({'name': name, 'server': 'ws://127.0.0.1:8787', 'token': '', 'notifications': False}, open(s.home + '/data/settings.json', 'w'))
-        subprocess.run(['cp', '/from/target/standin.exe', s.home + '/bin/codex.exe'], check=True)
+        # npm installs a script that starts Node.js with another script.
+        os.makedirs(s.home + '/bin/node_modules/@openai/codex/bin'); open(s.home + '/bin/' + CODEX, 'w').close()
+        open(s.home + '/bin/codex', 'w').write('#!/bin/sh\n')
+        open(s.home + '/bin/codex.cmd', 'w').write('@ECHO off\r\nSETLOCAL\r\nSET dp0=%~dp0\r\nSET "_prog=node"\r\nendLocal & "%_prog%"  "%dp0%\\' + CODEX.replace('/', '\\') + '" %*\r\n')
+        subprocess.run(['cp', '/from/target/standin.exe', s.home + '/bin/node.exe'], check=True)
         s.service = subprocess.Popen(['wine', EXE, 'run'], env=s.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=s.home)
         until(name + "'s service", lambda: s.run('status')[0] == 0)
     def run(s, *args, **env):
@@ -66,8 +71,8 @@ b.use('join', code=code, permission='x', conversation=whob)
 until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))
 print(b.use('post', text='いつ公開？\n"引用" %PATH%'))
 got = until('Codex has it', lambda: '=====' in read(sato.home + '/got') and read(sato.home + '/got'))
-assert got.startswith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
-print('codex.exe got it, with all of its lines')
+assert got.startswith(win(sato.home + '/bin/' + CODEX) + '\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
+print('Codex got it, with all of its lines')
 print(a.use('post', text='金曜です', re=int(re.search(r're (\d+)', got).group(1))))
 got = until('T3 has it', lambda: '=====' in read(tanaka.home + '/got') and read(tanaka.home + '/got'))
 assert got.startswith('thread\nsend\nmcp:12%3A\n-\n[swarmpeer]') and 'text: "金曜です"' in got, got
@@ -86,5 +91,5 @@ expect('status', 'API: ')
 expect('install', 'The service runs, and starts with your login.')
 expect('uninstall', 'The service is gone.')
 time.sleep(1)
-expect('status', 'Error: the swarmpeer service does not answer.', 1)
+expect('status', 'Error: the swarmpeer service is not running.', 1)
 print('ALL PASSED')

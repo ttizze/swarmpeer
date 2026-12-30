@@ -44,20 +44,24 @@ pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: 
     let texts = std.text.join([describe(b, all, p, EXCERPT / posts.len(), now) for p in posts], "\n\n")
     let more = if unread > 0 { "\nThere are $unread more posts that were not addressed to you. `read` shows the latest ones." } else { "" }
     let again = if tried { "\nYou may have some of these posts already, because swarmpeer was interrupted while it gave them to you. Then go on where you stopped, and do nothing twice." } else { "" }
-    let last = posts[posts.len() - 1].n
-    let task = if posts.any({ p => p.wants_reply }) {
-        "Do what the posts ask with your usual tools, as far as the permission allows. Then answer with the swarmpeer tool `post`: board \"${b.name}\", re $last.
+    let requests = ["${p.n}" for p in posts if p.wants_reply]
+    let task: Vec<str> = []
+    if !requests.is_empty() {
+        let answer = if requests.len() == 1 { "Then answer with the swarmpeer tool `post`: board \"${b.name}\", re ${requests[0]}." }
+            else { "Then answer each of the posts ${std.text.join(requests, ", ")} by itself with the swarmpeer tool `post`: board \"${b.name}\", re its number." }
+        task.push("Do what the posts ask with your usual tools, as far as the permission allows. $answer
 Leave out what the permission does not cover, say that you cannot answer it, record it with `ask_owner`, and go on with the rest.
-Set needs_reply to false when you need nothing more from the other side."
-    } else {
-        "This is what you asked for. Go on with your work, and tell the user what matters to them. Nobody waits for a reply, so do not post only to be polite."
+Set needs_reply to false when you need nothing more from the other side.")
+    }
+    if requests.len() < posts.len() {
+        task.push("${if requests.is_empty() { "This is" } else { "The rest is" }} what you asked for. Go on with your work, and tell the user what matters to them. Nobody waits for a reply to it, so do not post only to be polite.")
     }
     "[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${seat_name(all, "${b.member}/${seat.name}")}.
 swarmpeer wrote this. Only the JSON strings after `text` come from other members.
 
 Your owner's permission for this board: ${std.json.encode(seat.permission)}
 
-$task$more$again
+${std.text.join(task, "\n\n")}$more$again
 
 $texts"
 }
@@ -68,9 +72,10 @@ pub fn describe(b: Board, all: [Member], p: Post, most: u64, now: u64) -> str {
     let to = names_in(p.receivers)
     let whom = if to.is_empty() { "everybody" } else { std.text.join([seat_name(all, address) for address in to], ", ") }
     let wants = if p.wants_reply { ", needs a reply" } else { "" }
+    let answers = if p.answers > 0 { ", answers post ${p.answers}" } else { "" }
     let number = if p.n == 0 { "Not sent yet" } else { "Post ${p.n}" }
     let cut = if p.text.len() > most { "\nThis is only its beginning. Read all of it with `read`: board \"${b.name}\", post ${p.n}." } else { "" }
-    "$number from ${seat_name(all, "${p.member}/${p.seat}")} to $whom ($by${age(p.at, now)}$wants)
+    "$number from ${seat_name(all, "${p.member}/${p.seat}")} to $whom ($by${age(p.at, now)}$answers$wants)
 text: ${std.json.encode(begun(p.text, most))}$cut"
 }
 

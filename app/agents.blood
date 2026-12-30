@@ -36,7 +36,7 @@ pub struct Caller {
     /// Where it finds programs.
     path: str = ""
     entrance: Entrance = .Closed
-    /// The seat, as the board's ID, a slash and the seat's name, if the service started the agent for it.
+    /// The ID of the seat, if the service started the agent for it.
     seat: str = ""
 }
 
@@ -267,6 +267,6 @@ pub fn socket_lines(token: str, text: str) -> str {
 
 /// The tools of swarmpeer for an agent that the service starts, as ACP wants it.
 pub fn tools_for(own_path: str, home: str, seat: Seat) -> str {
-    let env = std.text.join(["{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}" for (name, value) in [(SEAT_NAME, place_of(seat)), (HOME, home.clone())]], ",")
+    let env = std.text.join(["{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}" for (name, value) in [(SEAT_NAME, seat.id.clone()), (HOME, home.clone())]], ",")
     "[{\"name\":\"swarmpeer\",\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"env\":[$env]}]"
 }

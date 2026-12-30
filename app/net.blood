@@ -1,5 +1,5 @@
 /// The border to the library in Rust (`../net`). It does what takes time, and what Blood has no safe way for:
-/// encryption, connections and other programs. What happens there comes as one event after the other.
+/// encryption, connections, other programs and TOML. What happens there comes as one event after the other.
 namespace swarmpeer
 
 shareable extern service NetSys {
@@ -7,6 +7,7 @@ shareable extern service NetSys {
     fn open(key: [u8], context: [u8], sealed: [u8], mut out: [u8]) -> u64 = "sp_open"
     fn derive(secret: [u8], label: [u8], mut out: [u8]) -> u64 = "sp_derive"
     fn hash(what: [u8], mut out: [u8]) -> u64 = "sp_hash"
+    fn edit_toml(doc: [u8], path: [u8], new: [u8], mut out: [u8]) -> u64 = "sp_edit_toml"
     fn start() -> u64 = "sp_start"
     fn stop(net: u64) = "sp_stop"
     fn next(net: u64, patience: u64) -> u64 = "sp_next"
@@ -16,7 +17,7 @@ shareable extern service NetSys {
     fn tell(net: u64, id: u64, path: [u8], what: [u8]) = "sp_tell"
     fn send(net: u64, id: u64, what: [u8]) = "sp_send"
     fn close(net: u64, id: u64) = "sp_close"
-    fn listen(net: u64, port: u64) -> u64 = "sp_listen"
+    fn listen(net: u64) -> u64 = "sp_listen"
     fn answer(net: u64, call: u64, what: [u8]) = "sp_answer"
     fn ask(port: u64, what: [u8], patience: u64) -> u64 = "sp_ask"
     fn take_answer(mut out: [u8]) -> u64 = "sp_take_answer"
@@ -69,7 +70,7 @@ pub fn next_event(net: u64, patience: u64) -> Option<Event> needs { NetSys } {
 /// Call the service on this computer. It is there if anything answers.
 pub fn call_service(port: u64, what: str, patience: u64) -> str needs { NetSys } fails { Denied } {
     let length = NetSys.ask(port, what, patience)
-    if length == 0 { fail Denied { why: "the swarmpeer service does not answer. Start it with: swarmpeer install" } }
+    if length == 0 { fail Denied { why: "the swarmpeer service did not answer, so this may have happened or not. Look with `boards` or `read` before you try it again" } }
     let room = std.Vec.filled<u8>(length, 0)
     let _ = NetSys.take_answer(mut room)
     std.text.from_utf8_lossy(room.view_of())

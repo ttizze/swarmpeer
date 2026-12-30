@@ -3,24 +3,20 @@ namespace swarmpeer
 
 test "a JSON file keeps everything else, as it was written" {
     let before = "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"}},\"z\":null}"
-    let after = edited(before, ["mcpServers", "swarmpeer"], { _ => "{\"command\":\"s\"}" })?
+    let at: [str; 2] = ["mcpServers", "swarmpeer"]
+    let after = with_json(before, at, "{\"command\":\"s\"}")?
     assert std.json.Value.parse(after)?.encode() == "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"},\"swarmpeer\":{\"command\":\"s\"}},\"z\":null}"
-    // Again changes nothing, and taking it away brings the old one back.
-    assert edited(after, ["mcpServers", "swarmpeer"], { _ => "{\"command\":\"s\"}" })? == after
-    assert std.json.Value.parse(edited(after, ["mcpServers", "swarmpeer"], { _ => "" })?)?.encode() == before
-    assert std.json.Value.parse(edited("", ["permissions", "allow"], { old => if old == "" { "[1]" } else { "" } })?)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
-    assert edited("{}", ["permissions", "allow"], { _ => "" })? == "{}\n"
-    assert (try edited("// a comment\n{}", ["a"], { _ => "1" })) is .Err(_)
+    assert in_json(before, at)? == "" && in_json(after, at)? == "{\"command\":\"s\"}"
+    // Taking it away brings the old one back.
+    assert std.json.Value.parse(with_json(after, at, "")?)?.encode() == before
+    assert std.json.Value.parse(with_json("", ["permissions", "allow"], "[1]")?)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
+    assert with_json("{}", ["permissions", "allow"], "")? == "{}\n"
 }
 
-test "Codex's settings lose only the tables of swarmpeer" {
-    let before = "model = \"x\"\n\n[mcp_servers.swarmpeers]\ncommand = \"other\"\n\n[projects.\"/a\"]\nlist = [\n  \"x\",\n]\n"
-    let after = "$before${codex_tables("/b \"c\"")}"
-    assert after.contains("command = \"/b \\\"c\\\"\"\n") && after.contains("[mcp_servers.swarmpeer.tools.post]\napproval_mode = \"approve\"\n")
-    assert without_tables(after, "mcp_servers.swarmpeer") == before
-    // Codex may have added something after them.
-    assert without_tables("$after\n[projects.\"/b\"]\n", "mcp_servers.swarmpeer") == "$before\n[projects.\"/b\"]\n"
-    assert without_tables("", "mcp_servers.swarmpeer") == "" && without_tables(codex_tables("/b"), "mcp_servers.swarmpeer") == ""
+test "a JSON file that has something unexpected is left alone" {
+    assert (try with_json("// a comment\n{}", ["a"], "1")) is .Err(_) && (try in_json("[", ["a"])) is .Err(_)
+    for doc in ["[1]", "{\"permissions\":[1]}", "{\"permissions\":\"all\"}"] { assert (try with_json(doc, ["permissions", "allow"], "[]")) is .Err(_) }
+    assert std.json.Value.parse(with_json("{\"permissions\":null}", ["permissions", "allow"], "[]")?)?.encode() == "{\"permissions\":{\"allow\":[]}}"
 }
 
 test "paths with special characters stay what they are" {

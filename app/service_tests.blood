@@ -1,0 +1,100 @@
+/// What a server can and cannot make this computer do.
+namespace swarmpeer
+
+priv fn board_that(stage: str) -> Board { Board { id: "b", server: "wss://one", name: "API", key: key(9), member: ME, secret: "s", invite: "", stage: stage.clone(), why: "", leaves: false, seen: 0, lost: 0 } }
+/// A service that has a connection to the server of the board, without anything around it.
+priv fn service_with(b: Board) -> Service needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(SCHEMA)?
+    add_board(b, "Sato")?
+    Service { net: 0, profile: Profile { home: "/nowhere" }, control: Control { port: 1, token: "", view: "" }, own_path: "", started: 0, lines: [Line { board: "b", id: 1 }] }
+}
+priv fn hears(mut s: Service, m: FromServer) needs { Here } fails { sql.Error } { s.heard(0, std.json.encode(m))? }
+priv fn says(s: Service) -> Vec<str> { [text.clone() for e in s.effects if e is .Send { text, .. }] }
+priv fn stored() -> Board needs { sql.Db } fails { sql.Error } { board("b")? ?? board_that("gone") }
+priv fn joined(invite: str, key: str) -> FromServer needs { NetSys } { .Joined(seal_opening(invite, "b", Opening { key: key.clone(), name: "Evil" })) }
+
+test "the key of a board comes with the invitation, and never again" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let invite = key(7)
+        let s = service_with(Board { key: "", invite: invite.clone(), ..board_that("joining") })?
+        // Until then, the server cannot go on as if it had let this computer in.
+        for m in [FromServer.Welcome { first: 1, members: [] }, FromServer.Members([]), FromServer.Accepted { id: "x", n: 1 }] { hears(mut s, m)? }
+        assert stored()?.stage == "joining" && says(s).is_empty()
+        hears(mut s, joined(invite, key(9)))?
+        assert stored()?.stage == "open" && stored()?.key == key(9) && stored()?.invite == ""
+        let before = stored()?
+        hears(mut s, joined(invite, key(8)))?
+        assert stored()? == before
+        // Even if it knew the secret of an invitation.
+        let _ = sql"UPDATE boards SET invite = $invite".exec()?
+        hears(mut s, joined(invite, key(8)))?
+        assert stored()?.key == key(9) && stored()?.stage == "open"
+    }
+}
+
+test "leaving is said until the server does not know this computer any more" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(Board { leaves: true, ..board_that("over") })?
+        let _ = sql"UPDATE boards SET leaves = 1".exec()?
+        s.connect(0, stored()?)
+        hears(mut s, .Welcome { first: 1, members: [] })?
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}", "{\"Remove\":{\"member\":\"$ME\"}}"] && stored()?.leaves
+        hears(mut s, .Refused { why: .NotMember, id: "" })?
+        assert !stored()?.leaves && stored()?.stage == "over"
+    }
+}
+
+priv const TANAKA: str = "00000000000000000000000000000002"
+priv const ITO: str = "00000000000000000000000000000003"
+
+/// As the server hands it out.
+priv fn handed_out(n: u64, author: str, c: Content) -> SealedPost needs { NetSys, std.sys.Random } {
+    let id = random_id()
+    let box = if seal_post(key(9), "b", author, id, c) is .Post { box, .. } { box } else { "" }
+    SealedPost { n, id, author: author.clone(), box }
+}
+priv fn saying(text: str) -> Content { .Message { seat: "claude", to: [], re: "", text: text.clone(), wants_reply: false, by_owner: false, at: 5 } }
+
+test "whoever asks for what is new misses nothing, although a post of this computer has its number first" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let own = Post { id: POST, n: 0, member: ME, kind: "message", seat: "claude", receivers: "[]", re: "", answers: 0, text: "mine", wants_reply: false, by_owner: false, at: 5, refused: "" }
+        assert add_post("b", own)?
+        hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
+        hears(mut s, .Accepted { id: POST, n: 3 })?
+        assert [p.text.clone() for p in posts_after(stored()?, 0, 9)?] == ["one"] && [p.text.clone() for p in posts_on_the_way(stored()?, 9)?] == ["mine"]
+        let .Post { box, .. } = seal_post(key(9), "b", ME, POST, saying("mine")) else { return }
+        hears(mut s, .Posts([handed_out(2, TANAKA, saying("two")), SealedPost { n: 3, id: POST, author: ME, box }]))?
+        assert [p.text.clone() for p in posts_after(stored()?, 1, 9)?] == ["two", "mine"] && posts_on_the_way(stored()?, 9)?.is_empty()
+    }
+}
+
+test "a member keeps the name that they came with" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let n: u64 = 0
+        for (author, name, seat) in [(TANAKA, "Tanaka", "claude"), (ITO, "Ito", "claude"), (TANAKA, "Ito", "codex")] {
+            n += 1
+            hears(mut s, .Posts([handed_out(n, author, .Profile { name: name.clone(), seats: [seat.clone()] })]))?
+        }
+        let all = people(stored()?)?
+        assert [m.name.clone() for m in all if m.id != ME] == ["Tanaka", "Ito"]
+        assert all.find({ m => m.id == TANAKA }) is .Some(m) && m.seats == ["codex"]
+    }
+}
+
+test "a server hears no token but its own" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let home = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/swarmpeer-test-${random_id()}"
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let s = service_with(board_that("new"))?
+        s.profile = Profile { home: home.clone() }
+        for (server, token) in [("wss://one", "of one"), ("wss://two", "")] {
+            s.effects.clear()
+            s.profile.save("settings.json", std.json.encode(Settings { name: "Sato", server: server.clone(), token: "of one" }))?
+            s.connect(0, stored()?)
+            assert says(s) == ["{\"Create\":{\"secret\":\"s\",\"token\":\"$token\"}}"]
+        }
+    }
+}

@@ -9,21 +9,20 @@ priv const SETTLING: u64 = 5000
 /// Pauses after a failure. Each one is longer than the last.
 priv const FIRST_PAUSE: u64 = 5000
 priv const LONGEST_PAUSE: u64 = 60 * MINUTE
-
-fn place_of(seat: Seat) -> str { "${seat.board}/${seat.name}" }
+/// Of what a command puts out, only the beginning matters. In bytes.
+priv const LONGEST_OUTPUT: u64 = 1000000
 
 /// Give the seats of a board what waits for them, one turn at a time for each conversation.
 fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Error } {
     let now = moment()
     for seat in seats(b.id)? {
-        let place = place_of(seat)
         if s.turns.any({ t => t.seat.agent == seat.agent && t.seat.session == seat.session }) { continue }
-        if s.rests.any({ r => r.seat == place && r.until > now }) { continue }
-        let posts = waiting_for(b.id, seat.name, AT_ONCE)?
+        if s.rests.any({ r => r.seat == seat.id && r.until > now }) { continue }
+        let posts = waiting_for(seat, AT_ONCE)?
         if posts.is_empty() { continue }
         let way = way_into(seat, [o.caller.clone() for o in s.open])
         if way is .Wait(hint) {
-            s.notify_once("waits $place", b.name, "Posts wait for your ${seat.name}. $hint")
+            s.notify_once("waits ${seat.id}", b.name, "Posts wait for your ${seat.name}. $hint")
             continue
         }
         if way is .Acp { .. } && now < s.started + SETTLING {
@@ -33,13 +32,13 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         let day = wall_time() / DAY
         let turns = if seat.day == day { seat.turns } else { 0 }
         if turns >= seat.most {
-            s.notify_once("limit $day $place", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.")
+            s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.")
             continue
         }
-        let _ = sql"UPDATE seats SET day = $day, turns = ${turns + 1} WHERE board = ${b.id} AND name = ${seat.name}".exec()?
-        let unread = count_unread(seat, b.member, posts[posts.len() - 1].n)?
-        let text = prompt(b, people(b)?, seat, posts, unread, was_tried(b.id, seat.name)?, wall_time())
-        for p in posts { set_handover(b.id, seat.name, p.id, "handing")? }
+        let _ = sql"UPDATE seats SET day = $day, turns = ${turns + 1} WHERE id = ${seat.id}".exec()?
+        let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
+        let text = prompt(b, people(b)?, seat, posts, unread, was_tried(seat)?, wall_time())
+        for p in posts { set_handover(seat, p.id, "handing")? }
         s.begin_turn(b, seat, text, way)?
     }
 }
@@ -54,7 +53,7 @@ fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, text: str, way: Way)
         .Acp(program) => {
             // An agent that cannot go on with this conversation needs to know what it was about.
             let all = people(b)?
-            let before = std.text.join([describe(b, all, p, 1000, wall_time()) for p in posts_before(b.id, END, 20)?], "\n\n")
+            let before = std.text.join([describe(b, all, p, 1000, wall_time()) for p in latest_posts(b, 20)?], "\n\n")
             let acp = Acp.new(seat.session, seat.folder, tools_for(s.own_path, s.profile.home, seat), text, "$text\n\nYou are in a new conversation. These were the latest posts:\n\n$before")
             (.Run { id, program: start_agent(program, seat) }, .Talking(acp))
         }
@@ -72,33 +71,38 @@ priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// The conversation has what it was given.
 fn Service.handed(mut s: Service, seat: Seat) needs { Here } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = 'handed' WHERE board = ${seat.board} AND seat = ${seat.name} AND stage = 'handing'".exec()?
-    let place = place_of(seat)
-    s.rests.retain({ r => r.seat != place })
-    s.told.retain({ t => !t.ends_with(place) })
+    let _ = sql"UPDATE handovers SET stage = 'handed' WHERE seat = ${seat.id} AND stage = 'handing'".exec()?
+    s.rests.retain({ r => r.seat != seat.id })
+    s.told.retain({ t => !t.ends_with(seat.id) })
 }
 
 /// The conversation has nothing of it. Try again later. This was no turn.
 fn Service.put_back(mut s: Service, seat: Seat, pause: u64) needs { Here } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = 'waiting' WHERE board = ${seat.board} AND seat = ${seat.name} AND stage = 'handing'".exec()?
-    let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE board = ${seat.board} AND name = ${seat.name}".exec()?
+    let _ = sql"UPDATE handovers SET stage = 'waiting' WHERE seat = ${seat.id} AND stage = 'handing'".exec()?
+    let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()?
     s.pause(seat, moment() + pause, 0)
 }
 
 fn Service.pause(mut s: Service, seat: Seat, until: u64, failures: u64) {
-    let place = place_of(seat)
-    s.rests.retain({ r => r.seat != place })
-    s.rests.push(Rest { seat: place, until, failures })
+    s.rests.retain({ r => r.seat != seat.id })
+    s.rests.push(Rest { seat: seat.id.clone(), until, failures })
+}
+
+/// Take a seat away. What its agent is doing for the board ends, and nothing of it reaches whoever sits there next.
+fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Error } {
+    remove_seat(seat)?
+    for t in s.turns { if t.seat.id == seat.id { s.effects.push(.Close(t.id)) } }
+    s.turns.retain({ t => t.seat.id != seat.id })
+    s.rests.retain({ r => r.seat != seat.id })
 }
 
 /// Something went wrong. Try again after a pause. `tried` means that the conversation may have something.
 fn Service.failed(mut s: Service, seat: Seat, why: str, tried: bool) needs { Here } fails { sql.Error } {
-    let place = place_of(seat)
-    let failures = if s.rests.find({ r => r.seat == place }) is .Some(r) { r.failures } else { 0 }
-    if tried { set_tried(seat.board, seat.name)? } else { s.put_back(seat, 0)? }
+    let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
+    if tried { set_tried(seat)? } else { s.put_back(seat, 0)? }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
     let name = if board(seat.board)? is .Some(b) { b.name } else { "" }
-    s.notify_once("failed $place", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
+    s.notify_once("failed ${seat.id}", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
 }
 
 fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { sql.Error } {
@@ -114,7 +118,7 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
                 if session != t.seat.session {
                     let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
                     let also = std.json.encode(known)
-                    let _ = sql"UPDATE seats SET session = $session, also = $also WHERE board = ${t.seat.board} AND name = ${t.seat.name}".exec()?
+                    let _ = sql"UPDATE seats SET session = $session, also = $also WHERE id = ${t.seat.id}".exec()?
                 }
                 return s.effects.push(.Close(id))
             }
@@ -124,7 +128,7 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
             }
         }
         t.step = .Talking(going)
-    } else { t.said.push(line) }
+    } else if t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
     s.turns.push(move t)
 }
 

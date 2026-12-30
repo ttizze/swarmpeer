@@ -17,8 +17,12 @@ pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Denied }
 /// `mode` is for a new one.
 pub fn save_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Denied } {
     let real = std.sys.Fs.resolve(path) ?? path.clone()
-    let rights = if (try std.sys.Fs.stat(real)) is .Ok(old) && old.mode != 0 { old.mode.to_u32() } else { mode }
+    let old = try std.sys.Fs.stat(real)
+    let rights = if old is .Ok(old) && old.mode != 0 { old.mode.to_u32() } else { mode }
+    // It would work with a read-only file too, but then somebody else looks after that one.
+    if rights & 0o222 == 0 { fail Denied { why: "$path is read-only" } }
     try {
+        if old is .Ok(_) { std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(real), .Append, mode)?) }
         let file = std.sys.AtomicFile.create(real, rights)?
         {
             errdefer std.sys.AtomicFile.abort(move file)

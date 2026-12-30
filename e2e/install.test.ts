@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { makeInstallers } from '../install/make.ts'
 import { Person, World } from './people.ts'
@@ -65,7 +65,7 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   assert.equal(sato.run('status').status, 0)
 
   assert.equal(sato.run('uninstall').status, 0)
-  assert.match(sato.run('status').text, /does not answer\. Start it with: swarmpeer install/)
+  assert.match(sato.run('status').text, /is not running\. Start it with: swarmpeer install/)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.deepEqual(JSON.parse(text('.claude/settings.json')), JSON.parse(settings['.claude/settings.json']!))
   assert.ok(!existsSync(at('.gemini/config/sidecars/swarmpeer')))
@@ -73,8 +73,11 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
 
   // Settings that somebody else looks after are left alone.
   writeFileSync(at('.claude/settings.json'), '// not plain JSON\n{}')
+  chmodSync(at('.codex/config.toml'), 0o444)
   const { status, text: told } = sato.run('install')
   assert.equal(status, 0)
+  assert.match(told, /Codex: \S+\/config\.toml is read-only/)
+  assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.match(told, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
   assert.equal(text('.claude/settings.json'), '// not plain JSON\n{}')
 })

@@ -118,10 +118,12 @@ export class Person {
   /** What an agent finds out about its conversation in its shell. */
   whoami(env: Record<string, string>) { return this.runIn(env, 'whoami').text }
 
+  /** Where the service takes calls. */
+  get port(): number { return JSON.parse(readFileSync(`${this.home}/data/service.json`, 'utf8')).port }
+
   /** Call the service without its program, as the page in a browser does. */
   async call(token: string, call: unknown): Promise<{ text: string; failed: boolean }> {
-    const { port } = JSON.parse(readFileSync(`${this.home}/data/service.json`, 'utf8'))
-    return (await fetch(`http://127.0.0.1:${port}/`, { method: 'POST', body: JSON.stringify({ token, call }) })).json() as never
+    return (await fetch(`http://127.0.0.1:${this.port}/`, { method: 'POST', body: JSON.stringify({ token, call }) })).json() as never
   }
 }
 

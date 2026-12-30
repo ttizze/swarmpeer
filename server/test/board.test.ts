@@ -74,6 +74,11 @@ test('everybody gets everything, also from before, and a repeated post keeps its
 
 test('nobody but members gets anywhere', async () => {
   const { server, alice } = await founded()
+  // The program finds out the same ID, as `app/wire_tests.blood` says.
+  const known = new Server(new Clock())
+  known.connect({ Create: { secret: 'secret', token: '' } })
+  await known.handle(known.lines[0]!)
+  assert.deepEqual(known.members(), ['2bb80d537b1da3e38bd30361aa855686'])
   const refused = async (...ms: Line['toServer']) => {
     const line = server.connect(...ms)
     while (line.toServer.length) await server.handle(line)
@@ -111,6 +116,36 @@ test('an invitation is for the first who comes, also if the answer gets lost', a
   assert.deepEqual(last(eve.heard), { Refused: { why: 'UnknownInvite', id: unused } })
 })
 
+test('an invitation is used up by whoever joins, and those of somebody who was removed are gone', async () => {
+  const { server, alice, line } = await founded()
+  const { guest: bob } = await joined(server, alice, line, 'bob')
+  const [eve, mallory] = [new Person('eve'), new Person('mallory')]
+  const invite = async (host: Person, own: Line) => {
+    const id = randomId()
+    own.toServer.push({ Invite: { id, box: 'box' } })
+    await settle(server, [[host, own]])
+    return id
+  }
+  // Bob is on the board already, but the code is still for one person only.
+  const second = await invite(alice, line)
+  bob.joins(second)
+  const again = await connected(server, bob)
+  assert.ok(last(bob.heard.filter((m) => 'Joined' in m)))
+  eve.joins(second)
+  await connected(server, eve)
+  assert.deepEqual(last(eve.heard), { Refused: { why: 'UnknownInvite', id: second } })
+  // Bob keeps a code for later, and is removed. Alice's own one still works.
+  const [his, hers] = [await invite(bob, again), await invite(alice, line)]
+  line.toServer.push({ Remove: { member: bob.id } })
+  await settle(server, [[alice, line], [bob, again]])
+  bob.joins(his)
+  await connected(server, bob)
+  assert.deepEqual(last(bob.heard), { Refused: { why: 'UnknownInvite', id: his } })
+  mallory.joins(hers)
+  await connected(server, mallory)
+  assert.ok(mallory.welcome)
+})
+
 test('who was removed or has left is out at once, and the last one ends the board', async () => {
   const { server, alice, line } = await founded()
   const { guest: bob, line: bobs } = await joined(server, alice, line, 'bob')
@@ -141,12 +176,22 @@ test('a board that is full loses its oldest posts, and one that nobody uses ends
   const { server, alice, line } = await founded()
   const before = limits.characters
   t.after(() => { limits.characters = before })
-  limits.characters = 3 * 'box '.length + 3 * 32
+  limits.characters = 3 * ('box '.length + 32 + limits.row)
   for (let i = 0; i < 4; i++) await write(server, alice, line)
   const { guest: bob } = await joined(server, alice, line, 'bob')
   assert.deepEqual(bob.known.map((p) => p.n), [4])
   assert.deepEqual(bob.heard[1], { Welcome: { first: 4, members: [alice.id, bob.id] } })
-  assert.equal(server.characters(), server.db.prepare('SELECT sum(length(box)) AS c FROM posts').get()!.c)
+  // Posts without anything in them count too, and a large one makes room for itself.
+  const say = async (box: string) => { line.toServer.push({ Post: { id: randomId(), box } }); await settle(server, [[alice, line]]) }
+  for (let i = 0; i < 5000; i++) await say('')
+  assert.ok(server.count('posts') <= limits.characters / limits.row)
+  limits.characters = 5000 * limits.row
+  for (let i = 0; i < 5000; i++) await say('')
+  await say('x'.repeat(limits.box))
+  assert.ok(server.characters() <= limits.characters)
+  assert.equal(server.characters(), server.db.prepare(`SELECT sum(length(box) + ${limits.row}) AS c FROM posts`).get()!.c)
+  await say('x'.repeat(limits.box + 1))
+  assert.equal((last(alice.heard) as { Refused: { why: string } }).Refused.why, 'BadMessage')
   for (const own of [...server.lines]) server.cut(own)
   await server.pass(181 * DAY)
   await connected(server, alice)
@@ -179,9 +224,10 @@ test('whatever is cut, delayed or changed: every member has every post once and 
     const lines = new Map<Person, Line>()
     /** The last post at the moment when the server removed somebody. */
     const gone = new Map<string, number>()
-    const deliver = async (line: Line) => {
+    // What takes time in the server lets others come in between.
+    const deliver = async (...some: Line[]) => {
       const [before, last] = [server.members(), server.last()]
-      await server.handle(line)
+      await Promise.all(some.map((line) => server.handle(line)))
       const now = server.members()
       for (const id of before) if (!now.includes(id)) gone.set(id, last)
       for (const id of now) gone.delete(id)
@@ -195,6 +241,7 @@ test('whatever is cut, delayed or changed: every member has every post once and 
       else if (what < 0.03) server.cut(pick(server.lines))
       else if (what < 0.04) server.sleep()
       else if (what < 0.05) await deliver(pick(server.lines))
+      else if (what < 0.08) await deliver(own, pick([...lines.values()]))
       else if (what < 0.15) {
         person.outbox.push(randomId())
         if (person.outbox.length === 1) own.toServer.push(...person.next())
@@ -233,6 +280,9 @@ test('whatever is cut, delayed or changed: every member has every post once and 
       const foreign = person.heard.flatMap((m) => ('Posts' in m ? [m.Posts.posts.map((p) => p.n)] : []))
       for (const page of foreign) assert.deepEqual(page, [...page].sort((a, b) => a - b))
     }
-    if (members.size) assert.equal(server.count('posts'), numbers.length, `seed ${seed}: everything is kept`)
+    if (members.size) {
+      assert.equal(server.count('posts'), numbers.length, `seed ${seed}: everything is kept`)
+      assert.equal(server.count('(SELECT DISTINCT id FROM posts)'), numbers.length, `seed ${seed}: nothing is there twice`)
+    }
   }
 })

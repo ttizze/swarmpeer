@@ -7,8 +7,8 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::{Bytes, Incoming}, header, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard, mpsc}, time::{Duration, Instant, SystemTime}};
-use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::Runtime, sync::{mpsc as later, oneshot}, time::timeout};
+use std::{collections::HashMap, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant, SystemTime}};
+use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot}, time::timeout};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 /// To reach a server, and for it to answer a sign of life.
@@ -16,12 +16,16 @@ const REACH: Duration = Duration::from_secs(20);
 /// How often to look whether a server is still there. A computer that has slept looks at once.
 const LOOK: Duration = Duration::from_secs(45);
 const TICK: Duration = Duration::from_secs(5);
-/// More than any message of a server, or of a program on this computer.
-const LONGEST: usize = 32 << 20;
+/// More than any message or line that swarmpeer needs.
+const LONGEST: usize = 16 << 20;
+/// For all events together that nobody has asked for yet. Who says more than fits has to wait.
+const ROOM: usize = 4 * LONGEST;
 /// For a program to end by itself after its conversation is closed.
 const GRACE: Duration = Duration::from_secs(10);
 /// For the rest of what a program has put out, once it has ended.
 const REST: Duration = Duration::from_secs(1);
+/// What a program complains about is only for people, so the end of it is enough.
+const COMPLAINT: usize = 2000;
 
 #[derive(Serialize)]
 pub enum Event {
@@ -57,10 +61,36 @@ struct Variable {
 
 pub struct Lines {
     runtime: Runtime,
-    tell: mpsc::Sender<Event>,
-    told: Mutex<(mpsc::Receiver<Event>, Option<Vec<u8>>)>,
-    open: Mutex<HashMap<u64, later::UnboundedSender<String>>>,
+    teller: Teller,
+    /// The events, and the one that was asked for last.
+    told: Mutex<(mpsc::UnboundedReceiver<Told>, Option<Vec<u8>>)>,
+    open: Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
     calls: Arc<Mutex<Calls>>,
+}
+
+/// An event, with the room that it takes.
+type Told = (Event, OwnedSemaphorePermit);
+
+#[derive(Clone)]
+struct Teller {
+    queue: mpsc::UnboundedSender<Told>,
+    room: Arc<Semaphore>,
+    runtime: Handle,
+}
+
+impl Teller {
+    async fn tell(&self, event: Event) {
+        let size = 1000 + if let Event::Text { text, .. } | Event::Called { text, .. } = &event { text.len() } else { 0 };
+        if let Ok(room) = self.room.clone().acquire_many_owned(size.min(ROOM) as u32).await {
+            let _ = self.queue.send((event, room));
+        }
+    }
+
+    /// For where nothing can wait.
+    fn tell_later(&self, event: Event) {
+        let teller = self.clone();
+        self.runtime.spawn(async move { teller.tell(event).await });
+    }
 }
 
 /// Programs on this computer that wait for an answer.
@@ -79,13 +109,15 @@ impl Lines {
         // It is set already if this process has started before.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let (tell, told) = mpsc::channel();
-        Ok(Self { runtime, tell, told: Mutex::new((told, None)), open: Default::default(), calls: Default::default() })
+        let (queue, told) = mpsc::unbounded_channel();
+        let teller = Teller { queue, room: Arc::new(Semaphore::new(ROOM)), runtime: runtime.handle().clone() };
+        Ok(Self { runtime, teller, told: Mutex::new((told, None)), open: Default::default(), calls: Default::default() })
     }
 
     pub fn next(&self, patience: Duration) -> u64 {
         let mut told = held(&self.told);
-        told.1 = told.0.recv_timeout(patience).ok().and_then(|event| serde_json::to_vec(&event).ok());
+        let next = self.runtime.block_on(async { timeout(patience, told.0.recv()).await });
+        told.1 = next.ok().flatten().and_then(|(event, _)| serde_json::to_vec(&event).ok());
         told.1.as_ref().map_or(0, |event| event.len() as u64)
     }
 
@@ -93,47 +125,47 @@ impl Lines {
         held(&self.told).1.take()
     }
 
-    fn begin(&self, id: u64) -> (later::UnboundedReceiver<String>, mpsc::Sender<Event>) {
-        let (say, said) = later::unbounded_channel();
+    fn begin(&self, id: u64) -> (mpsc::UnboundedReceiver<String>, Teller) {
+        let (say, said) = mpsc::unbounded_channel();
         held(&self.open).insert(id, say);
-        (said, self.tell.clone())
+        (said, self.teller.clone())
     }
 
     pub fn connect(&self, id: u64, url: String) {
-        let (said, tell) = self.begin(id);
+        let (said, teller) = self.begin(id);
         self.runtime.spawn(async move {
-            let (code, why) = talk(id, &url, said, &tell).await;
-            let _ = tell.send(Event::Closed { id, code, why });
+            let (code, why) = talk(id, &url, said, &teller).await;
+            teller.tell(Event::Closed { id, code, why }).await;
         });
     }
 
     /// `program` is the JSON of a `Program`.
     pub fn run(&self, id: u64, program: String) {
-        let (said, tell) = self.begin(id);
+        let (said, teller) = self.begin(id);
         self.runtime.spawn(async move {
             let (code, why) = match serde_json::from_str::<Program>(&program) {
                 Ok(program) => {
                     let (path, patience) = (program.path.clone(), Duration::from_secs(program.patience));
-                    match timeout(patience, work(id, program, said, &tell)).await {
+                    match timeout(patience, work(id, program, said, &teller)).await {
                         Ok(ended) => ended.unwrap_or_else(|e| (NOT_STARTED, format!("cannot start {path}: {e}"))),
                         Err(_) => (STOPPED, "it took too long".into()),
                     }
                 }
                 Err(e) => (NOT_STARTED, e.to_string()),
             };
-            let _ = tell.send(Event::Closed { id, code, why });
+            teller.tell(Event::Closed { id, code, why }).await;
         });
     }
 
     /// Write to a socket on this computer. It ends like a program does.
     pub fn tell(&self, id: u64, path: String, text: String) {
-        let tell = self.tell.clone();
+        let teller = self.teller.clone();
         self.runtime.spawn_blocking(move || {
             let (code, why) = match entrance(&path) {
                 Ok(mut there) => there.write_all(text.as_bytes()).map_or_else(|e| (STOPPED, e.to_string()), |()| (0, String::new())),
                 Err(e) => (NOT_STARTED, e.to_string()),
             };
-            let _ = tell.send(Event::Closed { id, code, why });
+            teller.tell_later(Event::Closed { id, code, why });
         });
     }
 
@@ -148,20 +180,19 @@ impl Lines {
         held(&self.open).remove(&id);
     }
 
-    /// Take calls at a port, or at another one if that is not free.
-    pub fn listen(&self, wanted: u16) -> io::Result<u16> {
-        let bind = |port| self.runtime.block_on(TcpListener::bind(("127.0.0.1", port)));
-        let listener = bind(wanted).or_else(|_| bind(0))?;
+    /// Take calls from this computer. Returns the port for them.
+    pub fn listen(&self) -> io::Result<u16> {
+        let listener = self.runtime.block_on(TcpListener::bind(("127.0.0.1", 0)))?;
         let port = listener.local_addr()?.port();
-        let (tell, calls) = (self.tell.clone(), self.calls.clone());
+        let (teller, calls) = (self.teller.clone(), self.calls.clone());
         self.runtime.spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                let (tell, calls) = (tell.clone(), calls.clone());
-                let service = service_fn(move |request| reply(request, tell.clone(), calls.clone()));
+                let (teller, calls) = (teller.clone(), calls.clone());
+                let service = service_fn(move |request| reply(request, teller.clone(), calls.clone()));
                 tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
             }
         });
@@ -176,7 +207,7 @@ impl Lines {
 }
 
 /// Talk with a server until one side ends it. Returns the server's reason, and what to tell about it.
-async fn talk(id: u64, url: &str, mut said: later::UnboundedReceiver<String>, tell: &mpsc::Sender<Event>) -> (u64, String) {
+async fn talk(id: u64, url: &str, mut said: mpsc::UnboundedReceiver<String>, teller: &Teller) -> (u64, String) {
     let limits = WebSocketConfig::default().max_message_size(Some(LONGEST)).max_frame_size(Some(LONGEST));
     let reached = timeout(REACH, tokio_tungstenite::connect_async_with_config(url, Some(limits), true)).await;
     let (mut out, mut back) = match reached {
@@ -201,9 +232,7 @@ async fn talk(id: u64, url: &str, mut said: later::UnboundedReceiver<String>, te
                 heard = Instant::now();
                 asked = None;
                 match message {
-                    Some(Ok(Message::Text(text))) => {
-                        let _ = tell.send(Event::Text { id, text: text.to_string() });
-                    }
+                    Some(Ok(Message::Text(text))) => teller.tell(Event::Text { id, text: text.to_string() }).await,
                     Some(Ok(Message::Close(why))) => {
                         return why.map_or((0, String::new()), |why| (u16::from(why.code).into(), why.reason.to_string()));
                     }
@@ -244,25 +273,72 @@ impl Drop for Family {
     }
 }
 
-/// Windows itself only looks for programs that end with `.exe`, but npm installs scripts.
+/// The next line without its end, or nothing if there are no more. One that is too long comes back empty, because
+/// half of it would mean something else.
+async fn next_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<Vec<u8>> {
+    let (mut line, mut fits) = (Vec::new(), true);
+    loop {
+        let part = from.fill_buf().await.ok()?;
+        if part.is_empty() { return (!line.is_empty()).then_some(line) }
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let piece = &part[..end.unwrap_or(part.len())];
+        fits &= line.len() + piece.len() <= LONGEST;
+        if fits { line.extend_from_slice(piece) } else { line = Vec::new() }
+        let used = piece.len() + usize::from(end.is_some());
+        from.consume(used);
+        if end.is_some() { return Some(line) }
+    }
+}
+
+/// The last part of a text that may be very long.
+async fn last_part(mut from: impl AsyncRead + Unpin) -> String {
+    let (mut text, mut part) = (Vec::new(), [0; 4096]);
+    while let Ok(length @ 1..) = from.read(&mut part).await {
+        text.extend_from_slice(&part[..length]);
+        text.drain(..text.len().saturating_sub(COMPLAINT));
+    }
+    String::from_utf8_lossy(&text).trim().to_owned()
+}
+
+/// npm installs a program for Windows as a script that starts Node.js with another script, which this finds. The
+/// first script could not take a text with several lines.
+#[cfg(any(windows, test))]
+fn script_in(shim: &str) -> Option<&str> {
+    let (_, rest) = shim.rsplit_once(r#""%dp0%\"#)?;
+    Some(rest.split_once(r#"" %*"#)?.0)
+}
+
+/// What to start for a program, and with which arguments. Windows itself only looks for programs that end with `.exe`.
 #[cfg(windows)]
-fn found(program: &Program) -> std::path::PathBuf {
+fn command_for(program: &Program) -> Command {
     let given = program.env.iter().find(|v| v.name == "PATH").and_then(|v| v.value.clone());
     let folders = given.map(Into::into).or_else(|| std::env::var_os("PATH")).unwrap_or_default();
-    std::env::split_paths(&folders)
-        .flat_map(|folder| ["exe", "cmd", "bat"].map(|end| folder.join(format!("{}.{end}", program.path))))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| program.path.clone().into())
+    let find = |name: &str, ends: &[&str]| std::env::split_paths(&folders).flat_map(|folder| ends.iter().map(move |end| folder.join(format!("{name}{end}"))).collect::<Vec<_>>()).find(|path| path.is_file());
+    let path = find(&program.path, &[".exe", ".cmd", ".bat"]).unwrap_or_else(|| program.path.clone().into());
+    let shim = if path.extension().is_some_and(|end| end == "cmd") { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
+    let mut command = match (script_in(&shim), find("node", &[".exe"])) {
+        (Some(script), Some(node)) => {
+            let mut command = Command::new(node);
+            command.arg(path.with_file_name(script));
+            command
+        }
+        _ => Command::new(path),
+    };
+    command.args(&program.args);
+    command
+}
+
+#[cfg(not(windows))]
+fn command_for(program: &Program) -> Command {
+    let mut command = Command::new(&program.path);
+    command.args(&program.args);
+    command
 }
 
 /// Start a program and talk with it until it ends. Dropping this kills it.
-async fn work(id: u64, program: Program, mut said: later::UnboundedReceiver<String>, tell: &mpsc::Sender<Event>) -> io::Result<(u64, String)> {
-    #[cfg(windows)]
-    let path = found(&program);
-    #[cfg(not(windows))]
-    let path = &program.path;
-    let mut command = Command::new(path);
-    command.args(&program.args).current_dir(&program.folder).kill_on_drop(true);
+async fn work(id: u64, program: Program, mut said: mpsc::UnboundedReceiver<String>, teller: &Teller) -> io::Result<(u64, String)> {
+    let mut command = command_for(&program);
+    command.current_dir(&program.folder).kill_on_drop(true);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for Variable { name, value } in &program.env {
         match value {
@@ -279,12 +355,7 @@ async fn work(id: u64, program: Program, mut said: later::UnboundedReceiver<Stri
     #[cfg(unix)]
     let mut family = Family(child.id());
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    // What a program complains about is only for people, so the end of it is enough.
-    let complaint = tokio::spawn(async move {
-        let mut text = Vec::new();
-        let _ = BufReader::new(stderr?).read_to_end(&mut text).await;
-        Some(String::from_utf8_lossy(&text[text.len().saturating_sub(2000)..]).trim().to_owned())
-    });
+    let complaint = tokio::spawn(async move { Some(last_part(stderr?).await) });
     let writing = async move {
         let Some(mut stdin) = stdin else { return };
         if let Some(input) = program.input {
@@ -300,12 +371,11 @@ async fn work(id: u64, program: Program, mut said: later::UnboundedReceiver<Stri
         drop(stdin);
         tokio::time::sleep(GRACE).await;
     };
-    let tell = tell.clone();
+    let teller = teller.clone();
     let mut output = tokio::spawn(async move {
-        let Some(stdout) = stdout else { return };
-        let mut lines = BufReader::new(stdout).split(b'\n');
-        while let Ok(Some(line)) = lines.next_segment().await {
-            let _ = tell.send(Event::Text { id, text: String::from_utf8_lossy(&line).trim_end().to_owned() });
+        let Some(mut stdout) = stdout.map(BufReader::new) else { return };
+        while let Some(line) = next_line(&mut stdout).await {
+            teller.tell(Event::Text { id, text: String::from_utf8_lossy(&line).trim_end().to_owned() }).await;
         }
     });
     let ended = tokio::select! {
@@ -327,23 +397,23 @@ async fn work(id: u64, program: Program, mut said: later::UnboundedReceiver<Stri
 struct Waiting {
     call: u64,
     calls: Arc<Mutex<Calls>>,
-    tell: mpsc::Sender<Event>,
+    teller: Teller,
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
         if held(&self.calls).waiting.remove(&self.call).is_some() {
-            let _ = self.tell.send(Event::Gone { call: self.call });
+            self.teller.tell_later(Event::Gone { call: self.call });
         }
     }
 }
 
-async fn reply(request: Request<Incoming>, tell: mpsc::Sender<Event>, calls: Arc<Mutex<Calls>>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn reply(request: Request<Incoming>, teller: Teller, calls: Arc<Mutex<Calls>>) -> Result<Response<Full<Bytes>>, Infallible> {
     let page = match (request.method(), request.uri().path()) {
         (&Method::GET, "/") => Some(("text/html; charset=utf-8", include_str!("../../view/index.html").to_owned())),
         (&Method::GET, "/view.css") => Some(("text/css; charset=utf-8", include_str!("../../view/view.css").to_owned())),
         (&Method::GET, "/view.js") => Some(("text/javascript; charset=utf-8", include_str!("../../view/view.js").to_owned())),
-        (&Method::POST, "/") => call(request, tell, calls).await.map(|answer| ("application/json", answer)),
+        (&Method::POST, "/") => call(request, teller, calls).await.map(|answer| ("application/json", answer)),
         _ => None,
     };
     let status = if page.is_some() { StatusCode::OK } else { StatusCode::NOT_FOUND };
@@ -363,7 +433,7 @@ async fn reply(request: Request<Incoming>, tell: mpsc::Sender<Event>, calls: Arc
     Ok(response)
 }
 
-async fn call(request: Request<Incoming>, tell: mpsc::Sender<Event>, calls: Arc<Mutex<Calls>>) -> Option<String> {
+async fn call(request: Request<Incoming>, teller: Teller, calls: Arc<Mutex<Calls>>) -> Option<String> {
     let body = Limited::new(request.into_body(), LONGEST).collect().await.ok()?.to_bytes();
     let text = String::from_utf8(body.into()).ok()?;
     let (answer, answered) = oneshot::channel();
@@ -374,8 +444,8 @@ async fn call(request: Request<Incoming>, tell: mpsc::Sender<Event>, calls: Arc<
         calls.waiting.insert(call, answer);
         call
     };
-    let _waiting = Waiting { call, calls, tell: tell.clone() };
-    tell.send(Event::Called { call, text }).ok()?;
+    let _waiting = Waiting { call, calls, teller: teller.clone() };
+    teller.tell(Event::Called { call, text }).await;
     answered.await.ok()
 }
 
@@ -419,8 +489,7 @@ mod tests {
     #[test]
     fn a_program_on_this_computer_gets_its_answer() {
         let lines = Lines::start().unwrap();
-        let port = lines.listen(0).unwrap();
-        assert_ne!(lines.listen(port).unwrap(), port, "it is taken");
+        let port = lines.listen().unwrap();
         let question = "質問".repeat(100_000);
         let caller = std::thread::spawn({
             let question = question.clone();
@@ -440,7 +509,7 @@ mod tests {
     fn a_browser_gets_the_page_and_nothing_else() {
         use std::io::Read;
         let lines = Lines::start().unwrap();
-        let port = lines.listen(0).unwrap();
+        let port = lines.listen().unwrap();
         let get = |what: &str| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             write!(stream, "{what} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
@@ -508,6 +577,32 @@ mod tests {
         let service: i32 = told(&lines)["Text"]["text"].as_str().unwrap().parse().unwrap();
         assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 6, "code": 0, "why": "" }));
         assert_eq!(unsafe { libc::kill(service, libc::SIGKILL) }, 0, "it was stopped");
+    }
+
+    #[test]
+    fn a_program_that_npm_has_installed_is_found_in_its_script() {
+        let shim = "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\nendLocal & \"%_prog%\"  \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*\r\n";
+        assert_eq!(script_in(shim), Some(r"node_modules\@openai\codex\bin\codex.js"));
+        assert_eq!(script_in("@\"%~dp0\\t3.exe\" %*"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whoever_says_too_much_has_to_wait() {
+        let lines = Lines::start().unwrap();
+        let run = |id, script: &str| lines.run(id, serde_json::json!({ "path": "/bin/sh", "args": ["-c", script], "folder": "/", "input": "", "patience": 60, "env": [] }).to_string());
+        run(1, "seq 1 200000");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(lines.teller.room.available_permits() < 2000 && held(&lines.told).0.len() < 100_000, "it is full");
+        for n in 1..=200_000 { assert_eq!(told(&lines)["Text"]["text"], n.to_string()) }
+        assert_eq!(told(&lines)["Closed"]["code"], 0);
+        assert_eq!(lines.teller.room.available_permits(), ROOM);
+        // Of a line that nobody could need, nothing stays, and the next one is fine.
+        run(2, "head -c 20000000 /dev/zero | tr '\\0' x; echo; echo next; yes complaint | head -c 9000000 >&2; echo 'the end' >&2; exit 1");
+        assert_eq!(told(&lines)["Text"]["text"], "");
+        assert_eq!(told(&lines)["Text"]["text"], "next");
+        let why = told(&lines)["Closed"]["why"].as_str().unwrap().to_owned();
+        assert!(why.ends_with("complaint\nthe end") && why.len() <= COMPLAINT, "{} bytes", why.len());
     }
 
     #[cfg(unix)]

@@ -21,6 +21,6 @@
     & $program install
     $code = $LASTEXITCODE
     # Apps that are still open may run an old one. It goes the next time.
-    Get-ChildItem -LiteralPath $folder -Filter 'swarmpeer.*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $folder | Where-Object Name -Match '^swarmpeer\.[0-9a-f]{32}\.old$' | Remove-Item -Force -ErrorAction SilentlyContinue
     if ($code -ne 0) { throw 'swarmpeer is not installed completely.' }
 }

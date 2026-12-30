@@ -1,14 +1,14 @@
 /// What this computer remembers.
 namespace swarmpeer
 
-priv const HERE: Board = Board { id: "b", server: "", name: "API", key: "k", member: "me", secret: "", invite: "", stage: "open", why: "", seen: 0, lost: 0 }
-priv fn written(id: str, n: u64) -> Post { Post { id: id.clone(), n, member: "you", kind: "message", seat: "claude", receivers: "[]", re: "", text: "text of $id", wants_reply: true, by_owner: false, at: 5, refused: "" } }
+priv const HERE: Board = Board { id: "b", server: "", name: "API", key: "k", member: "me", secret: "", invite: "", stage: "open", why: "", leaves: false, seen: 3, lost: 0 }
+priv fn written(id: str, n: u64) -> Post { Post { id: id.clone(), n, member: "you", kind: "message", seat: "claude", receivers: "[]", re: "", answers: 0, text: "text of $id", wants_reply: true, by_owner: false, at: 5, refused: "" } }
 
 test "people with the same name get numbers in the order in which they came, and this computer knows its own seats" {
     provide { std.sys.Host } { provide { sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         add_board(HERE, "Sato")?
-        add_seat(Seat { board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1 })?
+        add_seat(Seat { id: "i", board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1 })?
         for (id, name) in [("third", "Sato"), ("first", "Sato"), ("silent", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
         assert set_since("b", "first", 1)? && set_since("b", "me", 2)? && set_since("b", "third", 3)? && !set_since("b", "third", 4)?
         let all = people(HERE)?
@@ -22,10 +22,13 @@ test "posts are there once, by number, and what was not sent is marked when the 
     provide { std.sys.Host } { provide { sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         add_board(HERE, "Sato")?
-        for p in [written("one", 1), written("two", 2), written("three", 3), written("unsent", 0)] { assert add_post("b", p)? }
+        for p in [written("one", 1), written("two", 2), written("three", 3), written("unsent", 0), written("early", 7)] { assert add_post("b", p)? }
         assert !add_post("b", written("one", 9))? && post("b", "one")? == .Some(written("one", 1))
-        assert posts_before("b", END, 2)? == [written("two", 2), written("three", 3)]
-        assert posts_before("b", 2, 9)? == [written("one", 1)] && posts_after("b", 2, 9)? == [written("three", 3)]
+        assert latest_posts(HERE, 2)? == [written("two", 2), written("three", 3)]
+        assert posts_before(HERE, 2, 9)? == [written("one", 1)] && posts_after(HERE, 2, 9)? == [written("three", 3)]
+        // The ones between 3 and 7 are still to come. Whoever goes on after 3 must not miss them.
+        assert posts_before(HERE, 99, 9)?.len() == 3 && posts_on_the_way(HERE, 9)? == [written("unsent", 0), written("early", 7)]
+        assert latest_posts(Board { seen: 7, ..HERE.clone() }, 1)? == [written("early", 7)]
         assert unsent_posts("b", 9)? == [written("unsent", 0)]
         set_over(HERE, "gone")?
         assert unsent_posts("b", 9)?.is_empty() && boards()?[0].stage == "over"

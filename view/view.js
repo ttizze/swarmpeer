@@ -132,9 +132,8 @@ function say(text) { if ($('state').textContent !== text) $('state').textContent
 async function ask(after, before) {
   const [token] = address()
   const response = await fetch('/', { method: 'POST', body: JSON.stringify({ token, call: { View: { board, after, before } } }) })
-    .catch(() => { throw Error('The swarmpeer service of this computer does not answer.') })
   const { text, failed } = await response.json()
-  if (failed) throw Error('This address does not work any more. Open the page with: swarmpeer open')
+  if (failed) throw Error(text)
   return JSON.parse(text)
 }
 
@@ -147,10 +146,9 @@ async function look() {
   clearTimeout(next)
   const own = ++turn
   const last = Math.max(0, ...shown.keys())
-  let more = false
-  try {
-    const news = await ask(last, 0)
-    if (own !== turn) return
+  const news = await ask(last, 0).catch(() => undefined)
+  if (own !== turn) return
+  if (news) {
     const first = news.boards.find((b) => b.state === 'open') ?? news.boards[0]
     if (first && !news.boards.some((b) => b.id === board)) return location.replace(`#${address()[0]}/${first.id}`)
     const state = JSON.stringify([board, news.boards])
@@ -162,12 +160,12 @@ async function look() {
     $('unsent').replaceChildren(...news.unsent.map(show))
     if (follows) log.scrollTop = log.scrollHeight
     else if (news.posts.length) $('newer').hidden = false
-    more = last > 0 && news.posts.length > 0
-  } catch (e) {
-    if (own !== turn) return
-    say(e.message)
+  } else {
+    // Each start of the service has an address of its own.
+    say('Nothing answers here any more. Ask your AI to show you the board again, or run: swarmpeer open')
     known = ''
   }
+  const more = last > 0 && news?.posts.length
   if (!document.hidden) next = setTimeout(look, more ? 0 : PAUSE)
 }
 

@@ -113,13 +113,12 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     // A receipt promises that a post is saved, so it has to survive a loss of power.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.exec_script(SCHEMA)?
-    for b in boards()? { for seat in seats(b.id)? { set_tried(b.id, seat.name)? } }
-    // A browser that shows the boards goes on with the same address.
-    let control = profile.control() catch { Denied { .. } => Control { port: 0, token: random_id(), view: random_id() } }
+    for b in boards()? { for seat in seats(b.id)? { set_tried(seat)? } }
     let net = NetSys.start()
-    control.port = if net == 0 { 0 } else { NetSys.listen(net, control.port) }
+    // The tokens are new each time, because another program may have the old port by now.
+    let control = Control { port: if net == 0 { 0 } else { NetSys.listen(net) }, token: random_id(), view: random_id() }
     if control.port == 0 { fail Denied { why: "this system does not allow connections" } }
-    profile.save("service.json", std.json.encode(control))?
+    profile.save(CONTROL, std.json.encode(control))?
     let s = Service { net, control, own_path: own_path.clone(), started: moment(), profile: move profile }
     s.profile.begin_log()
     s.log("swarmpeer $VERSION runs")
@@ -174,7 +173,7 @@ fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error
 /// Start whatever can go on now.
 fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
     let now = moment()
-    let all = [b.clone() for b in boards()? if b.stage != "over"]
+    let all = [b.clone() for b in boards()? if b.stage != "over" || b.leaves]
     for l in s.lines { if l.id != 0 && !all.any({ b => b.id == l.board }) { s.effects.push(.Close(l.id)) } }
     s.lines.retain({ l => all.any({ b => b.id == l.board }) })
     for b in all {

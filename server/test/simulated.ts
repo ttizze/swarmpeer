@@ -26,7 +26,7 @@ export class Line {
     if (this.readyState !== 1) throw Error("Can't call WebSocket send() after close().")
     this.toClient.push(JSON.parse(text))
   }
-  close(code: number) { this.readyState = 2; this.code = code }
+  close(code: number) { if (this.readyState === 1) Object.assign(this, { readyState: 2, code }) }
 }
 
 const { Board, LIMITS: limits } = await import('../src/board.ts')

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { chmodSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { describe, test } from 'node:test'
 import { Conversation, World, board, codeIn, join, until } from './people.ts'
 
@@ -78,10 +80,59 @@ test('whoever joins is there at once and reads everything, and everybody can inv
   await join(a, ito, c)
   assert.match(await until('the rest', async () => { const text = await c.use('read'); return text.includes('without Ito') && text }), /text: "before"[^]*text: "without Ito"/)
 
+  // Leaving always works. The server hears of it as soon as it can, also from a service that has begun again.
+  await world.stopServer()
   await b.use('leave')
-  await until('Tanaka is gone', async () => !(await a.use('boards')).includes('Tanaka'))
-  await a.use('leave')
-  assert.match(sato.run('status').text, /API: over: You have left the board\./)
+  assert.match(tanaka.run('status').text, /API: over: You have left the board\./)
+  await tanaka.off()
+  await world.serve()
+  await tanaka.on()
+  await until('Tanaka is gone', async () => !(await a.use('boards')).includes('Tanaka'), 20)
+})
+
+test('another conversation does not get the work of the one before', async (t) => {
+  const { world, sato, tanaka, a, b } = await two()
+  t.after(() => world.end())
+  await a.use('set_permission', { turns_per_day: 0 })
+  await b.use('post', { text: 'for the old one' })
+  await until('it waits', async () => (await a.use('boards')).includes('1 posts wait for your claude'))
+  await b.use('remove_member', { name: 'Sato' })
+  await until('Sato is out', async () => (await a.use('boards')).includes('over:'))
+  await a.close()
+  const c = await Conversation.open(sato, 'c')
+  await join(b, sato, c)
+  await b.use('post', { text: 'for the new one' })
+  assert.match(await c.arrival(1), /for the new one/)
+  assert.ok(!c.got.join().includes('for the old one'))
+  // It can still read what was asked.
+  assert.match(await c.use('read'), /for the old one/)
+  assert.ok(tanaka.log().includes('Sato is not on the board any more.'))
+})
+
+test('any text of 64 KB arrives', async (t) => {
+  const { world, a, b } = await two()
+  t.after(() => world.end())
+  for (const letter of ['"', '\u0001', '\n']) await b.use('post', { text: `x${letter.repeat(65_534)}x`, needs_reply: false })
+  const text = await until('the last one', async () => { const got = await a.use('read', { post: 5 }).catch(() => ''); return got.includes('Post 5') && got })
+  assert.ok(text.includes(JSON.stringify(`x${'\n'.repeat(65_534)}x`)))
+  assert.match((await b.try('post', { text: 'x'.repeat(65_537), needs_reply: false })).text, /at most 65536 bytes/)
+})
+
+test('without the service, nobody else hears anything at its port, and others stay out of its folder', async (t) => {
+  const { world, sato, a } = await two()
+  t.after(() => world.end())
+  const { port } = sato
+  await sato.off()
+  // Another program has the port now. The open conversation looks for the service every two seconds.
+  const heard: string[] = []
+  const listener = createServer((line) => line.on('data', (d) => heard.push(d.toString()))).listen(port, '127.0.0.1')
+  t.after(() => listener.close())
+  assert.match(sato.run('status').text, /service is not running/)
+  assert.match((await a.try('boards')).text, /service is not running/)
+  await new Promise((r) => setTimeout(r, 2500))
+  assert.deepEqual(heard, [])
+  chmodSync(`${sato.home}/data`, 0o755)
+  assert.match(sato.run('run').text, /other users of this computer can get into/)
 })
 
 test('an invitation works once, for one person', async (t) => {
@@ -121,7 +172,7 @@ test('a browser shows the board, and its address allows nothing else', async (t)
   const older = await look(board.id, 0, latest.posts[0].n)
   assert.deepEqual([older.posts.length, older.older], [11, false])
   await world.stopServer()
-  await a.use('post', { text: 'yes', re: n, by_owner: true })
+  await a.use('post', { text: 'yes', re: n, answers: 1 })
   const news = await look(board.id, n)
   assert.deepEqual([news.posts, news.unsent.map((p: { text: string; re: number }) => [p.text, p.re])], [[], [['yes', n]]])
   assert.match(news.boards[0].state, /does not answer/)

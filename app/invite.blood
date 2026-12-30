@@ -60,9 +60,13 @@ priv fn box_key(secret: str) -> str needs { NetSys } { to_base64(derive(secret, 
 
 pub fn seal_opening(secret: str, board: str, opening: Opening) -> str needs { NetSys } { seal(box_key(secret), "swarmpeer/opening/v1\n$board", std.json.encode(opening)) }
 
-pub fn open_opening(secret: str, board: str, box: str) -> Opening needs { NetSys } fails { Denied } {
-    let .Some(text) = open(box_key(secret), "swarmpeer/opening/v1\n$board", box) else { fail Denied { why: "the server gave something else than the invitation promised" } }
+/// `b` is a board that this computer is joining.
+pub fn open_opening(b: Board, box: str) -> Opening needs { NetSys } fails { Denied } {
+    // What follows from no secret is known to everybody.
+    if from_base64(b.invite).len() != 32 { fail Denied { why: "there is no invitation" } }
+    let .Some(text) = open(box_key(b.invite), "swarmpeer/opening/v1\n${b.id}", box) else { fail Denied { why: "the server gave something else than the invitation promised" } }
     let opening: Opening = std.json.decode(text) catch { _ => fail Denied { why: "a newer version of swarmpeer wrote the invitation" } }
     if from_base64(opening.key).len() != 32 || !valid_name(opening.name) { fail Denied { why: "the invitation does not follow the rules" } }
+    if b.key != "" && b.key != opening.key { fail Denied { why: "the invitation is not for the board that this computer knows" } }
     opening
 }

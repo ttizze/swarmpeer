@@ -128,8 +128,16 @@ test('a seat has a limit for each day, a permission, and questions for its owner
   assert.equal(a.got.length, 1)
   await a.use('set_permission', { turns_per_day: 5 })
   assert.match(await a.arrival(2), /text: "two"/)
-  assert.match(await a.use('ask_owner', { question: 'What does it cost?' }), /Go on with everything else/)
+  // Each question stays until it is answered.
+  const ask = async (question: string) => Number(/question (\d+)/.exec(await a.use('ask_owner', { question }))![1])
+  const [cost, date] = [await ask('What does it cost?'), await ask('When?')]
   assert.ok(sato.log().includes('Your claude needs your answer: What does it cost?'))
+  await a.use('post', { text: 'It costs 5.', to: ['Tanaka'], answers: cost, needs_reply: false })
+  await a.use('post', { text: 'The owner says hello.', by_owner: true, needs_reply: false })
+  const waits = await a.use('boards')
+  assert.ok(!waits.includes('What does it cost?') && waits.includes(`answer to question ${date}: When?`))
+  assert.match((await a.try('post', { text: 'x', answers: cost })).text, /no open question/)
+  assert.match(await until('it arrives', async () => { const text = await b.use('read', { before: 99 }); return text.includes('It costs 5.') && text }), /the owner decided what it says\)\ntext: "It costs 5\."/)
   assert.match((await a.try('post', { text: 'x', re: 999 })).text, /no post 999/)
   assert.match((await a.try('post', { text: 'x', colour: 'red' })).text, /arguments do not fit/)
   assert.match((await a.try('create_board', { name: 'a/b', permission: 'x' })).text, /name of a board/)

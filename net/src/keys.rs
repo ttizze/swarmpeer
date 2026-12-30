@@ -6,8 +6,10 @@ use sha2::{Digest, Sha256};
 
 const NONCE: usize = 24;
 
-/// A secret for one purpose, from another one that has 32 random bytes or more.
+/// A secret for one purpose, from another one. That has to be as long as a key, because what follows from less is no
+/// secret.
 pub fn derive(secret: &[u8], label: &[u8]) -> Option<Vec<u8>> {
+    if secret.len() < 32 { return None }
     let mut out = vec![0; 32];
     Hkdf::<Sha256>::new(None, secret).expand(label, &mut out).ok()?;
     Some(out)
@@ -59,6 +61,7 @@ mod tests {
         assert_eq!(hex(derive(KEY, b"label").unwrap()), "f27f1465158d7f7e7391ec3e8130489e750b0d01a1a26a9e67d21bc02c314de2");
         let old = |text: &str| (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
         assert_eq!(open(KEY, b"post 1", &old(OLD)).unwrap(), b"text");
+        assert!(derive(b"", b"label").is_none() && derive(&[1; 31], b"label").is_none());
     }
     const OLD: &str = "d69839f94541884f0b72f66f3750da6ec4a88b1347270df81e47399af98a5040a4a7bdce1926124f2933e88d";
 }

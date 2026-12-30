@@ -179,35 +179,20 @@ priv fn for_claude(folder: str, own_path: str, wanted: bool) needs { System } fa
     allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)?
 }
 
-priv fn for_codex(path: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sys.Fs } fails { Denied } {
+    let tools = std.text.join(["\"$tool\":{\"approval_mode\":\"approve\"}" for tool in UNASKED], ",")
+    let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"tools\":{$tools}}"
     let before = read_file(path)? ?? ""
-    let rest = without_tables(before, "mcp_servers.$NAME")
-    let after = if wanted { "${rest}${codex_tables(own_path)}" } else { rest }
-    if after != before { save_file(path, after, PRIVATE)? }
-}
-
-pub fn codex_tables(own_path: str) -> str {
-    let table = "\n[mcp_servers.$NAME]\ncommand = ${std.json.encode(own_path)}\nargs = [\"mcp\"]\n"
-    for tool in UNASKED { table.push("\n[mcp_servers.$NAME.tools.$tool]\napproval_mode = \"approve\"\n") }
-    table
-}
-
-/// A TOML document without a table and those in it. Each of them begins with a line of its own.
-pub fn without_tables(toml: str, name: str) -> str {
-    let kept: Vec<str> = []
-    let inside = false
-    for line in toml.split("\n") {
-        let head = line.trim()
-        if head.starts_with("[") { inside = head.starts_with("[$name]") || head.starts_with("[$name.") }
-        if !inside { kept.push(line.clone()) }
-    }
-    let text = std.text.join(kept, "\n").trim_end()
-    if text == "" { "" } else { "$text\n" }
+    let room = std.Vec.filled<u8>(before.len() + server.len() * 4 + 1000, 0)
+    let length = NetSys.edit_toml(before, "[\"mcp_servers\",\"$NAME\"]", if wanted { server } else { "" }, mut room)
+    if length == 0 { fail Denied { why: "cannot change $path: it is not plain TOML" } }
+    let after = std.text.from_utf8_lossy(room.view_of()[0..length])
+    if after != before && !(before == "" && !wanted) { save_file(path, after, PRIVATE)? }
 }
 
 priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
     let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}"
-    change_json("$folder/config/mcp_config.json", ["mcpServers", NAME], { _ => if wanted { server.clone() } else { "" } })?
+    change_json("$folder/config/mcp_config.json", ["mcpServers", NAME], if wanted { server } else { "" })?
     if is_there("$folder/antigravity") {
         let sidecar = "$folder/config/sidecars/$NAME"
         if wanted {
@@ -217,50 +202,65 @@ priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sy
             remove_file("$sidecar/sidecar.json")?
             let _ = try std.sys.Fs.remove(sidecar)
         }
-        change_json("$folder/config/config.json", ["sidecars", NAME], { _ => if wanted { "{\"enabled\":true}" } else { "" } })?
+        change_json("$folder/config/config.json", ["sidecars", NAME], if wanted { "{\"enabled\":true}" } else { "" })?
     }
     if is_there("$folder/antigravity-cli") { allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)? }
 }
 
 /// Add these rules to what an agent may do without asking, or take them away.
 priv fn allow(path: str, rules: Vec<str>, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    change_json(path, ["permissions", "allow"], { before =>
-        let all: Vec<str> = std.json.decode(before) catch { _ => [] }
+    let at: [str; 2] = ["permissions", "allow"]
+    try {
+        let before = in_json(read_file(path)? ?? "", at) catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
+        let all: Vec<str> = if before == "" { [] } else { std.json.decode(before) catch { _ => fail Denied { why: "cannot change $path: `permissions.allow` is no list of texts" } } }
         all.retain({ rule => !rules.contains(rule) })
         if wanted { for rule in rules { all.push(rule.clone()) } }
-        if all.is_empty() { "" } else { std.json.encode(all) }
-    }) catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
+        change_json(path, at, if all.is_empty() { "" } else { std.json.encode(all) })?
+    } catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
 }
 
-priv fn change_json(path: str, at: [str], change: (str) -> str from { change }) needs { std.sys.Fs } fails { Denied } {
+/// `value` is JSON, or empty to take away what is there.
+priv fn change_json(path: str, at: [str], value: str) needs { std.sys.Fs } fails { Denied } {
     let before = read_file(path)? ?? ""
-    let after = edited(before, at, change) catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
-    // Without a change, even its form stays.
-    if (try edited(before, at, { old => old.clone() })) is .Ok(same) && same == after { return }
+    let after = try {
+        // Without a change, even its form stays.
+        if in_json(before, at)? == value { return }
+        with_json(before, at, value)?
+    } catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
     save_file(path, after, PRIVATE)?
 }
 
-/// A JSON object with something else at a path. `change` is given what is there, and gives what should be
-/// there, both as JSON. An empty text means nothing.
-pub fn edited(doc: str, at: [str], change: (str) -> str from { change }) -> str fails { Denied } {
-    let v = if doc.trim() == "" { std.json.Value.Null } else { std.json.Value.parse(doc) catch { _ => fail Denied { why: "it is not plain JSON" } } }
-    let text = std.json.format_pretty(edited_object(v, at, change)) catch { _ => fail Denied { why: "it is not plain JSON" } }
+/// What is at a path in a JSON object, as JSON, or an empty text if there is nothing.
+pub fn in_json(doc: str, at: [str]) -> str fails { Denied } {
+    if value_at(parsed(doc)?, at) is .Some(value) { value.encode() } else { "" }
+}
+
+/// The same object with something else there.
+pub fn with_json(doc: str, at: [str], value: str) -> str fails { Denied } {
+    let text = std.json.format_pretty(with_value(parsed(doc)?, at, value)?) catch { _ => fail Denied { why: "it is not plain JSON" } }
     "$text\n"
 }
 
-priv fn edited_object(v: std.json.Value, at: [str], change: (str) -> str from { change }) -> str {
+priv fn parsed(doc: str) -> std.json.Value fails { Denied } {
+    if doc.trim() == "" { return .Null }
+    std.json.Value.parse(doc) catch { _ => fail Denied { why: "it is not plain JSON" } }
+}
+
+priv fn with_value(v: std.json.Value, at: [str], value: str) -> str fails { Denied } {
     let parts: Vec<str> = []
     let found = false
-    if v is .Object { keys, values } {
-        for i in 0..keys.len() {
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
             let mine = keys[i] == at[0]
             if mine { found = true }
-            let text = if !mine { values[i].encode() } else if at.len() == 1 { change(values[i].encode()) } else { edited_object(values[i], at[1..], change) }
+            let text = if !mine { values[i].encode() } else if at.len() == 1 { value.clone() } else { with_value(values[i], at[1..], value)? }
             if text != "" { parts.push("${std.json.encode(keys[i])}:$text") }
         }
+        .Null => ()
+        _ => fail Denied { why: "it has something else where `${at[0]}` should be" }
     }
     if !found {
-        let text = if at.len() == 1 { change("") } else { edited_object(.Null, at[1..], change) }
+        let text = if at.len() == 1 { value.clone() } else { with_value(.Null, at[1..], value)? }
         if text != "" && text != "{}" { parts.push("${std.json.encode(at[0])}:$text") }
     }
     "{${std.text.join(parts, ",")}}"

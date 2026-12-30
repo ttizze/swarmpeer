@@ -56,17 +56,38 @@ test "an invitation is copied right or not at all" {
     }
 }
 
+priv fn joining(invite: str) -> Board { Board { id: "board", server: "", name: "", key: "", member: ME, secret: "", invite: invite.clone(), stage: "joining", why: "", leaves: false, seen: 0, lost: 0 } }
+
 test "who has the code gets the key and the name of the board, and nobody else does" {
     provide { NetSys } {
         let opening = Opening { key: key(9), name: "API" }
         let box = seal_opening(key(7), "board", opening)
-        assert open_opening(key(7), "board", box)? == opening
-        assert (try open_opening(key(8), "board", box)) is .Err(_)
-        assert (try open_opening(key(7), "other", box)) is .Err(_)
+        assert open_opening(joining(key(7)), box)? == opening
+        assert (try open_opening(joining(key(8)), box)) is .Err(_)
+        assert (try open_opening(Board { id: "other", ..joining(key(7)) }, box)) is .Err(_)
+        // A computer that was on the board before only takes the key that it knows.
+        assert open_opening(Board { key: key(9), ..joining(key(7)) }, box)? == opening
+        assert (try open_opening(Board { key: key(8), ..joining(key(7)) }, box)) is .Err(_)
+        // Without an invitation there is nothing that the server does not know too.
+        for nothing in ["", "AAAA", key(7)[..42].clone()] { assert (try open_opening(joining(nothing), box)) is .Err(_) }
         assert invite_id(key(7)) != invite_id(key(8)) && valid_id(invite_id(key(7)))
         for bad in [Opening { key: "short", name: "API" }, Opening { key: key(9), name: "a\nb" }] {
-            assert (try open_opening(key(7), "board", seal_opening(key(7), "board", bad))) is .Err(_)
+            assert (try open_opening(joining(key(7)), seal_opening(key(7), "board", bad))) is .Err(_)
         }
+    }
+}
+
+test "a member has the same ID here and at the server" {
+    provide { NetSys } { assert member_id("secret") == "2bb80d537b1da3e38bd30361aa855686" }
+}
+
+test "every text of 64 KB fits into a post" {
+    provide { NetSys } {
+        // Nothing gets longer than this in JSON, and there are not more people on a board.
+        let text = std.text.join([std.text.from_utf8_lossy([1u8]) for _ in 0..65536], "")
+        let to = ["$ME/a-name-of-a-seat-with-forty-letters-xxxxx" for _ in 0..200]
+        let .Post { box, .. } = seal_post(key(9), "board", ME, POST, .Message { seat: "claude", to, re: POST, text, wants_reply: true, by_owner: true, at: LARGEST }) else { return }
+        assert box.len() <= 600000
     }
 }
 
@@ -92,7 +113,8 @@ test "whatever others send, reading it fails at most" {
             let _ = try Code.read("$PREFIX${to_base64(bytes)}")
             let _ = try Code.read(text)
             let _ = try Identity.read("$text in $text")
-            let _ = try open_opening(key(7), "board", text)
+            let _ = try open_opening(joining(key(7)), text)
+            let _ = try open_opening(joining(text), text)
             // Somebody with the key may still encrypt nonsense.
             let context = "swarmpeer/post/v1\nboard\n$ME\n$POST"
             let _ = try open_post(key(9), "board", SealedPost { n: 1, id: POST, author: ME, box: seal(key(9), context, text) })

@@ -45,6 +45,7 @@ pub fn open(key: str, context: str, sealed: str) -> Option<str> needs { NetSys }
 /// A secret for one purpose, from another one.
 pub fn derive(secret: str, label: str) -> [u8; 32] needs { NetSys } {
     let out = [0u8; 32]
-    let _ = NetSys.derive(from_base64(secret), label, mut out)
+    // Going on with something else than a secret would be worse than to end here.
+    assert NetSys.derive(from_base64(secret), label, mut out) == 32
     out
 }

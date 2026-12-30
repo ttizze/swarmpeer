@@ -11,8 +11,9 @@ export type Env = {
 
 const DAY = 86_400_000
 export const LIMITS = {
-  /** Of an encrypted post, and of what an invitation has for a new member, in characters. */
-  box: 100_000,
+  /** Of an encrypted post, in characters. A text of 64 KB can become so long, because JSON writes some letters with six. */
+  box: 600_000,
+  /** Of what an invitation has for a new member. */
   welcome: 4000,
   members: 20,
   /** Those that nobody has used yet. */
@@ -21,6 +22,8 @@ export const LIMITS = {
   invited: DAY,
   /** Of all posts of a board together. Beyond that, the oldest ones go. */
   characters: 1_000_000_000,
+  /** What each post takes besides its box. */
+  row: 200,
   /** For how long a board stays that nobody connects to, in milliseconds. */
   unused: 180 * DAY,
   /** Posts are handed out in pages. */
@@ -79,7 +82,7 @@ export class Board extends DurableObject<Env> {
     if (!member) return refuse(ws, 'NotMember')
     if (m.Post) return this.post(ws, peer, member, m.Post)
     if (m.Ack) return this.ack(ws, peer, m.Ack)
-    if (m.Invite) return this.invite(ws, m.Invite)
+    if (m.Invite) return this.invite(ws, peer.member, m.Invite)
     if (m.Remove) return this.remove(m.Remove)
     refuse(ws, 'BadMessage')
   }
@@ -113,7 +116,7 @@ export class Board extends DurableObject<Env> {
         CREATE TABLE board(last INTEGER NOT NULL, characters INTEGER NOT NULL);
         CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE posts(n INTEGER PRIMARY KEY, id TEXT NOT NULL, author TEXT NOT NULL, box TEXT NOT NULL);
-        CREATE TABLE invites(id TEXT PRIMARY KEY, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
+        CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
       `)
       this.sql.exec('INSERT INTO board VALUES(0, 0)')
       this.add(member)
@@ -128,10 +131,13 @@ export class Board extends DurableObject<Env> {
     // The answer may get lost, so the same member can come again.
     const open = this.sql.exec<{ box: string }>("SELECT box FROM invites WHERE id = ? AND until > ? AND member IN ('', ?)", invite, Date.now(), member).toArray()[0]
     if (!open) return refuse(ws, 'UnknownInvite', invite)
-    if (!this.member(member)) {
-      if (this.members().length >= LIMITS.members) return refuse(ws, 'TooMany')
+    const isNew = !this.member(member)
+    if (isNew && this.members().length >= LIMITS.members) return refuse(ws, 'TooMany')
+    // From now on it is only for this member, also if they are on the board already. They need no other one.
+    this.sql.exec('DELETE FROM invites WHERE member = ? AND id <> ?', member, invite)
+    this.sql.exec('UPDATE invites SET member = ? WHERE id = ?', member, invite)
+    if (isNew) {
       this.add(member)
-      this.sql.exec('UPDATE invites SET member = ? WHERE id = ?', member, invite)
       this.tellMembers()
     }
     tell(ws, { Joined: { box: open.box } })
@@ -161,10 +167,10 @@ export class Board extends DurableObject<Env> {
     this.feed(ws)
   }
 
-  private async invite(ws: WebSocket, { id, box }: NonNullable<ToServer['Invite']>) {
+  private async invite(ws: WebSocket, issuer: string, { id, box }: NonNullable<ToServer['Invite']>) {
     if (!isId(id) || !isText(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
     if (this.sql.exec<{ c: number }>("SELECT count(*) AS c FROM invites WHERE member = ''").one().c >= LIMITS.invites) return refuse(ws, 'TooMany', id)
-    this.sql.exec('INSERT INTO invites(id, until, box) VALUES(?, ?, ?) ON CONFLICT DO NOTHING', id, Date.now() + LIMITS.invited, box)
+    this.sql.exec('INSERT INTO invites(id, issuer, until, box) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING', id, issuer, Date.now() + LIMITS.invited, box)
     tell(ws, { Invited: { id } })
     await this.schedule()
   }
@@ -172,8 +178,8 @@ export class Board extends DurableObject<Env> {
   private remove({ member }: NonNullable<ToServer['Remove']>) {
     if (!isId(member)) return
     this.sql.exec('DELETE FROM members WHERE id = ?', member)
-    // The invitation that brought them does not bring them back.
-    this.sql.exec('DELETE FROM invites WHERE member = ?', member)
+    // The invitation that brought them does not bring them back, and neither does one that they have made.
+    this.sql.exec("DELETE FROM invites WHERE member = ?1 OR (issuer = ?1 AND member = '')", member)
     for (const ws of this.socketsOf(member)) ws.close(4003, 'not a member any more')
     if (!this.members().length) return this.end()
     this.tellMembers()
@@ -200,7 +206,7 @@ export class Board extends DurableObject<Env> {
     const n = last + 1
     this.sql.exec('INSERT INTO posts VALUES(?, ?, ?, ?)', n, id, peer.member, box)
     this.sql.exec('UPDATE members SET last_id = ?, last_n = ? WHERE id = ?', id, n, peer.member)
-    this.sql.exec('UPDATE board SET last = ?, characters = ?', n, this.prune(characters + box.length))
+    this.sql.exec('UPDATE board SET last = ?, characters = ?', n, this.prune(characters + box.length + LIMITS.row))
     tell(ws, { Accepted: { id, n } })
     // Its author needs it back only after something that is still on its way there.
     if (peer.acked === n - 1) ws.serializeAttachment({ ...peer, sent: n, acked: n } satisfies Peer)
@@ -209,11 +215,14 @@ export class Board extends DurableObject<Env> {
 
   /** Keep the board within its limit. The members have what goes, unless they were away for very long. */
   private prune(characters: number): number {
-    if (characters <= LIMITS.characters) return characters
-    // Many at once, so that this happens rarely. The latest one always stays.
-    const gone = this.sql.exec<{ size: number }>(`DELETE FROM posts
-      WHERE n < coalesce((SELECT n FROM posts ORDER BY n LIMIT 1 OFFSET 1000), (SELECT max(n) FROM posts)) RETURNING length(box) AS size`)
-    return gone.toArray().reduce((left, { size }) => left - size, characters)
+    while (characters > LIMITS.characters) {
+      // Many at once, so that this happens rarely. The latest one always stays.
+      const gone = this.sql.exec<{ size: number }>(`DELETE FROM posts
+        WHERE n < coalesce((SELECT n FROM posts ORDER BY n LIMIT 1 OFFSET 1000), (SELECT max(n) FROM posts)) RETURNING length(box) AS size`).toArray()
+      if (!gone.length) break
+      characters = gone.reduce((left, { size }) => left - size - LIMITS.row, characters)
+    }
+    return characters
   }
 
   private ack(ws: WebSocket, peer: Peer, { n }: NonNullable<ToServer['Ack']>) {

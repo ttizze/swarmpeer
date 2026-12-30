@@ -57,11 +57,12 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
         .Run { background: true } => run_in_background(p, own_path)?
         .Run { .. } => {
             // The one before may need a moment to end.
-            let lock = std.sys.Fs.lock_path_within(p.file("service"), std.time.seconds(3)) catch {
+            let lock = std.sys.Fs.lock_path_within(p.file(LOCK), std.time.seconds(3)) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => fail Denied { why: "the swarmpeer service runs already" }
                 std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${p.home}: ${kind.message()}" }
             }
             defer std.sys.Fs.Lock.release(move lock)
+            remove_file(p.file(CONTROL))?
             let database = p.file("boards.db")
             try {
                 provide { sql.sqlite.Open(database, .{}) } { serve(move p, own_path)? }

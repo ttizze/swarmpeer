@@ -27,6 +27,11 @@ pub fn Control.page(c: Control) -> str { "http://127.0.0.1:${c.port}/#${c.view}"
 
 pub struct Profile { home: str }
 
+/// Only the service holds this lock, as long as it runs.
+const LOCK: str = "service"
+/// Has a `Control`.
+const CONTROL: str = "service.json"
+
 /// Chooses another folder than the usual one.
 const HOME: str = "SWARMPEER_HOME"
 
@@ -35,9 +40,12 @@ pub fn Profile.open() -> Profile needs { std.sys.Env, std.sys.Fs } fails { Denie
     if !(std.sys.Fs.exists(home) ?? false) {
         try {
             std.sys.Fs.make_dir_all(std.path.parent(home) ?? "/")?
-            std.sys.Fs.create_dir_mode(home, 448)?
+            std.sys.Fs.create_dir_mode(home, 0o700)?
         } catch { e => fail Denied { why: "cannot create $home: $e" } }
     }
+    // The keys and posts of all boards are in there.
+    let is_open = (try std.sys.Fs.stat(home)) is .Ok(folder) && folder.mode & 0o077 != 0
+    if is_open && !(std.os.target() is .Windows) { fail Denied { why: "other users of this computer can get into $home. Change that with: chmod 700 \"$home\"" } }
     Profile { home }
 }
 
@@ -63,8 +71,15 @@ pub fn Profile.settings(p: Profile) -> Settings needs { std.sys.Fs } fails { Den
     std.json.decode<Settings>(text) catch { _ => fail Denied { why: "${p.file("settings.json")} is damaged" } }
 }
 
+/// Without the service, some other program may listen at its last port, and must not hear anything.
 pub fn Profile.control(p: Profile) -> Control needs { std.sys.Fs } fails { Denied } {
-    let .Some(text) = read_file(p.file("service.json"))? else { fail Denied { why: "the swarmpeer service is not running. Start it with: swarmpeer install" } }
+    let runs = match move (try std.sys.Fs.try_lock_path(p.file(LOCK), .Shared)) {
+        .Ok(.Some(lock)) => { std.sys.Fs.Lock.release(move lock); false }
+        .Ok(.None) => true
+        .Err(_) => false
+    }
+    if !runs { fail Denied { why: "the swarmpeer service is not running. Start it with: swarmpeer install" } }
+    let .Some(text) = read_file(p.file(CONTROL))? else { fail Denied { why: "the swarmpeer service is just starting" } }
     std.json.decode<Control>(text) catch { _ => fail Denied { why: "the swarmpeer service is just starting" } }
 }
 
