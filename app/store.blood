@@ -284,9 +284,10 @@ pub fn posts_on_the_way(b: Board, most: u64) -> Vec<Post> needs { sql.Db } fails
     sql"SELECT * FROM posts WHERE board = ${b.id} AND ((n = 0 AND refused = '') OR n > ${b.seen}) AND kind = 'message' ORDER BY place LIMIT $most".query_as<Post>()?
 }
 
-/// The latest messages that a seat has neither written nor been given since it has last read, the oldest first.
+/// The latest messages of others since a seat has last read, the oldest first. Those that it was given are among them, because
+/// its app may keep them back until it finishes what it does.
 pub fn unread_posts(b: Board, s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    let posts = sql"SELECT * FROM posts WHERE board = ${b.id} AND n > ${s.read} AND n <= ${b.seen} AND kind = 'message' AND NOT (member = ${b.member} AND seat = ${s.name}) AND id NOT IN (SELECT post FROM handovers WHERE seat = ${s.id} AND stage <> 'waiting') ORDER BY n DESC LIMIT $most".query_as<Post>()?
+    let posts = sql"SELECT * FROM posts WHERE board = ${b.id} AND n > ${s.read} AND n <= ${b.seen} AND kind = 'message' AND NOT (member = ${b.member} AND seat = ${s.name}) ORDER BY n DESC LIMIT $most".query_as<Post>()?
     posts.reverse()
     posts
 }
@@ -312,6 +313,9 @@ pub fn unanswered(b: Board, s: Seat, in_background: bool) -> Vec<Post> needs { s
     if b.stage != "open" { return [] }
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND (h.stage = 'handing' OR (h.stage IN ('given', 'unsure') AND NOT $in_background)) AND p.wants_reply ORDER BY p.n".query_as<Post>()?
 }
+
+/// Whether a conversation was given a post, or is being given it.
+pub fn was_given(s: Seat, post: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM handovers WHERE seat = ${s.id} AND post = $post AND stage <> 'waiting'".scalar<u64>()? > 0 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO handovers(seat, post, stage) VALUES(${s.id}, $post, $stage) ON CONFLICT(seat, post) DO UPDATE SET stage = excluded.stage".exec()?

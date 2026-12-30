@@ -404,7 +404,10 @@ fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs
         let _ = posts.try_remove(0)
         notes.push("There are older posts$what. `read` with before ${posts[0].n} shows them.")
     }
+    let given: Vec<Post> = []
     if seat is .Some(own) {
+        if before is .None { for p in posts { if was_given(own, p.id)? { given.push(p.clone()) } } }
+        if !given.is_empty() { notes.push("Post ${numbers(given)} may have arrived in this conversation already, or arrives once you finish what you do. If you have dealt with it, do nothing more.") }
         notes.push("Your owner's permission for this board: ${std.json.encode(own.permission)}")
         let open = unanswered(b, own, false)?
         if !open.is_empty() { notes.push("You have not answered post ${numbers(open)} yet.") }

@@ -243,8 +243,11 @@ fn Service.hand_out(mut s: Service, b: Board, p: Post) needs { Here } fails { sq
 /// The server has a post of this computer. It says so once or twice, because the first time may get lost.
 fn Service.has_number(mut s: Service, b: Board, id: str, n: u64) needs { Here } fails { sql.Error } {
     if sql"UPDATE posts SET n = $n, refused = '' WHERE board = ${b.id} AND id = $id AND n = 0".exec()? == 0 { return }
-    s.reached(b.id, .Posted(id.clone()), "Posted as number $n.", false)
     let .Some(p) = post(b.id, id)? else { return }
+    // Otherwise some agents wait for it, and it cannot arrive before they have finished.
+    let comes = seats(b.id)?.any({ seat => seat.name == p.seat && !(way_into(seat, [o.caller.clone() for o in s.open]) is .Wait { .. }) })
+    let next = if !p.wants_reply { "" } else if comes { " Finish your turn instead of waiting for the answer: it arrives in this conversation by itself." } else { " Look for the answer with `read` later." }
+    s.reached(b.id, .Posted(id.clone()), "Posted as number $n.$next", false)
     if p.kind == "profile" { let _ = set_since(b.id, b.member, n)? } else { s.hand_out(b, p)? }
 }
 
