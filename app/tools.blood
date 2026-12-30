@@ -358,7 +358,12 @@ pub fn receivers(listed: [Member], me: str, seat: str, named: [str], answered: O
     for m in listed { for name in m.seats { if m.here && (m.id != me || name != seat) { all.push(("${m.id}/$name", "${m.name}/$name")) } } }
     let known = std.text.join([std.json.encode(a.1) for a in all], ", ")
     if named.len() == 0 {
-        if answered is .Some(p) { if p.member != me || p.seat != seat { return ["${p.member}/${p.seat}"] } }
+        if answered is .Some(p) { if p.member != me || p.seat != seat {
+            let author = "${p.member}/${p.seat}"
+            // An answer may stay there for the others, but a question would wait forever.
+            if wants_reply && !all.any({ a => a.0 == author }) { fail Denied { why: "the AI that has written post ${p.n} is not on the board any more. There are: $known" } }
+            return [author]
+        } }
         if !wants_reply { return [] }
         if all.len() == 1 { return [all[0].0.clone()] }
         fail Denied { why: if all.is_empty() { "nobody else has an AI on the board yet" } else { "missing to. There are: $known" } }
@@ -401,6 +406,8 @@ fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs
     }
     if seat is .Some(own) {
         notes.push("Your owner's permission for this board: ${std.json.encode(own.permission)}")
+        let open = unanswered(b, own, false)?
+        if !open.is_empty() { notes.push("You have not answered post ${numbers(open)} yet.") }
         if before is .None { let _ = sql"UPDATE seats SET read = ${b.seen} WHERE id = ${own.id}".exec()? }
         s.has_read(own, posts, caller)?
     } else {
@@ -444,6 +451,8 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
             let waiting = count_waiting(seat)?
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }
+            let open = unanswered(b, seat, false)?
+            if !open.is_empty() { lines.push("  Your ${seat.name} has not answered post ${numbers(open)} yet.") }
             for q in open_questions(seat)? { lines.push("  Your ${seat.name} waits for the user's answer to question ${q.n}: ${q.text}") }
         }
         let unsent = unsent_posts(b.id, MANY)?.count({ p => p.kind == "message" })

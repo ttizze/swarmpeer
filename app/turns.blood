@@ -247,7 +247,7 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs {
 /// somebody still waits for an answer.
 fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool) -> bool needs { Here } fails { sql.Error } {
     let .Some(b) = board(t.seat.board)? else { return false }
-    let open = unanswered(b, t.seat)?
+    let open = unanswered(b, t.seat, true)?
     s.finished(t.seat)?
     // From now on the seat belongs to the conversation that the agent has begun. But the old one may have sat down again in
     // another way.
@@ -305,7 +305,7 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
 /// An agent in the background could not go on, or not even take the text.
 fn Service.broke_off(mut s: Service, t: Turn, why: str, has_begun: bool) needs { Here } fails { sql.Error } {
     let .Some(b) = board(t.seat.board)? else { return }
-    let open = unanswered(b, t.seat)?
+    let open = unanswered(b, t.seat, true)?
     // If it has answered everything, it has done its work, whatever has gone wrong after that. And it is reminded only once.
     if t.reminded || (has_begun && open.is_empty() && t.posts.any({ p => p.wants_reply })) {
         s.finished(t.seat)?

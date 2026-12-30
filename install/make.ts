@@ -9,7 +9,7 @@ export function makeInstallers(folder: string, address: string) {
       what === 'address' ? address : createHash('sha256').update(readFileSync(`${folder}/${what}`)).digest('hex'))
     writeFileSync(`${folder}/${name}`, text)
   }
-  for (const name of ['board-light.png', 'board-dark.png']) copyFileSync(new URL(`../docs/${name}`, import.meta.url), `${folder}/${name}`)
+  copyFileSync(new URL('../docs/board-dark.png', import.meta.url), `${folder}/board-dark.png`)
 }
 
 if (import.meta.main) makeInstallers(process.argv[2]!, process.argv[3]!)

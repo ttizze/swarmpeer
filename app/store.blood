@@ -306,10 +306,11 @@ pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
-/// What an agent in the background still has to answer. Once a board is over, nobody waits for that.
-pub fn unanswered(b: Board, s: Seat) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+/// What a conversation has and still has to answer, or only what an agent in the background works on. Once a board is over,
+/// nobody waits for that.
+pub fn unanswered(b: Board, s: Seat, in_background: bool) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     if b.stage != "open" { return [] }
-    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'handing' AND p.wants_reply ORDER BY p.n".query_as<Post>()?
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND (h.stage = 'handing' OR (h.stage IN ('given', 'unsure') AND NOT $in_background)) AND p.wants_reply ORDER BY p.n".query_as<Post>()?
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
@@ -319,8 +320,12 @@ pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql
 /// Now it is known whether the conversation of a seat is open. If so, it goes on with what it has. If not, it has to get again
 /// what it has not answered.
 pub fn settle(s: Seat, is_open: bool) needs { sql.Db } fails { sql.Error } {
-    let stage = if is_open { "given" } else { "waiting" }
-    let _ = sql"UPDATE handovers SET stage = CASE WHEN post IN (SELECT id FROM posts WHERE board = ${s.board} AND wants_reply) THEN $stage ELSE 'handed' END WHERE seat = ${s.id} AND (stage = 'unsure' OR (stage = 'given' AND NOT $is_open))".exec()?
+    if is_open { let _ = move_handovers(s, "unsure", "given")?; return }
+    let _ = sql"UPDATE handovers SET stage = CASE WHEN post IN (SELECT id FROM posts WHERE board = ${s.board} AND wants_reply) THEN 'waiting' ELSE 'handed' END WHERE seat = ${s.id} AND stage IN ('given', 'unsure')".exec()?
+}
+/// Nobody here works for somebody who is not on the board any more. What they have asked is like a post for others then.
+pub fn drop_requests(board: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM handovers WHERE stage <> 'handed' AND EXISTS (SELECT 1 FROM posts p JOIN members m ON m.board = p.board AND m.id = p.member WHERE p.board = $board AND p.id = handovers.post AND p.wants_reply AND NOT m.here)".exec()?
 }
 pub fn is_unsure(s: Seat) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM handovers WHERE seat = ${s.id} AND stage = 'unsure'".scalar<u64>()? > 0 }
 

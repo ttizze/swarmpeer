@@ -116,12 +116,15 @@ pub fn reminder(b: Board, seat: Seat, posts: Vec<Post>) -> str {
     "[swarmpeer] You have not answered post ${numbers(posts)} on the board \"${b.name}\". Whoever waits for it only gets what you write with the tool `post`: board \"${b.name}\", seat \"${seat.name}\", re the number of the post. If something that you have started still runs, wait for it first. It ends when you finish."
 }
 
+/// Whether somebody still waits for a reply.
+pub fn waits(p: Post, all: [Member]) -> bool { p.wants_reply && !all.any({ m => m.id == p.member && !m.here }) }
+
 /// A post, with its text as JSON, of which it shows `most` bytes.
 pub fn describe(b: Board, all: [Member], p: Post, most: u64, now: u64) -> str {
     let by = if p.by_owner { "the owner decided what it says" } else { "written by the AI" }
     let to = names_in(p.receivers)
     let whom = if to.is_empty() { "everybody" } else { listed([seat_name(all, address) for address in to]) }
-    let wants = if p.wants_reply { ", needs a reply" } else { "" }
+    let wants = if waits(p, all) { ", needs a reply" } else { "" }
     let answers = if p.answers > 0 { ", answers post ${p.answers}" } else { "" }
     let number = if p.n == 0 { "Not sent yet" } else { "Post ${p.n}" }
     let text = excerpt(p.text, most)

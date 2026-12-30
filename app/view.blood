@@ -50,17 +50,17 @@ fn Service.view(s: Service, id: str, after: u64, before: u64) -> str needs { sql
 }
 
 priv fn Service.show_board(s: Service, b: Board) -> ShownBoard needs { sql.Db } fails { sql.Error } {
-    let questions: Vec<str> = []
-    for seat in seats(b.id)? { for q in open_questions(seat)? { questions.push("${seat.name}: ${q.text}") } }
-    ShownBoard {
-        id: b.id.clone(), name: b.name.clone(), state: s.state_of(b), questions,
-        people: [ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() } for m in people(b)? if m.here],
-    }
+    let shown = ShownBoard { id: b.id.clone(), name: b.name.clone(), state: s.state_of(b), people: [], questions: [] }
+    // Nobody can answer there any more, and this computer does not hear who is there.
+    if b.stage == "over" { return shown }
+    for seat in seats(b.id)? { for q in open_questions(seat)? { shown.questions.push("${seat.name}: ${q.text}") } }
+    for m in people(b)? { if m.here { shown.people.push(ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() }) } }
+    shown
 }
 
 priv fn show_posts(b: Board, all: [Member], posts: Vec<Post>) -> Vec<ShownPost> {
     [ShownPost {
         n: p.n, from: seat_name(all, "${p.member}/${p.seat}"), me: p.member == b.member, to: [seat_name(all, address) for address in names_in(p.receivers)],
-        re: p.answers, text: p.text.clone(), wants_reply: p.wants_reply, by_owner: p.by_owner, at: p.at,
+        re: p.answers, text: p.text.clone(), wants_reply: waits(p, all), by_owner: p.by_owner, at: p.at,
     } for p in posts]
 }

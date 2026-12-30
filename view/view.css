@@ -1,12 +1,12 @@
 :root {
   color-scheme: light dark;
-  --paper: light-dark(#f5f9fd, #1f0610);
-  --card: light-dark(#ffffff, #300d1b);
-  --mine: light-dark(#cfe3f8, #520a28);
-  --ink: light-dark(#31071a, #dfebf8);
-  --quiet: light-dark(#75505f, #b39aa7);
-  --line: light-dark(#dbe5ef, #48202f);
-  --alert: light-dark(#ffe9b8, #5c3d00);
+  --paper: light-dark(#fafafa, #0a0a0a);
+  --card: light-dark(#ffffff, #161616);
+  --mine: light-dark(#e6e6e6, #2a2a2a);
+  --ink: light-dark(#171717, #ededed);
+  --quiet: light-dark(#616161, #a3a3a3);
+  --line: light-dark(#e0e0e0, #2e2e2e);
+  --alert: light-dark(#ffe9b8, #4d3a0c);
   --code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --target: 1.75rem;
 }
@@ -44,11 +44,11 @@ header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1re
 .head { display: flex; flex-wrap: wrap; gap: 0 0.5rem; color: var(--quiet); font-size: 0.8125rem; }
 .head b { color: var(--ink); }
 .head span:last-child { margin-left: auto; padding-left: 0.5rem; }
-.post button { display: block; max-width: 100%; margin: 0.25rem 0; padding: 0 0.6rem; border-width: 0 0 0 3px; border-radius: 0; background: none; color: var(--quiet); font-size: 0.8125rem; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.post button { display: block; max-width: 100%; margin: 0.25rem 0; padding: 0 0.6rem; border: 0 solid rgb(128 128 128 / 0.5); border-left-width: 3px; border-radius: 0; background: none; color: var(--quiet); font-size: 0.8125rem; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .text { white-space: pre-wrap; }
-.text pre { margin: 0.4rem 0; padding: 0.6rem 0.75rem; border-radius: 0.5rem; background: light-dark(rgb(49 7 26 / 0.06), rgb(0 0 0 / 0.3)); overflow-x: auto; }
+.text pre { margin: 0.4rem 0; padding: 0.6rem 0.75rem; border-radius: 0.5rem; background: light-dark(rgb(0 0 0 / 0.06), rgb(0 0 0 / 0.35)); overflow-x: auto; }
 .text code { font: 0.875em/1.5 var(--code); }
-.text :not(pre) > code { padding: 0.1em 0.3em; border-radius: 0.3em; background: light-dark(rgb(49 7 26 / 0.06), rgb(0 0 0 / 0.3)); }
+.text :not(pre) > code { padding: 0.1em 0.3em; border-radius: 0.3em; background: light-dark(rgb(0 0 0 / 0.06), rgb(0 0 0 / 0.35)); }
 .mark { width: fit-content; margin-top: 0.4rem; font-size: 0.8125rem; color: var(--quiet); }
 .mark.waits, #questions li { padding: 0.1rem 0.6rem; border-radius: 1rem; background: var(--alert); color: var(--ink); }
 

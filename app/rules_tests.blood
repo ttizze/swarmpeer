@@ -130,6 +130,8 @@ test "a post goes to whom the agent names, else to the author of what it answers
     let left = [two[0].clone(), Member { here: false, ..three[1].clone() }, three[2].clone()]
     assert receivers(left, "me", "s", none, .None, true)? == ["they/claude"]
     assert (try receivers(left, "me", "s", ["Tanaka/claude"], .None, true)) is .Err(_)
+    assert (try receivers(left, "me", "s", none, .Some(message("you", "claude", true)), true)) is .Err(_)
+    assert receivers(left, "me", "s", none, .Some(message("you", "claude", true)), false)? == ["you/claude"]
     // Another conversation of the same person can have it.
     assert receivers([member("me", "Sato", ["s", "codex"])], "me", "s", none, .None, true)? == ["me/codex"]
     // These would be guesses.

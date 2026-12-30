@@ -109,6 +109,8 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
         // Only an invitation brings the key of a board, and it never changes after that.
         .Joined { .. } | .Refused { .. } => s.log("${b.id}: the server says something that does not belong here")
     }
+    // This computer may hear of somebody's posts only after they are gone.
+    drop_requests(b.id)?
 }
 
 fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) needs { Here } fails { sql.Error } {
