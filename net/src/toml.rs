@@ -3,6 +3,14 @@
 use serde_json::Value;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
+/// The text at a path, as JSON, or `null` if there is something else or nothing.
+pub fn read(doc: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    let doc: DocumentMut = str::from_utf8(doc).ok()?.parse().ok()?;
+    let path: Vec<String> = serde_json::from_slice(path).ok()?;
+    let there = path.iter().try_fold(doc.as_item(), |at, name| at.get(name)).and_then(Item::as_str);
+    serde_json::to_vec(&there).ok()
+}
+
 /// Put something at a path, or take away what is there. The path is a JSON list of names. What to put there is
 /// JSON too, or empty. There is no result if the document is no TOML, or has no table where the path needs one.
 pub fn edit(doc: &[u8], path: &[u8], new: &[u8]) -> Option<Vec<u8>> {
@@ -62,6 +70,8 @@ mod tests {
         let after = changed(before, NEW);
         assert!(after.contains("\n[servers.ours]\ncommand = '/a \"b\"'\nargs = [\"x\"]\n\n[servers.ours.tools.read]\nmode = \"ok\"\n"), "{after}");
         assert_eq!(changed(&after, NEW), after, "again changes nothing");
+        assert_eq!(read(after.as_bytes(), br#"["servers", "ours", "command"]"#).unwrap(), br#""/a \"b\"""#);
+        assert_eq!(read(before.as_bytes(), br#"["servers", "ours", "command"]"#).unwrap(), b"null");
         assert_eq!(changed(&after, ""), before);
         assert_eq!(changed(before, ""), before);
     }

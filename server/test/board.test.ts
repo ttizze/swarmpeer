@@ -39,12 +39,12 @@ async function founded(env = {}) {
 async function joined(server: Server, host: Person, line: Line, name: string) {
   const guest = new Person(name)
   const invite = randomId()
-  line.toServer.push({ Invite: { id: invite, box: `for ${name}` } })
+  line.toServer.push({ Invite: { id: invite, box: `for-${name}` } })
   await settle(server, [[host, line]])
   assert.deepEqual(last(host.heard), { Invited: { id: invite } })
   guest.joins(invite)
   const own = await connected(server, guest)
-  assert.deepEqual(guest.heard[0], { Joined: { box: `for ${name}` } })
+  assert.deepEqual(guest.heard[0], { Joined: { box: `for-${name}` } })
   return { guest, line: own, invite }
 }
 
@@ -105,7 +105,7 @@ test('an invitation is for the first who comes, also if the answer gets lost', a
     return person.heard[0]
   }
   assert.deepEqual(await attempt(eve), { Refused: { why: 'UnknownInvite', id: invite } })
-  assert.deepEqual(await attempt(bob), { Joined: { box: 'for bob' } })
+  assert.deepEqual(await attempt(bob), { Joined: { box: 'for-bob' } })
   const unused = randomId()
   line.toServer.push({ Invite: { id: unused, box: '' } })
   await settle(server, [[alice, line]])
@@ -176,7 +176,7 @@ test('a board that is full loses its oldest posts, and one that nobody uses ends
   const { server, alice, line } = await founded()
   const before = limits.characters
   t.after(() => { limits.characters = before })
-  limits.characters = 3 * ('box '.length + 32 + limits.row)
+  limits.characters = 3 * ('box-'.length + 32 + limits.row)
   for (let i = 0; i < 4; i++) await write(server, alice, line)
   const { guest: bob } = await joined(server, alice, line, 'bob')
   assert.deepEqual(bob.known.map((p) => p.n), [4])
@@ -190,8 +190,10 @@ test('a board that is full loses its oldest posts, and one that nobody uses ends
   await say('x'.repeat(limits.box))
   assert.ok(server.characters() <= limits.characters)
   assert.equal(server.characters(), server.db.prepare(`SELECT sum(length(box) + ${limits.row}) AS c FROM posts`).get()!.c)
-  await say('x'.repeat(limits.box + 1))
-  assert.equal((last(alice.heard) as { Refused: { why: string } }).Refused.why, 'BadMessage')
+  for (const box of ['x'.repeat(limits.box + 1), 'a b', '𠮷']) {
+    await say(box)
+    assert.equal((last(alice.heard) as { Refused: { why: string } }).Refused.why, 'BadMessage')
+  }
   for (const own of [...server.lines]) server.cut(own)
   await server.pass(181 * DAY)
   await connected(server, alice)

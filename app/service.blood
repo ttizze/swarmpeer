@@ -92,6 +92,8 @@ pub struct Service {
     priv ends: bool = false
 }
 
+/// Systems take the ports for connections to others from 32768 on, so one before that is rarely taken.
+priv const FIRST_PORT: u64 = 20000
 /// In milliseconds. For how long a tool waits for a server.
 priv const PATIENCE: u64 = 8000
 priv const MINUTE: u64 = 60000
@@ -113,12 +115,16 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     // A receipt promises that a post is saved, so it has to survive a loss of power.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.exec_script(SCHEMA)?
-    for b in boards()? { for seat in seats(b.id)? { set_tried(seat)? } }
+    // Nobody knows how far the service got before.
+    for b in boards()? { for seat in seats(b.id)? { end_handing(seat, "waiting")? } }
     let net = NetSys.start()
-    // The tokens are new each time, because another program may have the old port by now.
-    let control = Control { port: if net == 0 { 0 } else { NetSys.listen(net) }, token: random_id(), view: random_id() }
-    if control.port == 0 { fail Denied { why: "this system does not allow connections" } }
+    if net == 0 { fail Denied { why: "this system has no more threads" } }
+    let own = open_page_at(net)?
+    // What allows more than to look is new each time.
+    let control = Control { port: own.port, token: random_id(), view: own.view.clone() }
     profile.save(CONTROL, std.json.encode(control))?
+    let lock = std.sys.Fs.lock_path_within(profile.file(CONTROL), std.time.seconds(3)) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${profile.home}: ${kind.message()}" } }
+    defer std.sys.Fs.Lock.release(move lock)
     let s = Service { net, control, own_path: own_path.clone(), started: moment(), profile: move profile }
     s.profile.begin_log()
     s.log("swarmpeer $VERSION runs")
@@ -138,6 +144,21 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
         }
         event = next_event(net, s.patience())
     }
+}
+
+/// The page keeps its address, so that it can be a bookmark. But if another program has the port by now, it may have
+/// heard the rest of the address too, and all of it is new.
+priv fn open_page_at(net: u64) -> Page needs { NetSys, sql.Db, std.sys.Random } fails { Denied, sql.Error } {
+    if page()? is .Some(old) && NetSys.listen(net, old.port) == 1 { return old.clone() }
+    for _ in 0..50 {
+        let chance = random(2)
+        let port = FIRST_PORT + (chance[0].to_u64() * 256 + chance[1].to_u64()) % 12000
+        if NetSys.listen(net, port) == 0 { continue }
+        let own = Page { port, view: random_id() }
+        set_page(own)?
+        return own
+    }
+    fail Denied { why: "this system does not allow connections" }
 }
 
 priv fn Effect.perform(e: Effect, net: u64) needs { NetSys } {

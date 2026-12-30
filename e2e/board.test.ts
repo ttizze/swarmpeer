@@ -19,7 +19,7 @@ test('a question reaches the open conversation, and its answer comes back', asyn
   t.after(() => world.end())
   assert.match(await b.use('post', { text: 'いつ公開？\n"引用"' }), /^Posted as number \d+/)
   const question = await a.arrival(1)
-  assert.match(question, /New on the board "API"\. Its members are Sato, Tanaka\. You are Sato\/claude\./)
+  assert.match(question, /New on the board "API"\. Its members are "Sato", "Tanaka"\. You are "Sato\/claude"\./)
   assert.ok(question.includes('permission for this board: "what Sato allows"'))
   // What others write stays one JSON string, so that it cannot look like something else.
   assert.ok(question.includes('text: "いつ公開？\\n\\"引用\\""'))
@@ -65,20 +65,26 @@ test('whoever joins is there at once and reads everything, and everybody can inv
   assert.equal(c.got.length, 0)
   assert.match((await c.try('post', { text: 'x' })).text, /missing to\. There are: Sato\/claude, Tanaka\/claude/)
   await c.use('post', { text: 'for one', to: ['Tanaka'] })
-  assert.match(await b.arrival(1), /from Ito\/claude to Tanaka\/claude[^]*for one/)
+  assert.match(await b.arrival(1), /from "Ito\/claude" to "Tanaka\/claude"[^]*for one/)
   assert.equal(a.got.length, 0)
 
   assert.match((await b.try('remove_member', { name: 'Mori' })).text, /nobody else on the board is called Mori/)
+  await ito.off()
+  await b.use('post', { text: 'for Ito, who is away', to: ['Ito'] })
   assert.match(await b.use('remove_member', { name: 'Ito' }), /^Ito gets nothing any more/)
   assert.ok(!(await b.use('boards')).includes('Ito'))
+  await ito.on()
   await until('Ito is out', async () => (await c.use('boards')).includes('API: over: You are not on this board any more.'))
   await until('Sato hears of it', () => sato.log().includes('Ito is not on the board any more.'))
   await a.use('post', { text: 'without Ito', to: ['Tanaka'] })
-  assert.match(await b.arrival(2), /members are Sato, Tanaka\.[^]*without Ito/)
+  assert.match(await b.arrival(2), /members are "Sato", "Tanaka"\.[^]*without Ito/)
   assert.ok(!(await c.use('read', { board: 'API' })).includes('without Ito'))
+  assert.equal(c.got.length, 0)
   // Nobody has to begin again after a mistake.
   await join(a, ito, c)
-  assert.match(await until('the rest', async () => { const text = await c.use('read'); return text.includes('without Ito') && text }), /text: "before"[^]*text: "without Ito"/)
+  assert.match(await c.arrival(1), /You are "Ito\/claude"[^]*for Ito, who is away/)
+  assert.match(await until('the rest', async () => { const text = await c.use('read'); return text.includes('without Ito') && text }), /text: "without Ito"/)
+  await until('it is news that he is back', () => sato.log().includes('Ito is on the board again.'))
 
   // Leaving always works. The server hears of it as soon as it can, also from a service that has begun again.
   await world.stopServer()
@@ -91,22 +97,30 @@ test('whoever joins is there at once and reads everything, and everybody can inv
 })
 
 test('another conversation does not get the work of the one before', async (t) => {
-  const { world, sato, tanaka, a, b } = await two()
+  const { world, sato, a, b } = await two()
   t.after(() => world.end())
+  await a.use('post', { text: 'a question of the old one' })
+  const question = Number(/re (\d+)/.exec(await b.arrival(1))![1])
   await a.use('set_permission', { turns_per_day: 0 })
-  await b.use('post', { text: 'for the old one' })
+  await b.use('post', { text: 'work that has arrived' })
   await until('it waits', async () => (await a.use('boards')).includes('1 posts wait for your claude'))
+  await sato.off()
+  await b.use('post', { text: 'work that has not' })
   await b.use('remove_member', { name: 'Sato' })
+  await sato.on()
   await until('Sato is out', async () => (await a.use('boards')).includes('over:'))
-  await a.close()
   const c = await Conversation.open(sato, 'c')
   await join(b, sato, c)
-  await b.use('post', { text: 'for the new one' })
-  assert.match(await c.arrival(1), /for the new one/)
-  assert.ok(!c.got.join().includes('for the old one'))
-  // It can still read what was asked.
-  assert.match(await c.use('read'), /for the old one/)
-  assert.ok(tanaka.log().includes('Sato is not on the board any more.'))
+  await b.use('post', { text: 'an answer for the old one', re: question })
+  await b.use('post', { text: 'for the new one', to: ['Sato/claude2'] })
+  assert.match(await c.arrival(1), /You are "Sato\/claude2"[^]*for the new one/)
+  assert.ok(!/old one|work that/.test(c.got.join()))
+  assert.match(await c.use('read'), /work that has arrived[^]*work that has not[^]*an answer for the old one/, 'it can still look')
+  // The one before can come back, under its own name.
+  await a.use('sit', { permission: 'x' })
+  await a.use('set_permission', { turns_per_day: 9 })
+  await b.use('post', { text: 'for the old one again', to: ['Sato/claude'] })
+  assert.match(await a.arrival(1), /You are "Sato\/claude"[^]*for the old one again/)
 })
 
 test('any text of 64 KB arrives', async (t) => {
@@ -118,10 +132,14 @@ test('any text of 64 KB arrives', async (t) => {
   assert.match((await b.try('post', { text: 'x'.repeat(65_537), needs_reply: false })).text, /at most 65536 bytes/)
 })
 
-test('without the service, nobody else hears anything at its port, and others stay out of its folder', async (t) => {
+test('the page keeps its address, and without the service nobody else hears anything there', async (t) => {
   const { world, sato, a } = await two()
   t.after(() => world.end())
-  const { port } = sato
+  const address = () => /http:\S+/.exec(sato.run('status').text)![0]
+  const [before, { port }] = [address(), sato]
+  await sato.off()
+  await sato.on()
+  assert.equal(address(), before, 'a bookmark still works')
   await sato.off()
   // Another program has the port now. The open conversation looks for the service every two seconds.
   const heard: string[] = []
@@ -131,6 +149,16 @@ test('without the service, nobody else hears anything at its port, and others st
   assert.match((await a.try('boards')).text, /service is not running/)
   await new Promise((r) => setTimeout(r, 2500))
   assert.deepEqual(heard, [])
+  // A browser may have told that program the address, so the old one does not show anything any more.
+  await sato.on()
+  assert.deepEqual(heard, [], 'also while it starts')
+  assert.notEqual(sato.port, port)
+  assert.deepEqual(await sato.call(before.split('#')[1]!, { View: { board: '', after: 0, before: 0 } }), { text: 'not allowed', failed: true })
+  const after = address()
+  await sato.off()
+  await sato.on()
+  assert.equal(address(), after)
+  await sato.off()
   chmodSync(`${sato.home}/data`, 0o755)
   assert.match(sato.run('run').text, /other users of this computer can get into/)
 })

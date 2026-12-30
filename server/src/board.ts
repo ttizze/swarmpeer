@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
-import { type FromServer, type Post, type Refusal, type ToServer, isCount, isId, isText } from './wire.ts'
+import { type FromServer, type Post, type Refusal, type ToServer, isBox, isCount, isId, isText } from './wire.ts'
 
 export type Env = {
   BOARD: DurableObjectNamespace<Board>
@@ -168,7 +168,7 @@ export class Board extends DurableObject<Env> {
   }
 
   private async invite(ws: WebSocket, issuer: string, { id, box }: NonNullable<ToServer['Invite']>) {
-    if (!isId(id) || !isText(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
+    if (!isId(id) || !isBox(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
     if (this.sql.exec<{ c: number }>("SELECT count(*) AS c FROM invites WHERE member = ''").one().c >= LIMITS.invites) return refuse(ws, 'TooMany', id)
     this.sql.exec('INSERT INTO invites(id, issuer, until, box) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING', id, issuer, Date.now() + LIMITS.invited, box)
     tell(ws, { Invited: { id } })
@@ -199,7 +199,7 @@ export class Board extends DurableObject<Env> {
   // Posts.
 
   private post(ws: WebSocket, peer: Peer, member: Member, { id, box }: NonNullable<ToServer['Post']>) {
-    if (!isId(id) || !isText(box, LIMITS.box)) return refuse(ws, 'BadMessage', isId(id) ? id : '')
+    if (!isId(id) || !isBox(box, LIMITS.box)) return refuse(ws, 'BadMessage', isId(id) ? id : '')
     // A computer sends one post after the other, so only its last one can come again.
     if (member.last_id === id) return tell(ws, { Accepted: { id, n: member.last_n } })
     const { last, characters } = this.sql.exec<Stored>('SELECT * FROM board').one()

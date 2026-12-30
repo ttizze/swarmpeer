@@ -161,8 +161,7 @@ async function look() {
     if (follows) log.scrollTop = log.scrollHeight
     else if (news.posts.length) $('newer').hidden = false
   } else {
-    // Each start of the service has an address of its own.
-    say('Nothing answers here any more. Ask your AI to show you the board again, or run: swarmpeer open')
+    say('swarmpeer does not answer at the moment. If it stays like this, ask your AI to show you the board, or run: swarmpeer open')
     known = ''
   }
   const more = last > 0 && news?.posts.length

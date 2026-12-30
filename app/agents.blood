@@ -244,9 +244,11 @@ priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u6
 /// Asks T3 about the thread, because a text for one that waits for an answer would be taken for that answer.
 pub fn look_at_thread(t3: str, seat: Seat) -> Program { program_for(seat, [t3.clone(), "thread", "show", seat.session.clone(), "--json", "--messages", "1"], .Some(""), 60) }
 
-pub fn thread_waits(shown: str) -> bool {
-    let v = std.json.Value.parse(shown) catch { _ => return false }
-    if value_at(v, ["thread", "pendingRequestCount"]) is .Some(count) { (count.as_u64() ?? 0) > 0 } else { false }
+/// How many answers the thread waits for, or nothing if that is not in there.
+pub fn pending_requests(shown: str) -> Option<u64> {
+    let v = std.json.Value.parse(shown) catch { _ => return .None }
+    let count = value_at(v, ["thread", "pendingRequestCount"]) ?? return .None
+    count.as_u64()
 }
 
 pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }

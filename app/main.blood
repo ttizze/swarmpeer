@@ -57,12 +57,11 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
         .Run { background: true } => run_in_background(p, own_path)?
         .Run { .. } => {
             // The one before may need a moment to end.
-            let lock = std.sys.Fs.lock_path_within(p.file(LOCK), std.time.seconds(3)) catch {
+            let lock = std.sys.Fs.lock_path_within(p.file("service"), std.time.seconds(3)) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => fail Denied { why: "the swarmpeer service runs already" }
                 std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${p.home}: ${kind.message()}" }
             }
             defer std.sys.Fs.Lock.release(move lock)
-            remove_file(p.file(CONTROL))?
             let database = p.file("boards.db")
             try {
                 provide { sql.sqlite.Open(database, .{}) } { serve(move p, own_path)? }
@@ -88,14 +87,17 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
 }
 
 /// Show the boards in the user's browser. Where there is none, the address has to be enough.
-priv fn open_page(p: Profile) -> u8 needs { NetSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Denied } {
+priv fn open_page(p: Profile) -> u8 needs { NetSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Denied } {
     let _ = ask(p, .Status)?
     let page = p.control()?.page()
-    let _ = try start_apart(match std.os.target() {
-        .MacOs => ["open", page.clone()]
-        .Windows => ["rundll32", "url.dll,FileProtocolHandler", page.clone()]
-        _ => ["xdg-open", page.clone()]
-    }, p.home)
+    let has_screen = !(std.os.target() is .Linux) || std.sys.Env.var_non_empty("DISPLAY") is .Some(_) || std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_)
+    if has_screen {
+        let _ = try start_apart(match std.os.target() {
+            .MacOs => ["open", page.clone()]
+            .Windows => ["rundll32", "url.dll,FileProtocolHandler", page.clone()]
+            _ => ["xdg-open", page.clone()]
+        }, p.home)
+    }
     show(Reply { text: page, failed: false })
 }
 

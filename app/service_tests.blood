@@ -98,3 +98,84 @@ test "a server hears no token but its own" {
         }
     }
 }
+
+test "each number belongs to one post, and only the post that is on its way gets one" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        assert add_post("b", Post { id: POST, n: 0, member: ME, kind: "message", seat: "claude", receivers: "[]", re: "", answers: 0, text: "mine", wants_reply: false, by_owner: false, at: 5, refused: "" })?
+        // Nobody has sent it yet.
+        hears(mut s, .Accepted { id: POST, n: 1 })?
+        assert post("b", POST)? is .Some(p) && p.n == 0
+        hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
+        s.lines[0].sending = POST
+        for n in [1u64, 4] { hears(mut s, .Accepted { id: POST, n })? }
+        assert post("b", POST)? is .Some(p) && p.n == 4
+        // The same number again, numbers that go back, and one that has another owner.
+        for posts in [[handed_out(1, ITO, saying("again"))].to_vec(), [handed_out(3, ITO, saying("later")), handed_out(2, ITO, saying("earlier"))].to_vec(), [handed_out(4, ITO, saying("taken"))].to_vec()] {
+            hears(mut s, .Posts(posts.clone()))?
+            assert stored()?.seen == 1
+        }
+        assert post_numbered("b", 1)? is .Some(p) && p.text == "one"
+        // What this computer has written may come back late.
+        for n in [2u64, 3] { hears(mut s, .Posts([handed_out(n, ITO, saying("$n"))]))? }
+        let _ = sql"UPDATE boards SET seen = 4".exec()?
+        let .Post { box, .. } = seal_post(key(9), "b", ME, POST, saying("mine")) else { return }
+        s.effects.clear()
+        hears(mut s, .Posts([SealedPost { n: 4, id: POST, author: ME, box }, handed_out(5, ITO, saying("five"))]))?
+        assert stored()?.seen == 5 && says(s) == ["{\"Ack\":{\"n\":5}}"]
+    }
+}
+
+priv fn someone(id: str) -> Newcomer { Newcomer { permission: "p", identity: Identity { known: [Conversation { agent: CLAUDE, id: id.clone() }], folder: "/" }, path: "" } }
+
+test "a conversation gets its seat back, and nobody else gets its name" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        assert s.take_seat("b", someone("1"))? == "claude" && s.take_seat("b", someone("2"))? == "claude2"
+        let first = seats("b")?[0].clone()
+        s.dismiss(first)?
+        assert [seat.name.clone() for seat in seats("b")?] == ["claude2"]
+        assert s.take_seat("b", someone("3"))? == "claude3" && s.take_seat("b", someone("1"))? == "claude"
+        assert seats("b")?.any({ seat => seat.id == first.id })
+    }
+}
+
+test "a computer that could not join again still leaves the board that it was on" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(Board { invite: key(7), ..board_that("joining") })?
+        hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
+        assert stored()?.stage == "over" && stored()?.leaves
+        // Without a board that was open, there is nothing to leave.
+        let _ = sql"UPDATE boards SET stage = 'joining', key = ''".exec()?
+        hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
+        assert boards()?.is_empty()
+    }
+}
+
+test "no number makes the service end" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", someone("1"))?
+        let caller = Caller { identity: someone("1").identity, complete: true }
+        for given in ["\"before\":10000000000000000000", "\"post\":9223372036854775808", "\"post\":18446744073709551615"] {
+            s.called(1, std.json.encode(Asking { token: "", call: .Tool { name: "read", given: "{$given}", caller: caller.clone() } }))?
+        }
+        s.called(2, std.json.encode(Asking { token: "", call: .View { board: "b", after: std.u64.MAX, before: 0 } }))?
+        let answers = [reply.clone() for e in s.effects if e is .Answer { reply, .. }]
+        assert answers.len() == 4 && answers.all({ a => a.failed && a.text.contains("too large") })
+    }
+}
+
+test "somebody who comes back is news, and so is who goes" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        hears(mut s, .Members([ME, TANAKA]))?
+        hears(mut s, .Posts([handed_out(1, TANAKA, .Profile { name: "Tanaka", seats: [] })]))?
+        for (members, told) in [([ME].to_vec(), "Tanaka is not on the board any more."), ([ME, TANAKA].to_vec(), "Tanaka is on the board again."), ([ME, TANAKA].to_vec(), "")] {
+            s.effects.clear()
+            hears(mut s, .Members(members.clone()))?
+            let news = std.text.join([std.json.encode(program) for e in s.effects if e is .Run { program, .. }], "")
+            assert (told == "" && news == "") || (told != "" && news.contains(told))
+        }
+    }
+}

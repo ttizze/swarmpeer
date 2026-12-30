@@ -71,7 +71,7 @@ export class Person {
 
   next(): ToServer[] {
     const id = this.outbox[0]
-    return id && this.welcome ? [{ Post: { id, box: `box ${id}` } }] : []
+    return id && this.welcome ? [{ Post: { id, box: `box-${id}` } }] : []
   }
 
   private learn({ n, id }: Pick<Post, 'n' | 'id'>) {

@@ -13,6 +13,14 @@ test "a JSON file keeps everything else, as it was written" {
     assert with_json("{}", ["permissions", "allow"], "")? == "{}\n"
 }
 
+test "an update leaves alone what the user has, and uninstalling only takes away what is ours" {
+    let (ours, other) = ("\"/me/swarmpeer\"", "\"/other/swarmpeer\"")
+    assert has_to_change("", "/me/swarmpeer", true)? && has_to_change("null", "/me/swarmpeer", true)? && has_to_change(other, "/me/swarmpeer", true)?
+    assert !has_to_change(ours, "/me/swarmpeer", true)? && has_to_change(ours, "/me/swarmpeer", false)?
+    assert !has_to_change("", "/me/swarmpeer", false)? && !has_to_change("null", "/me/swarmpeer", false)?
+    assert (try has_to_change(other, "/me/swarmpeer", false)) is .Err(_)
+}
+
 test "a JSON file that has something unexpected is left alone" {
     assert (try with_json("// a comment\n{}", ["a"], "1")) is .Err(_) && (try in_json("[", ["a"])) is .Err(_)
     for doc in ["[1]", "{\"permissions\":[1]}", "{\"permissions\":\"all\"}"] { assert (try with_json(doc, ["permissions", "allow"], "[]")) is .Err(_) }

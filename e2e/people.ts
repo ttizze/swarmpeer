@@ -101,9 +101,10 @@ export class Person {
 
   /** Something that goes on beside the service. */
   start(args: string[], env: Record<string, string>) { this.world.start(program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
-  run(...args: string[]) { return this.runIn({}, ...args) }
-  runIn(env: Record<string, string>, ...args: string[]) {
-    const { status, stdout, stderr } = spawnSync(program, args, { env: { ...this.env, ...env }, encoding: 'utf8', cwd: this.home, timeout: 30_000 })
+  run(...args: string[]) { return this.runProgram(program, ...args) }
+  runProgram(path: string, ...args: string[]) { return this.runIn({}, path, ...args) }
+  private runIn(env: Record<string, string>, path: string, ...args: string[]) {
+    const { status, stdout, stderr } = spawnSync(path, args, { env: { ...this.env, ...env }, encoding: 'utf8', cwd: this.home, timeout: 30_000 })
     return { status, text: (stdout + stderr).trim() }
   }
 
@@ -116,7 +117,7 @@ export class Person {
   got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
 
   /** What an agent finds out about its conversation in its shell. */
-  whoami(env: Record<string, string>) { return this.runIn(env, 'whoami').text }
+  whoami(env: Record<string, string>) { return this.runIn(env, program, 'whoami').text }
 
   /** Where the service takes calls. */
   get port(): number { return JSON.parse(readFileSync(`${this.home}/data/service.json`, 'utf8')).port }

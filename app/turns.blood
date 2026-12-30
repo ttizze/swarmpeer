@@ -37,7 +37,7 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         }
         let _ = sql"UPDATE seats SET day = $day, turns = ${turns + 1} WHERE id = ${seat.id}".exec()?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
-        let text = prompt(b, people(b)?, seat, posts, unread, was_tried(seat)?, wall_time())
+        let text = prompt(b, people(b)?, seat, posts, unread, wall_time())
         for p in posts { set_handover(seat, p.id, "handing")? }
         s.begin_turn(b, seat, text, way)?
     }
@@ -71,14 +71,14 @@ priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
 
 /// The conversation has what it was given.
 fn Service.handed(mut s: Service, seat: Seat) needs { Here } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = 'handed' WHERE seat = ${seat.id} AND stage = 'handing'".exec()?
+    end_handing(seat, "handed")?
     s.rests.retain({ r => r.seat != seat.id })
     s.told.retain({ t => !t.ends_with(seat.id) })
 }
 
 /// The conversation has nothing of it. Try again later. This was no turn.
 fn Service.put_back(mut s: Service, seat: Seat, pause: u64) needs { Here } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = 'waiting' WHERE seat = ${seat.id} AND stage = 'handing'".exec()?
+    end_handing(seat, "waiting")?
     let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()?
     s.pause(seat, moment() + pause, 0)
 }
@@ -96,10 +96,10 @@ fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Erro
     s.rests.retain({ r => r.seat != seat.id })
 }
 
-/// Something went wrong. Try again after a pause. `tried` means that the conversation may have something.
-fn Service.failed(mut s: Service, seat: Seat, why: str, tried: bool) needs { Here } fails { sql.Error } {
+/// Something went wrong. Try again after a pause. If the conversation may have begun to work, this was a turn.
+fn Service.failed(mut s: Service, seat: Seat, why: str, has_begun: bool) needs { Here } fails { sql.Error } {
     let failures = if s.rests.find({ r => r.seat == seat.id }) is .Some(r) { r.failures } else { 0 }
-    if tried { set_tried(seat)? } else { s.put_back(seat, 0)? }
+    if has_begun { end_handing(seat, "waiting")? } else { s.put_back(seat, 0)? }
     s.pause(seat, moment() + std.num.min(FIRST_PAUSE << std.num.min(failures * 2, 20), LONGEST_PAUSE), failures + 1)
     let name = if board(seat.board)? is .Some(b) { b.name } else { "" }
     s.notify_once("failed ${seat.id}", name, "Posts did not reach your ${seat.name}: $why. swarmpeer goes on trying.")
@@ -138,8 +138,12 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
     match t.step {
         .Looking(text) => {
             if code != 0 { return s.failed(t.seat, why, false)? }
-            // It may take a while until somebody answers.
-            if thread_waits(t.said) { return s.put_back(t.seat, MINUTE / 2)? }
+            match pending_requests(t.said) {
+                .Some(0) => ()
+                // It may take a while until somebody answers.
+                .Some(_) => return s.put_back(t.seat, MINUTE / 2)?
+                .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer", false)?
+            }
             let id = s.start(send_to_thread(t3(), t.seat, text))
             s.turns.push(Turn { id, seat: t.seat.clone(), step: .Giving })
         }

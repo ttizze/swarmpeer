@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS seats(
     id TEXT PRIMARY KEY, board TEXT NOT NULL, name TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
     also TEXT NOT NULL, folder TEXT NOT NULL, path TEXT NOT NULL, permission TEXT NOT NULL,
     read INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
-    most INTEGER NOT NULL, UNIQUE(board, name));
+    most INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0, UNIQUE(board, name));
 CREATE TABLE IF NOT EXISTS posts(
     place INTEGER PRIMARY KEY, board TEXT NOT NULL, id TEXT NOT NULL, n INTEGER NOT NULL, member TEXT NOT NULL,
     kind TEXT NOT NULL, seat TEXT NOT NULL, receivers TEXT NOT NULL, re TEXT NOT NULL, answers INTEGER NOT NULL, text TEXT NOT NULL,
@@ -22,8 +22,8 @@ CREATE TABLE IF NOT EXISTS posts(
     UNIQUE(board, id));
 CREATE INDEX IF NOT EXISTS posts_by_number ON posts(board, n);
 CREATE TABLE IF NOT EXISTS handovers(
-    seat TEXT NOT NULL, post TEXT NOT NULL, stage TEXT NOT NULL, tried INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(seat, post));
+    seat TEXT NOT NULL, post TEXT NOT NULL, stage TEXT NOT NULL, PRIMARY KEY(seat, post));
+CREATE TABLE IF NOT EXISTS page(port INTEGER NOT NULL, view TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS questions(
     n INTEGER PRIMARY KEY, seat TEXT NOT NULL, text TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0);
 "
@@ -69,9 +69,9 @@ priv struct StoredMember { id: str, name: str, here: bool, seats: str }
 /// An agent's conversation on this computer that takes part in a board.
 @derive(sql.Row, Eq, Show)
 pub struct Seat {
-    /// Another conversation may get the name later, but never the ID.
     id: str
     board: str
+    /// Members address the seat with it, so no other conversation ever gets it.
     name: str
     agent: str
     /// The agent's ID of the conversation. It is empty if nobody can tell.
@@ -88,6 +88,8 @@ pub struct Seat {
     day: u64
     turns: u64
     most: u64
+    /// Whether the conversation does not take part any more.
+    gone: bool
 }
 
 @derive(sql.Row, Eq, Show)
@@ -111,8 +113,19 @@ pub struct Post {
     refused: str
 }
 
+/// Where a browser finds the boards. `view` only allows to look at them.
+@derive(sql.Row, Eq, Show)
+pub struct Page { port: u64, view: str }
+
 /// A list of names that is stored as JSON.
 pub fn names_in(stored: str) -> Vec<str> { std.json.decode<Vec<str>>(stored) catch { _ => [] } }
+
+pub fn page() -> Option<Page> needs { sql.Db } fails { sql.Error } { sql"SELECT port, view FROM page".query_opt<Page>()? }
+
+pub fn set_page(p: Page) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM page".exec()?
+    let _ = sql"INSERT INTO page(port, view) VALUES(${p.port}, ${p.view})".exec()?
+}
 
 // Boards.
 
@@ -175,6 +188,11 @@ pub fn free_name(wanted: str, taken: Vec<str>) -> str {
 // Seats of this computer.
 
 pub fn seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
+    [seat.clone() for seat in all_seats(board)? if !seat.gone]
+}
+
+/// Also those that are gone.
+pub fn all_seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM seats WHERE board = $board ORDER BY rowid".query_as<Seat>()?
 }
 
@@ -184,7 +202,7 @@ pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
 
 /// What was meant for it, and what it has asked, goes with it.
 pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM seats WHERE id = ${s.id}".exec()?
+    let _ = sql"UPDATE seats SET gone = 1 WHERE id = ${s.id}".exec()?
     let _ = sql"DELETE FROM handovers WHERE seat = ${s.id}".exec()?
     let _ = sql"DELETE FROM questions WHERE seat = ${s.id}".exec()?
 }
@@ -200,8 +218,14 @@ pub fn post(board: str, id: str) -> Option<Post> needs { sql.Db } fails { sql.Er
     sql"SELECT * FROM posts WHERE board = $board AND id = $id".query_opt<Post>()?
 }
 
+/// A message, by its number.
 pub fn post_numbered(board: str, n: u64) -> Option<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT * FROM posts WHERE board = $board AND n = $n AND n > 0".query_opt<Post>()?
+    sql"SELECT * FROM posts WHERE board = $board AND n = $n AND n > 0 AND kind = 'message'".query_opt<Post>()?
+}
+
+/// Whether another post than this one has a number already. No server may give it to both.
+pub fn is_taken(board: str, n: u64, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM posts WHERE board = $board AND n = $n AND id <> $id".scalar<u64>()? > 0
 }
 
 /// What the server does not have yet, the oldest first.
@@ -244,24 +268,19 @@ pub fn count_unread(b: Board, s: Seat, before: u64) -> u64 needs { sql.Db } fail
     sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND n > ${s.read} AND n < $before AND kind = 'message' AND NOT (member = ${b.member} AND seat = ${s.name}) AND id NOT IN (SELECT post FROM handovers WHERE seat = ${s.id})".scalar<u64>()?
 }
 
-// What has to get into conversations. `stage` is `waiting`, `handing` or `handed`. `tried` means that the
-// conversation may know the post, because something went wrong while it was given.
+// What has to get into conversations. `stage` is `waiting`, `handing` or `handed`.
 
 pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' AND p.n > 0 ORDER BY p.n LIMIT $most".query_as<Post>()?
-}
-
-pub fn was_tried(s: Seat) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM handovers WHERE seat = ${s.id} AND stage = 'waiting' AND tried = 1".scalar<u64>()? > 0
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO handovers(seat, post, stage) VALUES(${s.id}, $post, $stage) ON CONFLICT(seat, post) DO UPDATE SET stage = excluded.stage".exec()?
 }
 
-/// What was not given to a conversation may be known to it from now on.
-pub fn set_tried(s: Seat) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"UPDATE handovers SET stage = 'waiting', tried = 1 WHERE seat = ${s.id} AND stage = 'handing'".exec()?
+/// What a seat is being given has arrived there, or has to be given again.
+pub fn end_handing(s: Seat, stage: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE handovers SET stage = $stage WHERE seat = ${s.id} AND stage = 'handing'".exec()?
 }
 
 // What an agent has asked its owner. The numbers are the same for all boards of this computer.

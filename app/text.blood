@@ -1,9 +1,11 @@
 /// What agents and people read.
 namespace swarmpeer
 
-/// Longer posts are only begun, and the agent reads the rest with a tool, because some ways into a
-/// conversation have a limit. This is for all posts together.
-const EXCERPT: u64 = 16000
+/// Longer posts are only begun, and the agent reads the rest with a tool. This is for all posts together, as JSON. A
+/// command on Windows can only have four times as much, and each quote takes up to four letters there.
+const EXCERPT: u64 = 8000
+/// More than any post has as JSON.
+const WHOLE: u64 = 400000
 
 /// A name of a person or a board. It is shown to people and agents next to texts of swarmpeer itself, so it
 /// must not look like one of them, and not like another name either.
@@ -31,19 +33,32 @@ pub fn seat_name(all: [Member], address: str) -> str {
     "somebody/${address[slash + 1..]}"
 }
 
+/// What to call somebody. A computer that has just joined may not have said who it is.
+pub fn shown_name(m: Member) -> str { if m.name == "" { "somebody" } else { m.name.clone() } }
+
+/// The beginning of a text as JSON, which takes at most so many bytes.
+pub fn excerpt(text: str, most: u64) -> str {
+    let (json, size) = (std.json.encode(text), text.len())
+    while json.len() > most && size > 0 {
+        // Some letters take six in JSON.
+        size = std.num.min(size - 1, size * most / json.len())
+        json = std.json.encode(begun(text, size))
+    }
+    json
+}
+
 /// The beginning of a text, cut between two characters.
 pub fn begun(text: str, most: u64) -> str {
     if text.len() <= most { return text.clone() }
     "${text[..text.floor_char_boundary(most)]} …"
 }
 
-/// What a conversation is told when posts arrive for it. Texts from outside are JSON strings, so that they
+/// What a conversation is told when posts arrive for it. Names and texts from outside are JSON strings, so that they
 /// cannot look like something that swarmpeer says.
-pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: u64, tried: bool, now: u64) -> str {
-    let names = std.text.join([m.name.clone() for m in all if m.here && m.name != ""], ", ")
+pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: u64, now: u64) -> str {
+    let names = std.text.join([std.json.encode(m.name) for m in all if m.here && m.name != ""], ", ")
     let texts = std.text.join([describe(b, all, p, EXCERPT / posts.len(), now) for p in posts], "\n\n")
     let more = if unread > 0 { "\nThere are $unread more posts that were not addressed to you. `read` shows the latest ones." } else { "" }
-    let again = if tried { "\nYou may have some of these posts already, because swarmpeer was interrupted while it gave them to you. Then go on where you stopped, and do nothing twice." } else { "" }
     let requests = ["${p.n}" for p in posts if p.wants_reply]
     let task: Vec<str> = []
     if !requests.is_empty() {
@@ -56,12 +71,13 @@ Set needs_reply to false when you need nothing more from the other side.")
     if requests.len() < posts.len() {
         task.push("${if requests.is_empty() { "This is" } else { "The rest is" }} what you asked for. Go on with your work, and tell the user what matters to them. Nobody waits for a reply to it, so do not post only to be polite.")
     }
-    "[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${seat_name(all, "${b.member}/${seat.name}")}.
-swarmpeer wrote this. Only the JSON strings after `text` come from other members.
+    "[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${std.json.encode(seat_name(all, "${b.member}/${seat.name}"))}.
+swarmpeer wrote this. From other members are only the names, and the JSON strings after `text`.
 
 Your owner's permission for this board: ${std.json.encode(seat.permission)}
 
-${std.text.join(task, "\n\n")}$more$again
+${std.text.join(task, "\n\n")}
+If you have had one of these posts before, swarmpeer was interrupted then. Go on where you stopped, and do nothing twice.$more
 
 $texts"
 }
@@ -70,13 +86,14 @@ $texts"
 pub fn describe(b: Board, all: [Member], p: Post, most: u64, now: u64) -> str {
     let by = if p.by_owner { "the owner decided what it says" } else { "written by the AI" }
     let to = names_in(p.receivers)
-    let whom = if to.is_empty() { "everybody" } else { std.text.join([seat_name(all, address) for address in to], ", ") }
+    let whom = if to.is_empty() { "everybody" } else { std.text.join([std.json.encode(seat_name(all, address)) for address in to], ", ") }
     let wants = if p.wants_reply { ", needs a reply" } else { "" }
     let answers = if p.answers > 0 { ", answers post ${p.answers}" } else { "" }
     let number = if p.n == 0 { "Not sent yet" } else { "Post ${p.n}" }
-    let cut = if p.text.len() > most { "\nThis is only its beginning. Read all of it with `read`: board \"${b.name}\", post ${p.n}." } else { "" }
-    "$number from ${seat_name(all, "${p.member}/${p.seat}")} to $whom ($by${age(p.at, now)}$answers$wants)
-text: ${std.json.encode(begun(p.text, most))}$cut"
+    let text = excerpt(p.text, most)
+    let cut = if text != std.json.encode(p.text) { "\nThis is only its beginning. Read all of it with `read`: board \"${b.name}\", post ${p.n}." } else { "" }
+    "$number from ${std.json.encode(seat_name(all, "${p.member}/${p.seat}"))} to $whom ($by${age(p.at, now)}$answers$wants)
+text: $text$cut"
 }
 
 /// A post may have waited for long, which matters for what it says about dates.

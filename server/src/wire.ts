@@ -38,3 +38,5 @@ const HEX = /^[0-9a-f]{32}$/
 export const isId = (x: unknown): x is string => typeof x === 'string' && HEX.test(x)
 export const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0
 export const isText = (x: unknown, longest: number): x is string => typeof x === 'string' && x.length <= longest
+/** Something encrypted, in the letters of base64url. */
+export const isBox = (x: unknown, longest: number): x is string => isText(x, longest) && /^[\w-]*$/.test(x)

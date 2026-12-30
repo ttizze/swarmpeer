@@ -41,14 +41,10 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
 
   const got = () => sato.got('codex').split('=====\n').filter(Boolean)
   await until('all of it', () => accepted.every((job) => got().some((text) => text.includes(`"${job}"`))), 20)
-  const seen = new Set<string>()
-  for (const text of got()) {
-    const again = text.includes('You may have some of these posts already')
-    for (const [, job] of text.matchAll(/text: "(job \d+\.)"/g)) {
-      assert.ok(again || !seen.has(job!), `${job} came again, and nothing was said about it`)
-      seen.add(job!)
-    }
-  }
+  // Some may come twice. A command that was running at the end of a service may even come through after the next
+  // attempt. So each time, the agent hears what to do then.
+  for (const text of got()) assert.ok(text.includes('If you have had one of these posts before'))
+  const jobs = got().flatMap((text) => [...text.matchAll(/text: "(job \d+\.)"/g)].map(([, job]) => job!))
   assert.ok(accepted.length > 10 && killed > 5, `${accepted.length} posts, ${killed} kills`)
-  t.diagnostic(`${accepted.length} posts, ${killed} kills, ${got().length} turns`)
+  t.diagnostic(`${accepted.length} posts, ${killed} kills, ${got().length} turns, ${jobs.length - new Set(jobs).size} came twice`)
 })

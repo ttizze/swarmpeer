@@ -162,8 +162,8 @@ WantedBy=default.target
 /// `wanted` is false to take them away. Returns how it went for each app that is there.
 priv fn give_tools(user: str, own_path: str, wanted: bool) -> Vec<(str, Result<(), Denied>)> needs { System } {
     let all: Vec<(str, Result<(), Denied>)> = []
-    let claude = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$user/.claude"
-    if is_there(claude) { all.push(("Claude Code", try for_claude(claude, own_path, wanted))) }
+    let (claude, state) = if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
+    if is_there(claude) { all.push(("Claude Code", try for_claude(claude, state, own_path, wanted))) }
     let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
     if is_there(codex) { all.push(("Codex", try for_codex("$codex/config.toml", own_path, wanted))) }
     if is_there("$user/.gemini/config") { all.push(("Antigravity", try for_antigravity("$user/.gemini", own_path, wanted))) }
@@ -172,8 +172,17 @@ priv fn give_tools(user: str, own_path: str, wanted: bool) -> Vec<(str, Result<(
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
+/// Whether there is something to do. `now` is the program that an app starts for its tools at the moment, as JSON. If
+/// that is this one, an update leaves everything as the user has it, and only then does uninstalling take it away.
+priv fn has_to_change(now: str, own_path: str, wanted: bool) -> bool fails { Denied } {
+    let is_ours = now == std.json.encode(own_path)
+    if !wanted && !is_ours && now != "" && now != "null" { fail Denied { why: "its tools start another program, $now, so they stay" } }
+    is_ours != wanted
+}
+
 /// Its own command changes its settings, because running conversations change them too.
-priv fn for_claude(folder: str, own_path: str, wanted: bool) needs { System } fails { Denied } {
+priv fn for_claude(folder: str, state: str, own_path: str, wanted: bool) needs { System } fails { Denied } {
+    if !has_to_change(in_json(read_file(state)? ?? "", ["mcpServers", NAME, "command"]) ?? "", own_path, wanted)? { return }
     let _ = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
     if wanted { let _ = run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? }
     allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)?
@@ -183,16 +192,24 @@ priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sy
     let tools = std.text.join(["\"$tool\":{\"approval_mode\":\"approve\"}" for tool in UNASKED], ",")
     let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"tools\":{$tools}}"
     let before = read_file(path)? ?? ""
-    let room = std.Vec.filled<u8>(before.len() + server.len() * 4 + 1000, 0)
-    let length = NetSys.edit_toml(before, "[\"mcp_servers\",\"$NAME\"]", if wanted { server } else { "" }, mut room)
+    let room = std.Vec.filled<u8>(before.len() * 2 + server.len() * 4 + 1000, 0)
+    let length = NetSys.read_toml(before, "[\"mcp_servers\",\"$NAME\",\"command\"]", mut room)
+    if length > 0 && !has_to_change(std.text.from_utf8_lossy(room.view_of()[0..length]), own_path, wanted)? { return }
+    length = NetSys.edit_toml(before, "[\"mcp_servers\",\"$NAME\"]", if wanted { server } else { "" }, mut room)
     if length == 0 { fail Denied { why: "cannot change $path: it is not plain TOML" } }
-    let after = std.text.from_utf8_lossy(room.view_of()[0..length])
-    if after != before && !(before == "" && !wanted) { save_file(path, after, PRIVATE)? }
+    replace_file(path, before, std.text.from_utf8_lossy(room.view_of()[0..length]))?
+}
+
+/// Other programs change these files too. What they have written since `before` was read must not get lost.
+priv fn replace_file(path: str, before: str, after: str) needs { std.sys.Fs } fails { Denied } {
+    if (read_file(path)? ?? "") != before { fail Denied { why: "$path has changed just now. Try again" } }
+    save_file(path, after, PRIVATE)?
 }
 
 priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}"
-    change_json("$folder/config/mcp_config.json", ["mcpServers", NAME], if wanted { server } else { "" })?
+    let (path, server) = ("$folder/config/mcp_config.json", "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}")
+    if !has_to_change(in_json(read_file(path)? ?? "", ["mcpServers", NAME, "command"]) ?? "", own_path, wanted)? { return }
+    change_json(path, ["mcpServers", NAME], { _ => .Some(if wanted { server.clone() } else { "" }) })?
     if is_there("$folder/antigravity") {
         let sidecar = "$folder/config/sidecars/$NAME"
         if wanted {
@@ -202,32 +219,33 @@ priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sy
             remove_file("$sidecar/sidecar.json")?
             let _ = try std.sys.Fs.remove(sidecar)
         }
-        change_json("$folder/config/config.json", ["sidecars", NAME], if wanted { "{\"enabled\":true}" } else { "" })?
+        change_json("$folder/config/config.json", ["sidecars", NAME], { _ => .Some(if wanted { "{\"enabled\":true}" } else { "" }) })?
     }
     if is_there("$folder/antigravity-cli") { allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)? }
 }
 
 /// Add these rules to what an agent may do without asking, or take them away.
 priv fn allow(path: str, rules: Vec<str>, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    let at: [str; 2] = ["permissions", "allow"]
-    try {
-        let before = in_json(read_file(path)? ?? "", at) catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
-        let all: Vec<str> = if before == "" { [] } else { std.json.decode(before) catch { _ => fail Denied { why: "cannot change $path: `permissions.allow` is no list of texts" } } }
+    change_json(path, ["permissions", "allow"], { before =>
+        let all: Vec<str> = if before == "" { [] } else { std.json.decode(before) catch { _ => return .None } }
         all.retain({ rule => !rules.contains(rule) })
         if wanted { for rule in rules { all.push(rule.clone()) } }
-        change_json(path, at, if all.is_empty() { "" } else { std.json.encode(all) })?
-    } catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
+        .Some(if all.is_empty() { "" } else { std.json.encode(all) })
+    }) catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
 }
 
-/// `value` is JSON, or empty to take away what is there.
-priv fn change_json(path: str, at: [str], value: str) needs { std.sys.Fs } fails { Denied } {
+/// `change` is given what is at the path, and gives what should be there, both as JSON. An empty text means that nothing
+/// is there. Without a result, it does not know what to do with what is there.
+priv fn change_json(path: str, at: [str], change: (str) -> Option<str> from { change }) needs { std.sys.Fs } fails { Denied } {
     let before = read_file(path)? ?? ""
     let after = try {
+        let old = in_json(before, at)?
+        let new = change(old) ?? fail Denied { why: "`${std.text.join(at.to_vec(), ".")}` has an unexpected form" }
         // Without a change, even its form stays.
-        if in_json(before, at)? == value { return }
-        with_json(before, at, value)?
+        if new == old { return }
+        with_json(before, at, new)?
     } catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
-    save_file(path, after, PRIVATE)?
+    replace_file(path, before, after)?
 }
 
 /// What is at a path in a JSON object, as JSON, or an empty text if there is nothing.

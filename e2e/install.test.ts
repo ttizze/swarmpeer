@@ -20,7 +20,12 @@ test('one command installs the service and gives its tools to the agents, and un
 case "$*" in *bootout*|*disable*|*restart*) kill $(cat "$HOME/pid"); rm "$HOME/pid"; sleep 0.1;; esac 2>/dev/null
 case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null & echo $! > "$HOME/pid";; esac\n`
   for (const name of ['launchctl', 'systemctl']) sato.agent(name, service)
-  sato.agent('claude', 'echo "$@" >> "$GOT"\n')
+  // The real one keeps servers in this file too.
+  sato.agent('claude', `echo "$@" >> "$GOT"
+case "$2" in
+add) echo '{"mcpServers":{"swarmpeer":{"type":"stdio","command":"'"$7"'","args":["mcp"],"env":{}}}}' > "$HOME/.claude.json";;
+remove) rm -f "$HOME/.claude.json";;
+esac\n`)
   const settings: Record<string, string> = {
     '.claude/settings.json': '{"permissions":{"defaultMode":"default","allow":["Bash(ls)"]},"rate":1.50}',
     '.codex/config.toml': 'model = "x"\n\n[projects."/a"]\ntrust_level = "trusted"\n',
@@ -64,7 +69,19 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   assert.deepEqual(install(), { status: 1, text: 'The download is damaged. Try again.' })
   assert.equal(sato.run('status').status, 0)
 
-  assert.equal(sato.run('uninstall').status, 0)
+  // What somebody has changed stays through an update.
+  const own = { codex: text('.codex/config.toml').replace(/(tools\.post\]\napproval_mode = )"approve"/, '$1"prompt"'), claude: text('.claude/settings.json').replace(/ *"mcp__swarmpeer__post",?\n/, '') }
+  assert.ok(own.codex.includes('"prompt"') && !own.claude.includes('__post'))
+  writeFileSync(at('.codex/config.toml'), own.codex)
+  writeFileSync(at('.claude/settings.json'), own.claude)
+  assert.equal(sato.runProgram(program, 'install').status, 0)
+  assert.deepEqual({ codex: text('.codex/config.toml'), claude: text('.claude/settings.json') }, own)
+  // Another program, such as one that was built from the source, takes nothing of this one away.
+  assert.match(sato.run('uninstall').text, /Codex: its tools start another program/)
+  assert.equal(text('.codex/config.toml'), own.codex)
+  assert.equal(sato.runProgram(program, 'install').status, 0)
+
+  assert.equal(sato.runProgram(program, 'uninstall').status, 0)
   assert.match(sato.run('status').text, /is not running\. Start it with: swarmpeer install/)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.deepEqual(JSON.parse(text('.claude/settings.json')), JSON.parse(settings['.claude/settings.json']!))
@@ -72,6 +89,7 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   assert.ok(existsSync(`${sato.env.SWARMPEER_HOME}/boards.db`), 'what swarmpeer remembers stays')
 
   // Settings that somebody else looks after are left alone.
+  writeFileSync(at('.gemini/config/mcp_config.json'), '{"mcpServers":{"swarmpeer":{"command":"my-own"}}}')
   writeFileSync(at('.claude/settings.json'), '// not plain JSON\n{}')
   chmodSync(at('.codex/config.toml'), 0o444)
   const { status, text: told } = sato.run('install')
@@ -80,4 +98,5 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
   assert.match(told, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
   assert.equal(text('.claude/settings.json'), '// not plain JSON\n{}')
+  assert.match(text('.gemini/config/mcp_config.json'), /target\/swarmpeer/, 'installing means that this one is wanted')
 })

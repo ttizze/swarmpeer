@@ -8,7 +8,7 @@ test "people with the same name get numbers in the order in which they came, and
     provide { std.sys.Host } { provide { sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         add_board(HERE, "Sato")?
-        add_seat(Seat { id: "i", board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1 })?
+        add_seat(Seat { id: "i", board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1, gone: false })?
         for (id, name) in [("third", "Sato"), ("first", "Sato"), ("silent", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
         assert set_since("b", "first", 1)? && set_since("b", "me", 2)? && set_since("b", "third", 3)? && !set_since("b", "third", 4)?
         let all = people(HERE)?

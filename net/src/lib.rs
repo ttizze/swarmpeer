@@ -46,6 +46,7 @@ functions! {
     sp_open(key key_length, context context_length, sealed sealed_length) => keys::open(key, context, sealed);
     sp_derive(secret secret_length, label label_length) => keys::derive(secret, label);
     sp_hash(what what_length) => Some(keys::hash(what));
+    sp_read_toml(doc doc_length, path path_length) => toml::read(doc, path);
     sp_edit_toml(doc doc_length, path path_length, new new_length) => toml::edit(doc, path, new);
 }
 
@@ -99,10 +100,10 @@ pub extern "C" fn sp_close(handle: u64, id: u64) {
     lines(handle).close(id);
 }
 
-/// Take calls from programs on this computer. Returns the port for them, or 0.
+/// Take calls from programs on this computer at a port. Returns 0 if somebody else has it.
 #[unsafe(no_mangle)]
-pub extern "C" fn sp_listen(handle: u64) -> u64 {
-    lines(handle).listen().map_or(0, u64::from)
+pub extern "C" fn sp_listen(handle: u64, port: u64) -> u64 {
+    lines(handle).listen(port as u16).is_ok().into()
 }
 
 #[unsafe(no_mangle)]

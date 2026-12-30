@@ -8,7 +8,7 @@ use hyper::{Method, Request, Response, StatusCode, body::{Bytes, Incoming}, head
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant, SystemTime}};
-use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot}, time::timeout};
+use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}, time::{sleep_until, timeout}};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 /// To reach a server, and for it to answer a sign of life.
@@ -22,8 +22,10 @@ const LONGEST: usize = 16 << 20;
 const ROOM: usize = 4 * LONGEST;
 /// For a program to end by itself after its conversation is closed.
 const GRACE: Duration = Duration::from_secs(10);
-/// For the rest of what a program has put out, once it has ended.
+/// For what a program has left running to put out more, once it has ended itself.
 const REST: Duration = Duration::from_secs(1);
+/// So many messages can wait for a server or a program. One that takes none of them for so long is broken.
+const WAITING: usize = 1000;
 /// What a program complains about is only for people, so the end of it is enough.
 const COMPLAINT: usize = 2000;
 
@@ -64,7 +66,7 @@ pub struct Lines {
     teller: Teller,
     /// The events, and the one that was asked for last.
     told: Mutex<(mpsc::UnboundedReceiver<Told>, Option<Vec<u8>>)>,
-    open: Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>,
+    open: Mutex<HashMap<u64, mpsc::Sender<String>>>,
     calls: Arc<Mutex<Calls>>,
 }
 
@@ -125,8 +127,8 @@ impl Lines {
         held(&self.told).1.take()
     }
 
-    fn begin(&self, id: u64) -> (mpsc::UnboundedReceiver<String>, Teller) {
-        let (say, said) = mpsc::unbounded_channel();
+    fn begin(&self, id: u64) -> (mpsc::Receiver<String>, Teller) {
+        let (say, said) = mpsc::channel(WAITING);
         held(&self.open).insert(id, say);
         (said, self.teller.clone())
     }
@@ -170,8 +172,9 @@ impl Lines {
     }
 
     pub fn send(&self, id: u64, text: String) {
-        if let Some(say) = held(&self.open).get(&id) {
-            let _ = say.send(text);
+        let mut open = held(&self.open);
+        if open.get(&id).is_some_and(|say| say.try_send(text).is_err()) {
+            open.remove(&id);
         }
     }
 
@@ -180,9 +183,9 @@ impl Lines {
         held(&self.open).remove(&id);
     }
 
-    /// Take calls from this computer. Returns the port for them.
-    pub fn listen(&self) -> io::Result<u16> {
-        let listener = self.runtime.block_on(TcpListener::bind(("127.0.0.1", 0)))?;
+    /// Take calls from this computer at a port. 0 means any one. Returns which it is.
+    pub fn listen(&self, port: u16) -> io::Result<u16> {
+        let listener = self.runtime.block_on(TcpListener::bind(("127.0.0.1", port)))?;
         let port = listener.local_addr()?.port();
         let (teller, calls) = (self.teller.clone(), self.calls.clone());
         self.runtime.spawn(async move {
@@ -207,13 +210,18 @@ impl Lines {
 }
 
 /// Talk with a server until one side ends it. Returns the server's reason, and what to tell about it.
-async fn talk(id: u64, url: &str, mut said: mpsc::UnboundedReceiver<String>, teller: &Teller) -> (u64, String) {
+async fn talk(id: u64, url: &str, mut said: mpsc::Receiver<String>, teller: &Teller) -> (u64, String) {
     let limits = WebSocketConfig::default().max_message_size(Some(LONGEST)).max_frame_size(Some(LONGEST));
     let reached = timeout(REACH, tokio_tungstenite::connect_async_with_config(url, Some(limits), true)).await;
     let (mut out, mut back) = match reached {
         Ok(Ok((line, _))) => line.split(),
         Ok(Err(e)) => return (0, e.to_string()),
         Err(_) => return (0, "the server does not answer".into()),
+    };
+    // A server that takes nothing any more is as good as gone.
+    let mut say = async |message| match timeout(REACH, out.send(message)).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err("the server takes nothing any more".to_owned()),
     };
     let mut heard = Instant::now();
     let mut asked: Option<Instant> = None;
@@ -223,10 +231,10 @@ async fn talk(id: u64, url: &str, mut said: mpsc::UnboundedReceiver<String>, tel
         tokio::select! {
             message = said.recv() => {
                 let Some(message) = message else {
-                    let _ = out.close().await;
+                    let _ = say(Message::Close(None)).await;
                     return (0, "closed here".into());
                 };
-                if let Err(e) = out.send(Message::text(message)).await { return (0, e.to_string()) }
+                if let Err(why) = say(Message::text(message)).await { return (0, why) }
             }
             message = back.next() => {
                 heard = Instant::now();
@@ -248,7 +256,7 @@ async fn talk(id: u64, url: &str, mut said: mpsc::UnboundedReceiver<String>, tel
                 if asked.is_some_and(|at| at.elapsed() > REACH) { return (0, "the server is gone".into()) }
                 if asked.is_none() && (slept || heard.elapsed() > LOOK) {
                     asked = Some(Instant::now());
-                    if let Err(e) = out.send(Message::Ping(Default::default())).await { return (0, e.to_string()) }
+                    if let Err(why) = say(Message::Ping(Default::default())).await { return (0, why) }
                 }
             }
         }
@@ -336,7 +344,7 @@ fn command_for(program: &Program) -> Command {
 }
 
 /// Start a program and talk with it until it ends. Dropping this kills it.
-async fn work(id: u64, program: Program, mut said: mpsc::UnboundedReceiver<String>, teller: &Teller) -> io::Result<(u64, String)> {
+async fn work(id: u64, program: Program, mut said: mpsc::Receiver<String>, teller: &Teller) -> io::Result<(u64, String)> {
     let mut command = command_for(&program);
     command.current_dir(&program.folder).kill_on_drop(true);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -371,10 +379,22 @@ async fn work(id: u64, program: Program, mut said: mpsc::UnboundedReceiver<Strin
         drop(stdin);
         tokio::time::sleep(GRACE).await;
     };
+    // Everything that the program itself has put out arrives, however long that takes. But what it leaves running may
+    // keep the output open for ever.
+    let (end, mut ended) = watch::channel(None::<Instant>);
     let teller = teller.clone();
-    let mut output = tokio::spawn(async move {
+    let output = tokio::spawn(async move {
         let Some(mut stdout) = stdout.map(BufReader::new) else { return };
-        while let Some(line) = next_line(&mut stdout).await {
+        loop {
+            let line = tokio::select! {
+                biased;
+                line = next_line(&mut stdout) => line,
+                () = async {
+                    let at = ended.wait_for(Option::is_some).await.ok().and_then(|at| *at);
+                    sleep_until((at.unwrap_or_else(Instant::now) + REST).into()).await;
+                } => None,
+            };
+            let Some(line) = line else { return };
             teller.tell(Event::Text { id, text: String::from_utf8_lossy(&line).trim_end().to_owned() }).await;
         }
     });
@@ -384,9 +404,8 @@ async fn work(id: u64, program: Program, mut said: mpsc::UnboundedReceiver<Strin
     };
     #[cfg(unix)]
     family.0.take();
-    // What it leaves running may keep these open.
-    let _ = timeout(REST, &mut output).await;
-    output.abort();
+    let _ = end.send(Some(Instant::now()));
+    let _ = output.await;
     let why = timeout(REST, complaint).await.ok().and_then(Result::ok).flatten();
     Ok((ended.code().map_or(STOPPED, |code| code as u32 as u64), why.unwrap_or_default()))
 }
@@ -489,7 +508,8 @@ mod tests {
     #[test]
     fn a_program_on_this_computer_gets_its_answer() {
         let lines = Lines::start().unwrap();
-        let port = lines.listen().unwrap();
+        let port = lines.listen(0).unwrap();
+        assert!(lines.listen(port).is_err(), "it is taken");
         let question = "質問".repeat(100_000);
         let caller = std::thread::spawn({
             let question = question.clone();
@@ -509,7 +529,7 @@ mod tests {
     fn a_browser_gets_the_page_and_nothing_else() {
         use std::io::Read;
         let lines = Lines::start().unwrap();
-        let port = lines.listen().unwrap();
+        let port = lines.listen(0).unwrap();
         let get = |what: &str| {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             write!(stream, "{what} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
@@ -597,6 +617,15 @@ mod tests {
         for n in 1..=200_000 { assert_eq!(told(&lines)["Text"]["text"], n.to_string()) }
         assert_eq!(told(&lines)["Closed"]["code"], 0);
         assert_eq!(lines.teller.room.available_permits(), ROOM);
+        // A program that has ended long ago still gets everything through, and one that listens to nothing is stopped.
+        run(4, "seq 1 100000");
+        std::thread::sleep(REST + Duration::from_millis(700));
+        for n in 1..=100_000 { assert_eq!(told(&lines)["Text"]["text"], n.to_string()) }
+        assert_eq!(told(&lines)["Closed"]["code"], 0);
+        lines.run(5, serde_json::json!({ "path": "/bin/sleep", "args": ["30"], "folder": "/", "input": null, "patience": 60, "env": [] }).to_string());
+        for _ in 0..WAITING + 100 { lines.send(5, "x".repeat(1000)) }
+        assert!(!held(&lines.open).contains_key(&5));
+        lines.close(5);
         // Of a line that nobody could need, nothing stays, and the next one is fine.
         run(2, "head -c 20000000 /dev/zero | tr '\\0' x; echo; echo next; yes complaint | head -c 9000000 >&2; echo 'the end' >&2; exit 1");
         assert_eq!(told(&lines)["Text"]["text"], "");

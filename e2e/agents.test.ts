@@ -49,7 +49,7 @@ test('an agent goes on with its closed conversation, with the tools and without 
   // The agent answers with these tools, as the seat that it was started for.
   const working = await Conversation.open(sato, 'w', { app: 'copilot-cli', env: { SWARMPEER_SEAT: tools.env[0].value } })
   await working.use('post', { text: 'done', re: Number(/re (\d+)/.exec(all[2].params.prompt[0].text)![1]) })
-  assert.match(await b.arrival(1), /from Sato\/copilot[^]*text: "done"/)
+  assert.match(await b.arrival(1), /from "Sato\/copilot"[^]*text: "done"/)
 })
 
 test('an agent that cannot go on gets the latest posts in a new conversation', async (t) => {
@@ -64,7 +64,7 @@ test('an agent that cannot go on gets the latest posts in a new conversation', a
   assert.match(all[2].params.prompt[0].text, /You are in a new conversation\. These were the latest posts:[^]*text: "first"/)
 })
 
-test('a turn that was interrupted goes on, and the agent knows that it may have begun already', async (t) => {
+test('a turn that was interrupted goes on, and the agent always hears that it may have begun already', async (t) => {
   const { world, sato, a, b } = await withCopilot('{"loadSession":true}', '[ -e "$HOME/slept" ] || { touch "$HOME/slept"; sleep 60; };')
   t.after(() => world.end())
   await a.close()
@@ -76,8 +76,7 @@ test('a turn that was interrupted goes on, and the agent knows that it may have 
     const all = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt')
     return all.length === 2 && all.map((m) => m.params.prompt[0].text)
   }, 12)
-  assert.ok(!prompts[0].includes('You may have some of these posts already'))
-  assert.match(prompts[1], /You may have some of these posts already[^]*text: "long work"/)
+  for (const prompt of prompts) assert.match(prompt, /If you have had one of these posts before[^]*text: "long work"/)
 })
 
 test('what does not reach an agent is tried again, and the owner hears why', async (t) => {
@@ -94,7 +93,6 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   writeFileSync(`${sato.home}/ok`, '')
   const got = await until('both', () => sato.got('codex').includes('"two"') && sato.got('codex'))
   assert.match(got, /text: "one"[^]*text: "two"/)
-  assert.ok(!got.includes('You may have some of these posts already'), 'it never had them')
   assert.equal(sato.log().split('did not reach your codex').length, 2, 'the owner hears of it once')
 })
 
@@ -153,7 +151,7 @@ test('two conversations of one person are two seats, and strangers on the comput
   assert.match((await b.try('post', { text: 'x', board: 'API' })).text, /not on the board "API"\. The tool `sit`/)
   await b.use('sit', { permission: 'y' })
   await b.use('post', { text: 'from my other half' })
-  assert.match(await a.arrival(1), /this board: "x"[^]*from Sato\/claude2 to Sato\/claude /)
+  assert.match(await a.arrival(1), /this board: "x"[^]*from "Sato\/claude2" to "Sato\/claude" /)
   await b.use('leave')
   assert.ok(!(await a.use('boards')).includes('claude2'))
   assert.deepEqual(await sato.call('guessed', 'Status'), { text: 'not allowed', failed: true })

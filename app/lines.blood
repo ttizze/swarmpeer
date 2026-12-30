@@ -60,14 +60,21 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
         }
         .Members(members) => s.take_members(b, members)?
         .Posts(posts) => {
-            for post in posts { s.take_post(b, post)? }
-            if posts.is_empty() { return }
-            let n = posts[posts.len() - 1].n
+            let n: u64 = 0
+            for post in posts {
+                // Each has a number of its own, and they come in order. Only what this computer has written may come
+                // back after it has heard the number.
+                let is_late = post.n <= b.seen && post.author != b.member
+                if post.n <= n || is_late || is_taken(b.id, post.n, post.id)? { return s.log("${b.id}: the server says something impossible about post ${post.n}") }
+                n = post.n
+                s.take_post(b, post)?
+            }
             let _ = sql"UPDATE boards SET seen = max(seen, $n) WHERE id = ${b.id}".exec()?
             s.say(at, .Ack(n))
         }
         .Accepted { id, n } => {
-            if s.lines[at].sending == id { s.lines[at].sending = "" }
+            if s.lines[at].sending != id || is_taken(b.id, n, id)? { return s.log("${b.id}: the server says something impossible about post $n") }
+            s.lines[at].sending = ""
             s.has_number(b, id, n)?
             // Everything before it may still be on its way.
             let _ = sql"UPDATE boards SET seen = $n WHERE id = ${b.id} AND seen = ${n - 1}".exec()?
@@ -105,6 +112,8 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
 
 fn Service.end_board(mut s: Service, b: Board, why: str) needs { Here } fails { sql.Error } {
     set_over(b, why)?
+    // Maybe the server still knows this computer from before.
+    if b.stage == "joining" { let _ = sql"UPDATE boards SET leaves = 1 WHERE id = ${b.id}".exec()? }
     s.reached(.Opened(b.id.clone()), why, true)
     s.go_on(b.id)?
     s.notify(b.name, why)
@@ -138,12 +147,16 @@ fn Service.introduce(s: Service, b: Board) needs { Here } fails { sql.Error } {
 
 /// Who is on the board now. New ones say themselves who they are.
 fn Service.take_members(mut s: Service, b: Board, now: Vec<str>) needs { Here } fails { sql.Error } {
+    let before = people(b)?
     for id in now { let _ = sql"INSERT INTO members(board, id, here) VALUES(${b.id}, $id, 1) ON CONFLICT(board, id) DO UPDATE SET here = 1".exec()? }
-    for m in people(b)? {
-        if !m.here || now.contains(m.id) { continue }
-        let _ = sql"UPDATE members SET here = 0 WHERE board = ${b.id} AND id = ${m.id}".exec()?
-        s.reached(.Removed { board: b.id.clone(), member: m.id.clone() }, "", false)
-        if m.id != b.member && m.name != "" { s.notify(b.name, "${m.name} is not on the board any more.") }
+    for m in before {
+        let is_here = now.contains(m.id)
+        if m.here == is_here { continue }
+        if !is_here {
+            let _ = sql"UPDATE members SET here = 0 WHERE board = ${b.id} AND id = ${m.id}".exec()?
+            s.reached(.Removed { board: b.id.clone(), member: m.id.clone() }, "", false)
+        }
+        if m.id != b.member && m.name != "" { s.notify(b.name, "${m.name} is ${if is_here { "on the board again" } else { "not on the board any more" }}.") }
     }
 }
 

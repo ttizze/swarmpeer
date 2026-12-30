@@ -17,8 +17,8 @@ pub struct Settings {
     notifications: bool = true
 }
 
-/// How programs on this computer reach the service. Only its owner can read the file. `view` only allows to
-/// look at the boards, because it is shown in conversations and in the address of a browser.
+/// How programs on this computer reach the service. Only its owner can read the file. `view` only allows to look at the
+/// boards, because it is shown in conversations and in the address of a browser. It stays the same, and `token` does not.
 @derive(std.Json)
 pub struct Control { port: u64, token: str, view: str }
 
@@ -27,9 +27,7 @@ pub fn Control.page(c: Control) -> str { "http://127.0.0.1:${c.port}/#${c.view}"
 
 pub struct Profile { home: str }
 
-/// Only the service holds this lock, as long as it runs.
-const LOCK: str = "service"
-/// Has a `Control`.
+/// Has a `Control`. The service holds a lock for this file as long as what is in there is true.
 const CONTROL: str = "service.json"
 
 /// Chooses another folder than the usual one.
@@ -44,8 +42,8 @@ pub fn Profile.open() -> Profile needs { std.sys.Env, std.sys.Fs } fails { Denie
         } catch { e => fail Denied { why: "cannot create $home: $e" } }
     }
     // The keys and posts of all boards are in there.
-    let is_open = (try std.sys.Fs.stat(home)) is .Ok(folder) && folder.mode & 0o077 != 0
-    if is_open && !(std.os.target() is .Windows) { fail Denied { why: "other users of this computer can get into $home. Change that with: chmod 700 \"$home\"" } }
+    let folder = std.sys.Fs.stat(home) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot look at $home: ${kind.message()}" } }
+    if folder.mode & 0o077 != 0 && !(std.os.target() is .Windows) { fail Denied { why: "other users of this computer can get into $home. Change that with: chmod 700 \"$home\"" } }
     Profile { home }
 }
 
@@ -73,13 +71,13 @@ pub fn Profile.settings(p: Profile) -> Settings needs { std.sys.Fs } fails { Den
 
 /// Without the service, some other program may listen at its last port, and must not hear anything.
 pub fn Profile.control(p: Profile) -> Control needs { std.sys.Fs } fails { Denied } {
-    let runs = match move (try std.sys.Fs.try_lock_path(p.file(LOCK), .Shared)) {
+    let runs = match move (try std.sys.Fs.try_lock_path(p.file(CONTROL), .Shared)) {
         .Ok(.Some(lock)) => { std.sys.Fs.Lock.release(move lock); false }
         .Ok(.None) => true
         .Err(_) => false
     }
     if !runs { fail Denied { why: "the swarmpeer service is not running. Start it with: swarmpeer install" } }
-    let .Some(text) = read_file(p.file(CONTROL))? else { fail Denied { why: "the swarmpeer service is just starting" } }
+    let .Some(text) = read_file(p.file(CONTROL))? else { fail Denied { why: "the swarmpeer service is not running" } }
     std.json.decode<Control>(text) catch { _ => fail Denied { why: "the swarmpeer service is just starting" } }
 }
 
