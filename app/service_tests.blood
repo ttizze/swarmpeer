@@ -271,11 +271,14 @@ test "a conversation that is open tells where its programs are, and may try agai
     }
 }
 
+/// Somebody whose agent has these IDs.
+priv fn known_as(ids: str) -> Newcomer { Newcomer { identity: Identity.read("$ids in /") ?? Identity {}, ..someone("") } }
+priv fn for_seat(name: str) -> Content { .Message { seat: "claude", to: ["$ME/$name"], re: "", text: "work", wants_reply: true, by_owner: false, at: 5 } }
 /// A service that has work for a conversation of an agent, whose app gets ready.
 priv fn with_work_for(agent: str) -> Service needs { Here } fails { sql.Error } {
     let s = service_with(board_that("open"))?
-    let _ = s.take_seat("b", Newcomer { identity: Identity { known: [Conversation { agent: agent.clone(), id: "1" }], folder: "/" }, ..someone("1") })?
-    hears(mut s, .Posts([handed_out(1, TANAKA, .Message { seat: "claude", to: ["$ME/$agent"], re: "", text: "work", wants_reply: true, by_owner: false, at: 5 })]))?
+    let _ = s.take_seat("b", known_as("$agent:1"))?
+    hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(agent))]))?
     s.effects.clear()
     s.plan()?
     s
@@ -307,6 +310,48 @@ test "what a conversation gets is decided when its app is ready, by what its own
                 }
             }
         }
+    }
+}
+
+test "a conversation that sits down in another way while its app gets ready has one turn, and gets its post once" {
+    for code in [0u64, 1] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            let _ = s.take_seat("b", known_as("t3:thread codex:1"))?
+            hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
+            s.effects.clear()
+            s.plan()?
+            // Now without T3.
+            assert s.take_seat("b", known_as("codex:1"))? == CODEX
+            s.plan()?
+            assert commands(s).len() == 1 && commands(s)[0].contains("\"show\"")
+            s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")?
+            for ends in [code, 0, 0] {
+                s.turn_ended(0, ends, "")?
+                s.rests.clear()
+                s.plan()?
+            }
+            assert commands(s).len() == 3 && commands(s)[1].contains("\"daemon\"") && commands(s)[2].contains("\"queue\"")
+            assert s.turns.is_empty() && seats("b")?[0].turns == 1 && waiting_for(seats("b")?[0], 9)?.is_empty()
+        }
+    }
+}
+
+test "another board does not get in between once the app of a conversation is ready" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")?
+        for b in ["b", "c"] { let _ = s.take_seat(b, known_as("codex:1"))? }
+        assert add_post("c", Post { id: POST, n: 1, member: TANAKA, kind: "message", seat: "claude", receivers: "[\"$ME/codex\"]", re: "", answers: 0, text: "work", wants_reply: true, by_owner: false, at: 5, refused: "" })?
+        set_handover(seats("c")?[0], POST, "waiting")?
+        s.plan()?
+        hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
+        s.turn_ended(0, 0, "")?
+        s.plan()?
+        assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && s.turns[0].step is .Giving
+        s.turn_ended(0, 0, "")?
+        s.plan()?
+        assert s.turns.len() == 1 && s.turns[0].seat.board == "b" && s.turns[0].step is .Preparing
     }
 }
 

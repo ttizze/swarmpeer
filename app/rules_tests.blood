@@ -88,6 +88,7 @@ test "a program is looked for where its conversation finds it, and then where it
     let (own, app) = (seat(CODEX, "1", "/a"), Caller { app: "codex-mcp-client", path: "/new" })
     assert places_for(own, []) == "/bin"
     assert places_for(own, [Caller { path: "/old", ..app.clone() }, app.clone(), Caller { app: "some-app", path: "/x" }, Caller { seat: "i", path: "/y", ..app.clone() }]) == "/bin:/new"
+    assert places_for(own, [app.clone(), Caller { path: "/bin", ..app.clone() }]) == "/bin"
 }
 
 test "Codex says whether it keeps a text" {

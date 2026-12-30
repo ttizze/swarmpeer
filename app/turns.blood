@@ -12,11 +12,14 @@ priv const LONGEST_PAUSE: u64 = 60 * MINUTE
 /// Of what a command puts out, only the beginning matters. In bytes.
 priv const LONGEST_OUTPUT: u64 = 1000000
 
-/// Give the seats of a board what waits for them, one turn at a time for each conversation.
-fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Error } {
+/// Give the seats of a board what waits for them, one turn at a time for each conversation. The app of one of them may have
+/// just got `ready`.
+fn Service.begin_turns(mut s: Service, b: Board, ready: Option<Seat>) needs { Here } fails { sql.Error } {
+    if b.stage != "open" { return }
     let now = moment()
     for seat in seats(b.id)? {
-        if s.turns.any({ t => t.seat.agent == seat.agent && t.seat.session == seat.session }) { continue }
+        // It may have sat down again in another way since that turn began.
+        if s.turns.any({ t => t.seat.id == seat.id || is_shared(t.seat, seat) }) { continue }
         if s.rests.any({ r => r.seat == seat.id && r.until > now }) { continue }
         let posts = waiting_for(seat, AT_ONCE)?
         if posts.is_empty() { continue }
@@ -32,7 +35,8 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         }
         if !s.may_have_turn(b, seat)? { continue }
         let seat = Seat { path: places_for(seat, open), ..seat.clone() }
-        if !s.make_ready(seat, way) { continue }
+        let is_ready = ready is .Some(r) && r.id == seat.id && is_shared(r, seat)
+        if !is_ready && s.prepares(seat, way) { continue }
         count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
         let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
@@ -41,6 +45,9 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
         s.begin_turn(b, seat, posts, text, way)?
     }
 }
+
+/// Whether two seats, on one board or on two, are those of one conversation.
+priv fn is_shared(a: Seat, b: Seat) -> bool { a.agent == b.agent && a.session == b.session }
 
 /// Whether a seat may have one more turn today.
 fn Service.may_have_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { Here } fails { sql.Error } {
@@ -55,17 +62,16 @@ priv fn count_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sq
 priv fn uncount_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()? }
 
 /// Some apps have to do something before they can take a text, and that can take long. What a seat gets is only decided
-/// after it, because until then its owner may change what it may do. Returns whether the app is ready.
-fn Service.make_ready(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
+/// after it, because until then its owner may change what it may do. Returns whether this one has to.
+fn Service.prepares(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
     let program = match way {
         .T3 => look_at_thread(t3(), seat)
         .Codex => start_service_of_codex(seat)
-        _ => return true
+        _ => return false
     }
-    if s.prepared == seat.id { return true }
     let id = s.start(program)
     s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Preparing })
-    false
+    true
 }
 
 fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way) needs { Here } fails { sql.Error } {
@@ -184,8 +190,9 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
                     .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer")?
                 }
             }
-            // If Codex's service has not started, an app may still have the conversation open.
-            s.prepared = t.seat.id.clone()
+            // If Codex's service has not started, an app may still have the conversation open. This goes on at once, or the
+            // same conversation could begin with something of another board.
+            if board(t.seat.board)? is .Some(b) { s.begin_turns(b, .Some(t.seat.clone()))? }
         }
         .Giving => {
             if code != 0 {

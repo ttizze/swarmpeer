@@ -97,8 +97,6 @@ pub struct Service {
     priv turns: Vec<Turn> = []
     priv waiters: Vec<Waiter> = []
     priv rests: Vec<Rest> = []
-    /// The seat whose app has just got ready.
-    priv prepared: str = ""
     priv open: Vec<OpenOne> = []
     /// What the owner was told already, so that it is not told again and again.
     priv told: Vec<str> = []
@@ -219,9 +217,8 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
             s.make_requests(at)
             s.send_next(at, b)?
         }
-        if b.stage == "open" { s.begin_turns(b)? }
+        s.begin_turns(b, .None)?
     }
-    s.prepared = ""
 }
 
 /// How long nothing has to be done without an event.

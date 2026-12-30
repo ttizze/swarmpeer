@@ -210,9 +210,9 @@ pub fn and_then_in(path: str, other: str) -> str { if path == "" || other == "" 
 /// Where the programs for a seat are. Its app may have moved with an update since then, so the one that was opened last is
 /// asked too.
 pub fn places_for(seat: Seat, open: [Caller]) -> str {
-    let path = seat.path.clone()
-    for c in open { if c.seat == "" && c.path != seat.path && is_app_of(c.app, seat.agent) { path = and_then_in(seat.path, c.path) } }
-    path
+    let last = ""
+    for c in open { if c.seat == "" && is_app_of(c.app, seat.agent) { last = c.path.clone() } }
+    if last == seat.path { last } else { and_then_in(seat.path, last) }
 }
 
 /// Runs beside the Antigravity app, which gives its programs a way to its conversations.
