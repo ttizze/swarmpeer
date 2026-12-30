@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
+import { Conversation, World, board, codeIn, join, until } from './people.ts'
+
+async function two() {
+  const world = await World.begin()
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(tanaka, 'b')]
+  await board(a, [tanaka, b])
+  return { world, sato, tanaka, a, b }
+}
+
+// Each test has a world of its own, so they do not get in each other's way.
+describe('boards', { concurrency: true }, () => {
+test('a question reaches the open conversation, and its answer comes back', async (t) => {
+  const { world, a, b } = await two()
+  t.after(() => world.end())
+  assert.match(await b.use('post', { text: 'いつ公開？\n"引用"' }), /^Posted as number \d+/)
+  const question = await a.arrival(1)
+  assert.match(question, /New on the board "API"\. Its members are Sato, Tanaka\. You are Sato\/claude\./)
+  assert.ok(question.includes('permission for this board: "what Sato allows"'))
+  // What others write stays one JSON string, so that it cannot look like something else.
+  assert.ok(question.includes('text: "いつ公開？\\n\\"引用\\""'))
+  const re = Number(/re (\d+)/.exec(question)![1])
+  await a.use('post', { text: '金曜です', re })
+  assert.match(await b.arrival(1), /This is what you asked for[^]*text: "金曜です"/)
+  await b.use('post', { text: 'thanks', re: re + 1 })
+  await b.use('post', { text: 'for everybody to know', needs_reply: false })
+  assert.match(await a.use('read'), /text: "thanks"[^]*text: "for everybody to know"/)
+  assert.match(await a.use('read'), /Nothing new/)
+  assert.equal(a.got.length, 1, 'nobody is woken for thanks and news')
+})
+
+test('nothing is lost while the server or a computer is away', async (t) => {
+  const { world, sato, tanaka, a, b } = await two()
+  t.after(() => world.end())
+  await world.stopServer()
+  assert.match(await b.use('post', { text: 'one' }), /^Saved/)
+  await tanaka.off()
+  await world.serve()
+  await tanaka.on()
+  assert.match(await a.arrival(1), /text: "one"/)
+  await sato.off()
+  await b.use('post', { text: 'two' })
+  await b.use('post', { text: 'three' })
+  await sato.on()
+  // What waited comes together. The conversation has told the new service that it is open.
+  const later = await until('the others', () => a.got.slice(1).join('\n').includes('text: "three"') && a.got.slice(1).join('\n'), 15)
+  assert.ok(later.indexOf('text: "two"') < later.indexOf('text: "three"'))
+  assert.equal(a.got.join('\n').split('text: "one"').length, 2, 'nothing comes twice')
+})
+
+test('whoever joins is there at once and reads everything, and everybody can invite and remove', async (t) => {
+  const { world, sato, tanaka, a, b } = await two()
+  t.after(() => world.end())
+  await a.use('post', { text: 'before', needs_reply: false })
+  const ito = await world.person('Ito')
+  const c = await Conversation.open(ito, 'c')
+  await join(b, ito, c)
+  await until('the others hear of it', () => [sato, tanaka].every((p) => p.log().includes('API: Ito joined.')))
+  assert.ok(sato.log().includes('API: Tanaka joined.') && !tanaka.log().includes('Sato joined') && !ito.log().includes('joined'), 'who was there before is no news')
+  await until('what was before', async () => (await c.use('read')).includes('text: "before"'))
+  assert.equal(c.got.length, 0)
+  assert.match((await c.try('post', { text: 'x' })).text, /missing to\. There are: Sato\/claude, Tanaka\/claude/)
+  await c.use('post', { text: 'for one', to: ['Tanaka'] })
+  assert.match(await b.arrival(1), /from Ito\/claude to Tanaka\/claude[^]*for one/)
+  assert.equal(a.got.length, 0)
+
+  assert.match((await b.try('remove_member', { name: 'Mori' })).text, /nobody else on the board is called Mori/)
+  assert.match(await b.use('remove_member', { name: 'Ito' }), /^Ito gets nothing any more/)
+  assert.ok(!(await b.use('boards')).includes('Ito'))
+  await until('Ito is out', async () => (await c.use('boards')).includes('API: over: You are not on this board any more.'))
+  await until('Sato hears of it', () => sato.log().includes('Ito is not on the board any more.'))
+  await a.use('post', { text: 'without Ito', to: ['Tanaka'] })
+  assert.match(await b.arrival(2), /members are Sato, Tanaka\.[^]*without Ito/)
+  assert.ok(!(await c.use('read', { board: 'API' })).includes('without Ito'))
+  // Nobody has to begin again after a mistake.
+  await join(a, ito, c)
+  assert.match(await until('the rest', async () => { const text = await c.use('read'); return text.includes('without Ito') && text }), /text: "before"[^]*text: "without Ito"/)
+
+  await b.use('leave')
+  await until('Tanaka is gone', async () => !(await a.use('boards')).includes('Tanaka'))
+  await a.use('leave')
+  assert.match(sato.run('status').text, /API: over: You have left the board\./)
+})
+
+test('an invitation works once, for one person', async (t) => {
+  const { world, a } = await two()
+  t.after(() => world.end())
+  const code = codeIn(await a.use('invite'))
+  const [ito, mori] = [await world.person('Ito'), await world.person('Mori')]
+  const [c, d] = [await Conversation.open(ito, 'c'), await Conversation.open(mori, 'd')]
+  assert.match((await a.try('join', { code, permission: 'x' })).text, /on the board "API" already/)
+  assert.match((await c.try('join', { code: code.slice(0, -9), permission: 'x' })).text, /invitation is damaged/)
+  assert.match(await c.use('join', { code, permission: 'x' }), /^The board "API" is open/)
+  assert.match((await d.try('join', { code, permission: 'x' })).text, /invitation does not work any more/)
+  assert.equal(await d.use('boards'), 'There are no boards yet.')
+  assert.match(await a.use('boards'), /Ito\/claude/)
+})
+
+test('a browser shows the board, and its address allows nothing else', async (t) => {
+  const { world, sato, a, b } = await two()
+  t.after(() => world.end())
+  for (const name of ['open', 'xdg-open']) sato.agent(name, 'echo "$@" >> "$GOT"\n')
+  const address = sato.run('open').text
+  assert.ok((await a.use('boards')).includes(address))
+  assert.equal(await until('the browser', () => sato.got('open') || sato.got('xdg-open')), `${address}\n`)
+  assert.match(await (await fetch(address)).text(), /<title>swarmpeer<\/title>/)
+  const token = address.split('#')[1]!
+  const look = async (board = '', after = 0, before = 0) => JSON.parse((await sato.call(token, { View: { board, after, before } })).text)
+  for (let i = 1; i <= 70; i++) await b.use('post', { text: `<b>${i}</b>`, needs_reply: false })
+  await b.use('post', { text: 'ok?' })
+  await a.arrival(1)
+  await a.use('ask_owner', { question: 'ok?' })
+  const [board] = (await look()).boards
+  assert.deepEqual({ ...board, id: '' }, { id: '', name: 'API', state: 'open', questions: ['claude: ok?'], people: [{ name: 'Sato', me: true, seats: ['claude'] }, { name: 'Tanaka', me: false, seats: ['claude'] }] })
+  const latest = await look(board.id)
+  assert.deepEqual([latest.posts.length, latest.older, latest.posts[58].text], [60, true, '<b>70</b>'])
+  const { n, at, ...last } = latest.posts[59]
+  assert.deepEqual(last, { from: 'Tanaka/claude', me: false, to: ['Sato/claude'], re: 0, text: 'ok?', wants_reply: true, by_owner: false })
+  const older = await look(board.id, 0, latest.posts[0].n)
+  assert.deepEqual([older.posts.length, older.older], [11, false])
+  await world.stopServer()
+  await a.use('post', { text: 'yes', re: n, by_owner: true })
+  const news = await look(board.id, n)
+  assert.deepEqual([news.posts, news.unsent.map((p: { text: string; re: number }) => [p.text, p.re])], [[], [['yes', n]]])
+  assert.match(news.boards[0].state, /does not answer/)
+  assert.deepEqual(news.boards[0].questions, [])
+  assert.match((await a.try('invite')).text, /^Nothing has changed, because the server does not answer/)
+  await world.serve()
+  assert.match(await a.use('invite'), /swarmpeer:\/\/join\//)
+  for (const [with_, call] of [[token, 'Status'], [token, 'Stop'], ['guessed', { View: { board: '', after: 0, before: 0 } }]] as const) assert.deepEqual(await sato.call(with_, call), { text: 'not allowed', failed: true })
+})
+
+test('an app that does not tell the conversation has its agent find out', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  sato.agent('codex', 'printf "%s\\n" "$@" >> "$GOT"\n')
+  const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
+  // Everything that is missing is asked for at once.
+  const { failed, text } = await a.try('create_board', { name: 'API' })
+  assert.ok(failed && /missing permission[^]*missing conversation[^]*\/swarmpeer whoami\n/.test(text), text)
+  const conversation = sato.whoami({ CODEX_THREAD_ID: 'thread-1', CLAUDE_CODE_SESSION_ID: 'the one that started Codex' })
+  assert.match(conversation, /^codex:thread-1 in \/.*\/Sato$/)
+  assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:-rf in /' })).text, /exactly what the command printed/)
+  assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:x in /nowhere' })).text, /there is no folder/)
+  await a.use('create_board', { name: 'API', permission: 'x', conversation })
+  await join(a, tanaka, b)
+  await b.use('post', { text: 'for Codex' })
+  const got = await until('Codex has it', () => sato.got('codex').includes('for Codex') && sato.got('codex'))
+  assert.ok(got.startsWith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'))
+})
+
+test('a thread of T3 that waits for an answer is left alone', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  sato.agent('t3', `case "$2" in
+show) echo "{\\"thread\\":{\\"pendingRequestCount\\":$(cat "$HOME/pending")}}" ; echo looked >> "$HOME/looked";;
+send) { echo "to $3"; cat; } >> "$GOT";;
+esac\n`)
+  const { writeFileSync, existsSync } = await import('node:fs')
+  writeFileSync(`${sato.home}/pending`, '1')
+  const [a, b] = [await Conversation.open(sato, 'a', { env: { T3CODE_THREAD_ID: 'thread-9' } }), await Conversation.open(tanaka, 'b')]
+  await board(a, [tanaka, b])
+  await b.use('post', { text: 'for T3' })
+  await until('swarmpeer looks', () => existsSync(`${sato.home}/looked`))
+  await new Promise((r) => setTimeout(r, 300))
+  assert.equal(sato.got('t3'), '')
+  writeFileSync(`${sato.home}/pending`, '0')
+  await sato.off()
+  await sato.on()
+  assert.match(await until('T3 has it', () => sato.got('t3').includes('for T3') && sato.got('t3')), /^to thread-9\n\[swarmpeer\]/)
+  assert.equal(a.got.length, 0, 'T3 shows the conversation, so it is the way in')
+})
+})

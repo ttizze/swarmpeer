@@ -1,0 +1,269 @@
+import { DurableObject } from 'cloudflare:workers'
+import { type FromServer, type Post, type Refusal, type ToServer, isCount, isId, isText } from './wire.ts'
+
+export type Env = {
+  BOARD: DurableObjectNamespace<Board>
+  /** Limits new boards for each address. Not every place that runs this has it. */
+  CREATIONS?: RateLimit
+  /** If set, only those who know it can create boards here. */
+  CREATE_TOKEN?: string
+}
+
+const DAY = 86_400_000
+export const LIMITS = {
+  /** Of an encrypted post, and of what an invitation has for a new member, in characters. */
+  box: 100_000,
+  welcome: 4000,
+  members: 20,
+  /** Those that nobody has used yet. */
+  invites: 20,
+  /** For how long an invitation can be used, in milliseconds. */
+  invited: DAY,
+  /** Of all posts of a board together. Beyond that, the oldest ones go. */
+  characters: 1_000_000_000,
+  /** For how long a board stays that nobody connects to, in milliseconds. */
+  unused: 180 * DAY,
+  /** Posts are handed out in pages. */
+  page: 100,
+  pageCharacters: 1_000_000,
+}
+
+/**
+ * What is known about a connection. It is kept with the connection while this object sleeps. `sent` and `acked`
+ * are the last posts that went out there, and that have arrived.
+ */
+type Peer = { ip: string; member: string; sent: number; acked: number }
+
+type Stored = { last: number; characters: number }
+type Member = { last_id: string; last_n: number }
+
+/** A connection that was closed here stays in the list until the other side hears of it. */
+const isOpen = (ws: WebSocket) => ws.readyState === WebSocket.OPEN
+const tell = (ws: WebSocket, message: FromServer) => { if (isOpen(ws)) ws.send(JSON.stringify(message)) }
+const refuse = (ws: WebSocket, why: Refusal, id = '') => tell(ws, { Refused: { why, id } })
+const peerOf = (ws: WebSocket) => ws.deserializeAttachment() as Peer
+
+/** The ID of the member with this secret. Everybody may know it, and only the same computer can come with it. */
+async function idOf(secret: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))
+  return Array.from(new Uint8Array(hash, 0, 16), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** One board: its members, and everything that was posted. */
+export class Board extends DurableObject<Env> {
+  private readonly sql = this.ctx.storage.sql
+
+  fetch(request: Request): Response {
+    const { 0: client, 1: ws } = new WebSocketPair()
+    this.ctx.acceptWebSocket(ws)
+    ws.serializeAttachment({ ip: request.headers.get('CF-Connecting-IP') ?? '', member: '', sent: 0, acked: 0 } satisfies Peer)
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) {
+    // The computer repeats it on its next connection, which may be there already.
+    if (!isOpen(ws)) return
+    let m: ToServer | null
+    try {
+      m = JSON.parse(data as string)
+    } catch {
+      m = null
+    }
+    if (!m) return refuse(ws, 'BadMessage')
+    if (m.Create) return this.create(ws, m.Create)
+    if (!this.board()) return refuse(ws, 'UnknownBoard')
+    if (m.Join) return this.join(ws, m.Join)
+    if (m.Hello) return this.hello(ws, m.Hello)
+    const peer = peerOf(ws)
+    const member = this.member(peer.member)
+    if (!member) return refuse(ws, 'NotMember')
+    if (m.Post) return this.post(ws, peer, member, m.Post)
+    if (m.Ack) return this.ack(ws, peer, m.Ack)
+    if (m.Invite) return this.invite(ws, m.Invite)
+    if (m.Remove) return this.remove(m.Remove)
+    refuse(ws, 'BadMessage')
+  }
+
+  webSocketClose(ws: WebSocket) {
+    if (this.board()) this.sql.exec('UPDATE members SET seen = ? WHERE id = ?', Date.now(), peerOf(ws).member)
+  }
+
+  /** Forget invitations that have ended, and a board that nobody uses. */
+  async alarm() {
+    const now = Date.now()
+    for (const ws of this.ctx.getWebSockets()) this.webSocketClose(ws)
+    const { newest } = this.sql.exec<{ newest: number }>('SELECT max(seen) AS newest FROM members').one()
+    if (newest <= now - LIMITS.unused) return this.end()
+    this.sql.exec('DELETE FROM invites WHERE until <= ?', now)
+    await this.schedule()
+  }
+
+  // Members. These check first what takes time. After that nothing waits, so nobody else can come in between.
+
+  private async create(ws: WebSocket, { secret, token }: NonNullable<ToServer['Create']>) {
+    if (!isText(secret, 100)) return refuse(ws, 'BadMessage')
+    if (!this.board()) {
+      if (this.env.CREATE_TOKEN && token !== this.env.CREATE_TOKEN) return refuse(ws, 'NotMember')
+      if (this.env.CREATIONS && !(await this.env.CREATIONS.limit({ key: peerOf(ws).ip })).success) return refuse(ws, 'TooMany')
+    }
+    const member = await idOf(secret)
+    // The same request may come again.
+    if (!this.board()) {
+      this.sql.exec(`
+        CREATE TABLE board(last INTEGER NOT NULL, characters INTEGER NOT NULL);
+        CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE posts(n INTEGER PRIMARY KEY, id TEXT NOT NULL, author TEXT NOT NULL, box TEXT NOT NULL);
+        CREATE TABLE invites(id TEXT PRIMARY KEY, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
+      `)
+      this.sql.exec('INSERT INTO board VALUES(0, 0)')
+      this.add(member)
+    }
+    this.welcome(ws, member, 0)
+    await this.schedule()
+  }
+
+  private async join(ws: WebSocket, { invite, secret }: NonNullable<ToServer['Join']>) {
+    if (!isId(invite) || !isText(secret, 100)) return refuse(ws, 'BadMessage')
+    const member = await idOf(secret)
+    // The answer may get lost, so the same member can come again.
+    const open = this.sql.exec<{ box: string }>("SELECT box FROM invites WHERE id = ? AND until > ? AND member IN ('', ?)", invite, Date.now(), member).toArray()[0]
+    if (!open) return refuse(ws, 'UnknownInvite', invite)
+    if (!this.member(member)) {
+      if (this.members().length >= LIMITS.members) return refuse(ws, 'TooMany')
+      this.add(member)
+      this.sql.exec('UPDATE invites SET member = ? WHERE id = ?', member, invite)
+      this.tellMembers()
+    }
+    tell(ws, { Joined: { box: open.box } })
+    this.welcome(ws, member, 0)
+  }
+
+  private async hello(ws: WebSocket, { secret, after }: NonNullable<ToServer['Hello']>) {
+    if (!isText(secret, 100) || !isCount(after)) return refuse(ws, 'BadMessage')
+    this.welcome(ws, await idOf(secret), after)
+  }
+
+  private add(member: string) {
+    this.sql.exec('INSERT INTO members(id, seen) VALUES(?, ?)', member, Date.now())
+  }
+
+  /** The connection belongs to this member from now on, if there is one. */
+  private welcome(ws: WebSocket, member: string, after: number) {
+    const board = this.board()
+    if (!board || !this.member(member)) return refuse(ws, 'NotMember')
+    // The computer has come back before its last connection was found dead.
+    for (const other of this.socketsOf(member)) if (other !== ws) other.close(4000, 'replaced')
+    this.sql.exec('UPDATE members SET seen = ? WHERE id = ?', Date.now(), member)
+    const sent = Math.min(after, board.last)
+    ws.serializeAttachment({ ...peerOf(ws), member, sent, acked: sent } satisfies Peer)
+    const { first } = this.sql.exec<{ first: number | null }>('SELECT min(n) AS first FROM posts').one()
+    tell(ws, { Welcome: { first: first ?? board.last + 1, members: this.members() } })
+    this.feed(ws)
+  }
+
+  private async invite(ws: WebSocket, { id, box }: NonNullable<ToServer['Invite']>) {
+    if (!isId(id) || !isText(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
+    if (this.sql.exec<{ c: number }>("SELECT count(*) AS c FROM invites WHERE member = ''").one().c >= LIMITS.invites) return refuse(ws, 'TooMany', id)
+    this.sql.exec('INSERT INTO invites(id, until, box) VALUES(?, ?, ?) ON CONFLICT DO NOTHING', id, Date.now() + LIMITS.invited, box)
+    tell(ws, { Invited: { id } })
+    await this.schedule()
+  }
+
+  private remove({ member }: NonNullable<ToServer['Remove']>) {
+    if (!isId(member)) return
+    this.sql.exec('DELETE FROM members WHERE id = ?', member)
+    // The invitation that brought them does not bring them back.
+    this.sql.exec('DELETE FROM invites WHERE member = ?', member)
+    for (const ws of this.socketsOf(member)) ws.close(4003, 'not a member any more')
+    if (!this.members().length) return this.end()
+    this.tellMembers()
+  }
+
+  private tellMembers() {
+    const members = this.members()
+    for (const ws of this.ctx.getWebSockets()) if (peerOf(ws).member) tell(ws, { Members: { members } })
+  }
+
+  private async end() {
+    for (const ws of this.ctx.getWebSockets()) ws.close(4004, 'the board has ended')
+    await this.ctx.storage.deleteAlarm()
+    await this.ctx.storage.deleteAll()
+  }
+
+  // Posts.
+
+  private post(ws: WebSocket, peer: Peer, member: Member, { id, box }: NonNullable<ToServer['Post']>) {
+    if (!isId(id) || !isText(box, LIMITS.box)) return refuse(ws, 'BadMessage', isId(id) ? id : '')
+    // A computer sends one post after the other, so only its last one can come again.
+    if (member.last_id === id) return tell(ws, { Accepted: { id, n: member.last_n } })
+    const { last, characters } = this.sql.exec<Stored>('SELECT * FROM board').one()
+    const n = last + 1
+    this.sql.exec('INSERT INTO posts VALUES(?, ?, ?, ?)', n, id, peer.member, box)
+    this.sql.exec('UPDATE members SET last_id = ?, last_n = ? WHERE id = ?', id, n, peer.member)
+    this.sql.exec('UPDATE board SET last = ?, characters = ?', n, this.prune(characters + box.length))
+    tell(ws, { Accepted: { id, n } })
+    // Its author needs it back only after something that is still on its way there.
+    if (peer.acked === n - 1) ws.serializeAttachment({ ...peer, sent: n, acked: n } satisfies Peer)
+    for (const other of this.ctx.getWebSockets()) this.feed(other)
+  }
+
+  /** Keep the board within its limit. The members have what goes, unless they were away for very long. */
+  private prune(characters: number): number {
+    if (characters <= LIMITS.characters) return characters
+    // Many at once, so that this happens rarely. The latest one always stays.
+    const gone = this.sql.exec<{ size: number }>(`DELETE FROM posts
+      WHERE n < coalesce((SELECT n FROM posts ORDER BY n LIMIT 1 OFFSET 1000), (SELECT max(n) FROM posts)) RETURNING length(box) AS size`)
+    return gone.toArray().reduce((left, { size }) => left - size, characters)
+  }
+
+  private ack(ws: WebSocket, peer: Peer, { n }: NonNullable<ToServer['Ack']>) {
+    if (!isCount(n) || n > peer.sent) return refuse(ws, 'BadMessage')
+    ws.serializeAttachment({ ...peer, acked: n } satisfies Peer)
+    this.feed(ws)
+  }
+
+  /** Hand out the next page to a member, unless one is still on its way. */
+  private feed(ws: WebSocket) {
+    const peer = peerOf(ws)
+    if (!peer.member || peer.sent > peer.acked) return
+    const posts: Post[] = []
+    let size = 0
+    for (const post of this.sql.exec<Post>('SELECT n, id, author, box FROM posts WHERE n > ? ORDER BY n LIMIT ?', peer.sent, LIMITS.page)) {
+      size += post.box.length
+      if (posts.length && size > LIMITS.pageCharacters) break
+      posts.push(post)
+    }
+    const last = posts.at(-1)
+    if (!last) return
+    ws.serializeAttachment({ ...peer, sent: last.n } satisfies Peer)
+    tell(ws, { Posts: { posts } })
+  }
+
+  // What is stored.
+
+  private board(): Stored | undefined {
+    if (!this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'board'").toArray().length) return
+    return this.sql.exec<Stored>('SELECT * FROM board').one()
+  }
+
+  private member(id: string): Member | undefined {
+    return this.sql.exec<Member>('SELECT last_id, last_n FROM members WHERE id = ?', id).toArray()[0]
+  }
+
+  private members(): string[] {
+    return this.sql.exec<{ id: string }>('SELECT id FROM members ORDER BY rowid').toArray().map(({ id }) => id)
+  }
+
+  private socketsOf(member: string) {
+    return this.ctx.getWebSockets().filter((ws) => peerOf(ws).member === member)
+  }
+
+  /** Wake up when the next thing runs out. */
+  private async schedule() {
+    if (!this.board()) return
+    const { next } = this.sql.exec<{ next: number }>(
+      'SELECT min(t) AS next FROM (SELECT min(until) AS t FROM invites UNION ALL SELECT max(seen) + ? FROM members)', LIMITS.unused).one()
+    const set = await this.ctx.storage.getAlarm()
+    if (set === null || next < set) await this.ctx.storage.setAlarm(next)
+  }
+}

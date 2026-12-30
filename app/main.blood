@@ -1,0 +1,105 @@
+/// swarmpeer: boards where the AIs of different people work together.
+namespace swarmpeer
+
+const VERSION: str = "0.1.0"
+
+/// Boards where the AIs of different people work together. Your AI does the rest: tell it to create a board, or
+/// give it an invitation.
+@derive(cli.Command)
+priv enum Args {
+    /// Start the service of this computer with every login, and give its tools to your AIs.
+    Install
+    /// Undo what `install` has done. Your boards stay.
+    Uninstall
+    /// Run the service of this computer in this terminal.
+    Run {
+        /// Go on without the terminal.
+        background: bool = false
+    }
+    /// Serve the tools for an AI on stdin and stdout.
+    Mcp
+    /// Print which conversation runs this. An AI does so when it is told to.
+    Whoami
+    /// Run beside the Antigravity app, which starts this.
+    Sidecar
+    /// Watch the boards in a browser.
+    Open
+    /// Show the boards here.
+    Status
+    /// Choose the server for new boards.
+    Server {
+        /// Like wss://boards.example.com
+        @cli.Command(positional: true)
+        address: str
+        /// What the server wants to know before it creates a board.
+        token: Option<str>
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, NetSys } {
+        let args = cli.try_parse_env_as<Args>("swarmpeer", "swarmpeer $VERSION") catch { usage => return cli.report(usage) }
+        run(args) catch { Denied { why } => {
+            std.sys.Stdio.eprintln("Error: $why")
+            1
+        } }
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { Denied } {
+    // A sandbox may allow nothing but this.
+    if args is .Whoami { return show(Reply { text: Identity.of_command().write(), failed: false }) }
+    let p = Profile.open()?
+    let own_path = std.sys.Process.self_path() ?? "swarmpeer"
+    match args {
+        .Install => return show(install(p, own_path)?)
+        .Uninstall => return show(Reply { text: uninstall(p, own_path)?, failed: false })
+        .Run { background: true } => run_in_background(p, own_path)?
+        .Run { .. } => {
+            // The one before may need a moment to end.
+            let lock = std.sys.Fs.lock_path_within(p.file("service"), std.time.seconds(3)) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => fail Denied { why: "the swarmpeer service runs already" }
+                std.sys.IoError { kind, .. } => fail Denied { why: "cannot lock ${p.home}: ${kind.message()}" }
+            }
+            defer std.sys.Fs.Lock.release(move lock)
+            let database = p.file("boards.db")
+            try {
+                provide { sql.sqlite.Open(database, .{}) } { serve(move p, own_path)? }
+            } catch {
+                Denied { why } => fail Denied { why }
+                e => fail Denied { why: "the database $database cannot be used: $e" }
+            }
+        }
+        .Mcp => serve_mcp(p)?
+        .Whoami => ()
+        .Sidecar => stay_beside(p, Caller.of_sidecar())
+        .Status => return show(ask(p, .Status)?)
+        .Open => return open_page(p)?
+        .Server { address, token } => {
+            let settings = p.settings()?
+            settings.server = checked_server(address)?
+            settings.token = (token ?? "").clone()
+            p.save("settings.json", std.json.encode(settings))?
+            return show(Reply { text: "New boards are created at ${settings.server}.", failed: false })
+        }
+    }
+    0
+}
+
+/// Show the boards in the user's browser. Where there is none, the address has to be enough.
+priv fn open_page(p: Profile) -> u8 needs { NetSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Denied } {
+    let _ = ask(p, .Status)?
+    let page = p.control()?.page()
+    let _ = try start_apart(match std.os.target() {
+        .MacOs => ["open", page.clone()]
+        .Windows => ["rundll32", "url.dll,FileProtocolHandler", page.clone()]
+        _ => ["xdg-open", page.clone()]
+    }, p.home)
+    show(Reply { text: page, failed: false })
+}
+
+priv fn show(reply: Reply) -> u8 needs { std.sys.Stdio } {
+    if reply.failed { std.sys.Stdio.eprintln("Error: ${reply.text}"); return 1 }
+    std.sys.Stdio.write_out("${reply.text}\n") catch { _ => return 1 }
+    0
+}

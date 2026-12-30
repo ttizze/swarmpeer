@@ -1,0 +1,261 @@
+/// The service of this computer: it keeps the boards, talks with their servers and hands posts to conversations.
+/// One loop decides everything, one event after the other. What must survive is in the database. The rest only
+/// says what is going on at the moment, and `plan` finds out again what has to be done. All that an event changes
+/// is saved together, and only then something goes out. So the service can end at any moment.
+namespace swarmpeer
+
+bundle Here = { NetSys, sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// The conversation with the server of one board.
+priv struct Line {
+    board: str
+    /// 0 while there is no connection.
+    id: u64 = 0
+    /// Whether the server knows this member.
+    ready: bool = false
+    /// When to connect again, and after how many failures.
+    again: u64 = 0
+    failures: u64 = 0
+    /// The post that is on its way. The server takes one after the other.
+    sending: str = ""
+}
+
+/// Posts that a conversation is being given by a program.
+priv struct Turn {
+    id: u64
+    seat: Seat
+    step: Step
+    /// What the program has put out.
+    said: str = ""
+}
+priv enum Step {
+    /// T3 says whether the thread waits for an answer. If it does not, it gets this.
+    Looking { text: str }
+    /// A command takes the text.
+    Giving
+    Talking { acp: Acp }
+}
+
+/// A tool that waits for a server. If it knows already what to say then, that is `answer`.
+priv struct Waiter { call: u64, until: u64, goal: Goal, answer: str = "" }
+@derive(Eq)
+priv enum Goal {
+    /// The server answers again. Then this call can be handled.
+    Reachable { board: str, text: str }
+    Opened { board: str }
+    Invited { id: str }
+    Removed { board: str, member: str }
+    Posted { board: str, id: str }
+}
+
+/// A seat that has to wait before the next attempt, and how often it has failed.
+priv struct Rest { seat: str, until: u64, failures: u64 }
+
+/// A program of swarmpeer that runs as long as an app is open.
+priv struct OpenOne { call: u64, caller: Caller }
+
+/// What goes out.
+priv enum Effect {
+    Connect { id: u64, url: str }
+    Run { id: u64, program: Program }
+    /// Write to a socket on this computer.
+    Tell { id: u64, path: str, text: str }
+    Send { id: u64, text: str }
+    Close { id: u64 }
+    Answer { call: u64, reply: Reply }
+}
+
+/// What a program on this computer gets back.
+@derive(std.Json)
+pub struct Reply { text: str, failed: bool }
+
+pub struct Service {
+    priv net: u64
+    priv profile: Profile
+    /// Where programs of this computer reach it, and what proves that they are those of its user.
+    priv control: Control
+    /// The program that is running here.
+    priv own_path: str
+    /// When it began.
+    priv started: u64
+    /// Numbers connections and programs.
+    priv last: u64 = 0
+    priv lines: Vec<Line> = []
+    priv turns: Vec<Turn> = []
+    priv waiters: Vec<Waiter> = []
+    priv rests: Vec<Rest> = []
+    priv open: Vec<OpenOne> = []
+    /// What the owner was told already, so that it is not told again and again.
+    priv told: Vec<str> = []
+    /// What goes out as soon as everything is saved.
+    priv effects: Vec<Effect> = []
+    priv ends: bool = false
+}
+
+/// In milliseconds. For how long a tool waits for a server.
+priv const PATIENCE: u64 = 8000
+priv const MINUTE: u64 = 60000
+
+/// Milliseconds, for waiting.
+priv fn moment() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+/// Seconds since 1970, by the clock of this computer.
+fn wall_time() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1000000000, 0).to_u64() }
+
+/// What happened, for when something goes wrong. It has parts of posts, so only the owner can read it.
+fn Service.log(s: Service, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} $text"
+    std.sys.Stdio.eprintln(line)
+    s.profile.add_to_log(line)
+}
+
+/// Run until somebody ends this.
+pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqlite } fails { Denied, sql.Error } {
+    // A receipt promises that a post is saved, so it has to survive a loss of power.
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.exec_script(SCHEMA)?
+    for b in boards()? { for seat in seats(b.id)? { set_tried(b.id, seat.name)? } }
+    // A browser that shows the boards goes on with the same address.
+    let control = profile.control() catch { Denied { .. } => Control { port: 0, token: random_id(), view: random_id() } }
+    let net = NetSys.start()
+    control.port = if net == 0 { 0 } else { NetSys.listen(net, control.port) }
+    if control.port == 0 { fail Denied { why: "this system does not allow connections" } }
+    profile.save("service.json", std.json.encode(control))?
+    let s = Service { net, control, own_path: own_path.clone(), started: moment(), profile: move profile }
+    s.profile.begin_log()
+    s.log("swarmpeer $VERSION runs")
+    let event: Option<Event> = .None
+    while true {
+        sql.tx { tx => provide { sql.InTx(tx.id()) } {
+            if event is .Some(event) { s.handle(event)? }
+            s.stop_waiting()
+            s.plan()?
+        } }?
+        for effect in s.effects { effect.perform(net) }
+        s.effects.clear()
+        if s.ends {
+            // The one who wants that waits for an answer.
+            std.sys.Clock.sleep(std.time.millis(200))
+            return
+        }
+        event = next_event(net, s.patience())
+    }
+}
+
+priv fn Effect.perform(e: Effect, net: u64) needs { NetSys } {
+    match e {
+        .Connect { id, url } => NetSys.connect(net, id, url)
+        .Run { id, program } => NetSys.run(net, id, std.json.encode(program))
+        .Tell { id, path, text } => NetSys.tell(net, id, path, text)
+        .Send { id, text } => NetSys.send(net, id, text)
+        .Close(id) => NetSys.close(net, id)
+        .Answer { call, reply } => NetSys.answer(net, call, std.json.encode(reply))
+    }
+}
+
+fn Service.handle(mut s: Service, event: Event) needs { Here } fails { sql.Error } {
+    match event {
+        .Text { id, text } => {
+            if s.lines.find_index({ l => l.id == id }) is .Some(at) { s.heard(at, text)? }
+            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { s.turn_said(at, text)? }
+        }
+        .Closed { id, code, why } => {
+            s.effects.push(.Close(id))
+            if s.lines.find_index({ l => l.id == id }) is .Some(at) { s.lost_line(at, why) }
+            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { s.turn_ended(at, code, why)? }
+        }
+        .Called { call, text } => s.called(call, text)?
+        .Gone(call) => {
+            s.open.retain({ o => o.call != call })
+            s.waiters.retain({ w => w.call != call })
+        }
+    }
+}
+
+/// Start whatever can go on now.
+fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
+    let now = moment()
+    let all = [b.clone() for b in boards()? if b.stage != "over"]
+    for l in s.lines { if l.id != 0 && !all.any({ b => b.id == l.board }) { s.effects.push(.Close(l.id)) } }
+    s.lines.retain({ l => all.any({ b => b.id == l.board }) })
+    for b in all {
+        let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
+        if at == s.lines.len() { s.lines.push(Line { board: b.id.clone() }) }
+        if s.lines[at].id == 0 && s.lines[at].again <= now { s.connect(at, b) }
+        if s.lines[at].ready { s.send_next(at, b)? }
+        if b.stage == "open" { s.begin_turns(b)? }
+    }
+}
+
+/// How long nothing has to be done without an event.
+fn Service.patience(s: Service) -> u64 needs { std.sys.Clock } {
+    // Once an hour is enough for what depends on the date.
+    let next = moment() + 60 * MINUTE
+    for l in s.lines { if l.id == 0 { next = std.num.min(next, l.again) } }
+    for w in s.waiters { next = std.num.min(next, w.until) }
+    for r in s.rests { if r.until > moment() { next = std.num.min(next, r.until) } }
+    std.u64.saturating_sub(next, moment()) + 1
+}
+
+fn Service.stop_waiting(mut s: Service) needs { std.sys.Clock } {
+    let now = moment()
+    let late = [w.clone() for w in s.waiters if w.until <= now]
+    s.waiters.retain({ w => w.until > now })
+    for w in late {
+        match w.goal {
+            .Opened { .. } => s.answer(w.call, "Saved. The server does not answer at the moment. The board opens by itself once it does.", false)
+            .Posted { .. } => s.answer(w.call, "Saved. The server does not answer at the moment. The post is sent by itself once it does, so do not post it again.", false)
+            .Removed { .. } => s.answer(w.call, "The server has not confirmed it yet. `boards` shows who is still there.", true)
+            _ => s.answer(w.call, "Nothing has changed, because the server does not answer at the moment. Try again later.", true)
+        }
+    }
+}
+
+/// Handle the calls that need the server of a board, now that it answers or will never do so.
+fn Service.go_on(mut s: Service, board: str) needs { Here } fails { sql.Error } {
+    let waiting = [w.clone() for w in s.waiters if w.goal is .Reachable { board: wanted, .. } && wanted == board]
+    s.waiters.retain({ w => !waiting.any({ other => other.call == w.call }) })
+    for w in waiting { if w.goal is .Reachable { text, .. } { s.called(w.call, text)? } }
+}
+
+/// Tell the tools that wait for something how it went. Without a text, they know what to say.
+fn Service.reached(mut s: Service, goal: Goal, text: str, failed: bool) {
+    let done = [w.clone() for w in s.waiters if w.goal == goal]
+    s.waiters.retain({ w => w.goal != goal })
+    for w in done { s.answer(w.call, if text == "" { w.answer } else { text }, failed) }
+}
+
+fn Service.answer(mut s: Service, call: u64, text: str, failed: bool) { s.effects.push(.Answer { call, reply: Reply { text: text.clone(), failed } }) }
+
+fn Service.number(mut s: Service) -> u64 {
+    s.last += 1
+    s.last
+}
+
+/// Start a program. What it puts out, and its end, are events with the number that this returns.
+fn Service.start(mut s: Service, move program: Program) -> u64 {
+    let id = s.number()
+    s.effects.push(.Run { id, program })
+    id
+}
+
+/// Show the owner something that needs no answer.
+fn Service.notify(mut s: Service, board: str, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.log("$board: $text")
+    if !s.settings().notifications { return }
+    if notification(board, begun(text, 300)) is .Some(program) { let _ = s.start(program) }
+}
+
+/// They are read whenever they are needed, because a command may change them.
+fn Service.settings(s: Service) -> Settings needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.profile.settings() catch { Denied { why } => {
+        s.log(why)
+        Settings {}
+    } }
+}
+
+/// The same, but only once.
+fn Service.notify_once(mut s: Service, key: str, board: str, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if s.told.contains(key) { return }
+    s.told.push(key.clone())
+    s.notify(board, text)
+}

@@ -1,0 +1,90 @@
+"""The Windows program in Wine: two people, a board, and an installation. `just check-windows` runs it in Docker.
+
+There is no working PowerShell in Wine, so notifications and the usual way to start the service are not covered.
+On a Mac, Wine itself ends now and then with "rosetta error: invalid gdt selector index". That is no failure of swarmpeer.
+"""
+import json, os, re, subprocess, sys, threading, time
+EXE = '/tmp/people/swarmpeer.exe'
+win = lambda p: 'Z:' + p.replace('/', '\\')
+# Wine's own PowerShell does nothing, and reports that all of it went well. So there should be none.
+BASE = {'HOME': '/root', 'WINEPREFIX': '/tmp/w', 'WINEDEBUG': '-all', 'WINEDLLOVERRIDES': 'powershell.exe=n', 'PATH': os.environ['PATH']}
+def until(what, look, seconds=40):
+    end = time.time() + seconds
+    while time.time() < end:
+        found = look()
+        if found: return found
+        time.sleep(0.2)
+    sys.exit(f'FAILED: {what} did not happen')
+def read(path): return open(path, encoding='utf8', errors='replace').read() if os.path.exists(path) else ''
+class Person:
+    def __init__(s, name):
+        s.name, s.home = name, f'/tmp/people/{name}'
+        os.makedirs(s.home + '/data'); os.makedirs(s.home + '/bin')
+        s.env = {**BASE, 'SWARMPEER_HOME': win(s.home + '/data'), 'WINEPATH': win(s.home + '/bin'), 'GOT': win(s.home + '/got')}
+        json.dump({'name': name, 'server': 'ws://127.0.0.1:8787', 'token': '', 'notifications': False}, open(s.home + '/data/settings.json', 'w'))
+        subprocess.run(['cp', '/from/target/standin.exe', s.home + '/bin/codex.exe'], check=True)
+        s.service = subprocess.Popen(['wine', EXE, 'run'], env=s.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=s.home)
+        until(name + "'s service", lambda: s.run('status')[0] == 0)
+    def run(s, *args, **env):
+        # Wine itself hands its error output to everything that it starts, so a pipe there would never end.
+        r = subprocess.run(['wine', EXE, *args], env={**s.env, **env}, stdout=subprocess.PIPE, stderr=open('/tmp/people/err', 'wb'), cwd=s.home, timeout=60)
+        return r.returncode, (r.stdout.decode('utf8', 'replace') + read('/tmp/people/err')).strip()
+class Conversation:
+    def __init__(s, person, app):
+        s.n, s.answers = 0, {}
+        s.p = subprocess.Popen(['wine', EXE, 'mcp'], env=person.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=person.home)
+        threading.Thread(target=s.listen, daemon=True).start()
+        s.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': app, 'version': '1'}})
+        s.write({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+    def listen(s):
+        for line in s.p.stdout: m = json.loads(line); s.answers[m.get('id')] = m
+    def write(s, m): s.p.stdin.write((json.dumps(m) + '\n').encode()); s.p.stdin.flush()
+    def call(s, method, params):
+        s.n += 1; n = s.n; s.write({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': params})
+        return until(method, lambda: s.answers.get(n))
+    def use(s, tool, **args):
+        r = s.call('tools/call', {'name': tool, 'arguments': args})['result']
+        text = r['content'][0]['text']
+        if r.get('isError'):
+            for n in ('Sato', 'Tanaka'): print('---', n, read(f'/tmp/people/{n}/data/log')[-900:])
+            print(subprocess.run('ps aux | grep -c "[s]warmpeer.exe run"', shell=True, capture_output=True).stdout.decode()); sys.exit(f'FAILED: {tool}: {text}')
+        return text
+subprocess.run(['wineserver', '-p'], env=BASE); keep = subprocess.Popen(['wine', 'cmd', '/c', 'ping -n 999 127.0.0.1 >nul'], env=BASE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(4)
+os.makedirs('/tmp/people'); subprocess.run(['cp', '/from/target/public/swarmpeer-windows-x64.exe', EXE], check=True)
+subprocess.run(['wine', 'reg', 'add', r'HKCU\Software\Wine', '/v', 'Version', '/d', 'win10', '/f'], env=BASE, capture_output=True)
+profile = '/tmp/w/drive_c/users/root'
+os.makedirs(profile + '/.t3/bin', exist_ok=True)
+open(profile + '/.t3/bin/t3.cmd', 'w').write('@"Z:\\from\\target\\standin.exe" %*\r\n')
+sato, tanaka = Person('Sato'), Person('Tanaka')
+print('services run:', read(sato.home + '/data/log').splitlines()[0])
+a, b = Conversation(sato, 'codex-mcp-client'), Conversation(tanaka, 'some-app')
+who = sato.run('whoami', CODEX_THREAD_ID='thread-1')[1]; whob = tanaka.run('whoami', T3CODE_THREAD_ID='mcp:12%3A')[1]
+print('whoami:', who, '|', whob)
+print(a.use('create_board', name='API', permission='話してよい', conversation=who))
+code = re.search(r'swarmpeer://\S+', a.use('invite')).group()
+b.use('join', code=code, permission='x', conversation=whob)
+until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))
+print(b.use('post', text='いつ公開？\n"引用" %PATH%'))
+got = until('Codex has it', lambda: '=====' in read(sato.home + '/got') and read(sato.home + '/got'))
+assert got.startswith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]') and 'text: "いつ公開？\\n\\"引用\\" %PATH%"' in got, got
+print('codex.exe got it, with all of its lines')
+print(a.use('post', text='金曜です', re=int(re.search(r're (\d+)', got).group(1))))
+got = until('T3 has it', lambda: '=====' in read(tanaka.home + '/got') and read(tanaka.home + '/got'))
+assert got.startswith('thread\nsend\nmcp:12%3A\n-\n[swarmpeer]') and 'text: "金曜です"' in got, got
+print('t3.cmd got the answer on stdin')
+# Installation. There is no PowerShell here, so the other way starts the service.
+sato.service.kill(); subprocess.run(['pkill', '-f', 'swarmpeer.exe'])
+time.sleep(1)
+def expect(command, wanted, code=0):
+    got = sato.run(command)
+    if got[0] != code or not got[1].startswith(wanted): sys.exit(f"FAILED: {command}: {got}\n{read(sato.home + '/data/log')[-600:]}")
+    print(f'{command}:', got[1].splitlines()[0])
+expect('install', 'The service runs, and starts with your login.')
+login = subprocess.run(['wine', 'reg', 'query', r'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'], env=BASE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+assert login.split('REG_SZ')[1].strip() == r'"Z:\tmp\people\swarmpeer.exe" run --background', login
+expect('status', 'API: ')
+expect('install', 'The service runs, and starts with your login.')
+expect('uninstall', 'The service is gone.')
+time.sleep(1)
+expect('status', 'Error: the swarmpeer service does not answer.', 1)
+print('ALL PASSED')

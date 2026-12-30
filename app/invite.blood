@@ -1,0 +1,68 @@
+/// Invitations. The code that one person gives to another says where the board is, and has a secret. The server
+/// only learns a number that follows from the secret, and keeps the board's key for whoever comes with it. That
+/// is encrypted with the secret, so the server cannot read it.
+namespace swarmpeer
+
+const PREFIX: str = "swarmpeer://join/"
+
+@derive(Eq, Show)
+pub struct Code { server: str, board: str, secret: str }
+
+/// Before the server's address, the code has its version, the board's ID and the secret.
+priv const HEAD: u64 = 1 + 16 + 32
+/// An agent copies the code, so its end tells whether all of it is right.
+priv const CHECK: u64 = 4
+
+pub fn Code.write(c: Code) -> str needs { NetSys } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(1)
+    bytes.push_bytes(std.enc.hex_decode_vec(c.board) ?? [])
+    bytes.push_bytes(from_base64(c.secret))
+    bytes.push_str(c.server)
+    let sum = hash(bytes.view_of())
+    bytes.push_bytes(sum[0..CHECK])
+    "$PREFIX${to_base64(bytes.view_of())}"
+}
+
+pub fn Code.read(text: str) -> Code needs { NetSys } fails { Denied } {
+    let trimmed = text.trim()
+    if !trimmed.starts_with(PREFIX) { fail Denied { why: "this is not a swarmpeer invitation" } }
+    let bytes = from_base64(trimmed[PREFIX.len()..])
+    let end = std.u64.saturating_sub(bytes.len(), CHECK)
+    let sum = hash(bytes[0..end])
+    if end <= HEAD || bytes[end..] != sum[0..CHECK] { fail Denied { why: DAMAGED } }
+    if bytes[0] != 1 { fail Denied { why: "this invitation needs a newer version of swarmpeer" } }
+    let server = std.text.from_utf8_slice(bytes[HEAD..end]) catch { _ => fail Denied { why: DAMAGED } }
+    Code { board: std.enc.hex_str(bytes[1..17]), secret: to_base64(bytes[17..HEAD]), server: checked_server(server)? }
+}
+priv const DAMAGED: str = "this invitation is damaged. Pass it exactly as the user has received it"
+
+/// The address of a server. Only on this computer it may do without encryption.
+pub fn checked_server(server: str) -> str fails { Denied } {
+    let rest = if server.starts_with("wss://") { server[6..].clone() } else if server.starts_with("ws://127.0.0.1:") { server[5..].clone() } else { "" }
+    if rest == "" || rest.contains("/") || rest.contains("\n") || rest.contains(" ") {
+        fail Denied { why: "the server has to be like wss://boards.example.com" }
+    }
+    server.clone()
+}
+
+/// The number that the server knows an invitation by.
+pub fn invite_id(secret: str) -> str needs { NetSys } {
+    let id = derive(secret, "swarmpeer/invite/id/v1")
+    std.enc.hex_str(id[0..16])
+}
+
+/// What somebody who joins gets to know.
+@derive(std.Json, Eq, Show)
+pub struct Opening { key: str, name: str }
+
+priv fn box_key(secret: str) -> str needs { NetSys } { to_base64(derive(secret, "swarmpeer/invite/box/v1")) }
+
+pub fn seal_opening(secret: str, board: str, opening: Opening) -> str needs { NetSys } { seal(box_key(secret), "swarmpeer/opening/v1\n$board", std.json.encode(opening)) }
+
+pub fn open_opening(secret: str, board: str, box: str) -> Opening needs { NetSys } fails { Denied } {
+    let .Some(text) = open(box_key(secret), "swarmpeer/opening/v1\n$board", box) else { fail Denied { why: "the server gave something else than the invitation promised" } }
+    let opening: Opening = std.json.decode(text) catch { _ => fail Denied { why: "a newer version of swarmpeer wrote the invitation" } }
+    if from_base64(opening.key).len() != 32 || !valid_name(opening.name) { fail Denied { why: "the invitation does not follow the rules" } }
+    opening
+}

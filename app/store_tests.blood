@@ -1,0 +1,36 @@
+/// What this computer remembers.
+namespace swarmpeer
+
+priv const HERE: Board = Board { id: "b", server: "", name: "API", key: "k", member: "me", secret: "", invite: "", stage: "open", why: "", seen: 0, lost: 0 }
+priv fn written(id: str, n: u64) -> Post { Post { id: id.clone(), n, member: "you", kind: "message", seat: "claude", receivers: "[]", re: "", text: "text of $id", wants_reply: true, by_owner: false, at: 5, refused: "" } }
+
+test "people with the same name get numbers in the order in which they came, and this computer knows its own seats" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        add_board(HERE, "Sato")?
+        add_seat(Seat { board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1 })?
+        for (id, name) in [("third", "Sato"), ("first", "Sato"), ("silent", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
+        assert set_since("b", "first", 1)? && set_since("b", "me", 2)? && set_since("b", "third", 3)? && !set_since("b", "third", 4)?
+        let all = people(HERE)?
+        assert [m.name.clone() for m in all] == ["Sato", "Sato2", "Sato3", ""]
+        assert all[1].id == "me" && all[1].seats == ["codex"] && all[2].seats == ["claude"]
+        assert seat_name(all, "me/codex") == "Sato2/codex" && seat_name(all, "silent/claude") == "somebody/claude"
+    } }
+}
+
+test "posts are there once, by number, and what was not sent is marked when the board is over" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        add_board(HERE, "Sato")?
+        for p in [written("one", 1), written("two", 2), written("three", 3), written("unsent", 0)] { assert add_post("b", p)? }
+        assert !add_post("b", written("one", 9))? && post("b", "one")? == .Some(written("one", 1))
+        assert posts_before("b", END, 2)? == [written("two", 2), written("three", 3)]
+        assert posts_before("b", 2, 9)? == [written("one", 1)] && posts_after("b", 2, 9)? == [written("three", 3)]
+        assert unsent_posts("b", 9)? == [written("unsent", 0)]
+        set_over(HERE, "gone")?
+        assert unsent_posts("b", 9)?.is_empty() && boards()?[0].stage == "over"
+        // Nothing stays of a board that nobody could ever read.
+        set_over(Board { key: "", ..HERE.clone() }, "gone")?
+        assert boards()?.is_empty() && post("b", "one")? is .None
+    } }
+}

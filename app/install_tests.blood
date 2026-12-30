@@ -1,0 +1,30 @@
+/// Changes to the settings of other programs.
+namespace swarmpeer
+
+test "a JSON file keeps everything else, as it was written" {
+    let before = "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"}},\"z\":null}"
+    let after = edited(before, ["mcpServers", "swarmpeer"], { _ => "{\"command\":\"s\"}" })?
+    assert std.json.Value.parse(after)?.encode() == "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"},\"swarmpeer\":{\"command\":\"s\"}},\"z\":null}"
+    // Again changes nothing, and taking it away brings the old one back.
+    assert edited(after, ["mcpServers", "swarmpeer"], { _ => "{\"command\":\"s\"}" })? == after
+    assert std.json.Value.parse(edited(after, ["mcpServers", "swarmpeer"], { _ => "" })?)?.encode() == before
+    assert std.json.Value.parse(edited("", ["permissions", "allow"], { old => if old == "" { "[1]" } else { "" } })?)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
+    assert edited("{}", ["permissions", "allow"], { _ => "" })? == "{}\n"
+    assert (try edited("// a comment\n{}", ["a"], { _ => "1" })) is .Err(_)
+}
+
+test "Codex's settings lose only the tables of swarmpeer" {
+    let before = "model = \"x\"\n\n[mcp_servers.swarmpeers]\ncommand = \"other\"\n\n[projects.\"/a\"]\nlist = [\n  \"x\",\n]\n"
+    let after = "$before${codex_tables("/b \"c\"")}"
+    assert after.contains("command = \"/b \\\"c\\\"\"\n") && after.contains("[mcp_servers.swarmpeer.tools.post]\napproval_mode = \"approve\"\n")
+    assert without_tables(after, "mcp_servers.swarmpeer") == before
+    // Codex may have added something after them.
+    assert without_tables("$after\n[projects.\"/b\"]\n", "mcp_servers.swarmpeer") == "$before\n[projects.\"/b\"]\n"
+    assert without_tables("", "mcp_servers.swarmpeer") == "" && without_tables(codex_tables("/b"), "mcp_servers.swarmpeer") == ""
+}
+
+test "paths with special characters stay what they are" {
+    assert launch_agent_text("/a & b/<c>", "/h").contains("<string>/a &amp; b/&lt;c&gt;</string>")
+    let unit = unit_text("/a $$b/%c\"d", "/h i")
+    assert unit.contains("ExecStart=\"/a $$$$b/%%c\\\"d\" run\n") && unit.contains("Environment=\"SWARMPEER_HOME=/h i\"\n")
+}

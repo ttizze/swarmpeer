@@ -1,0 +1,84 @@
+/// Files and commands of the system, with failures in words for the user.
+namespace swarmpeer
+
+/// Nobody but the user may read or write it.
+const PRIVATE: u32 = 0o600
+
+/// What is in a file, or nothing if there is no such file.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Denied } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail Denied { why: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail Denied { why: "cannot read $path: it is damaged" }
+    }
+}
+
+/// Replace a file at once, so that nobody ever sees half of it. A link to it stays, and so do its rights.
+/// `mode` is for a new one.
+pub fn save_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Denied } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    let rights = if (try std.sys.Fs.stat(real)) is .Ok(old) && old.mode != 0 { old.mode.to_u32() } else { mode }
+    try {
+        let file = std.sys.AtomicFile.create(real, rights)?
+        {
+            errdefer std.sys.AtomicFile.abort(move file)
+            file.write_all(bytes)?
+        }
+        std.sys.AtomicFile.commit_durable(move file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot write $path: ${kind.message()}" } }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { Denied } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => ()
+        std.sys.IoError { kind, .. } => fail Denied { why: "cannot remove $path: ${kind.message()}" }
+    }
+}
+
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { Denied } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot create $path: ${kind.message()}" } }
+}
+
+/// Run a program until it ends. Returns what it puts out.
+pub fn run_program(program: Program) -> str needs { NetSys } fails { Denied } {
+    let net = NetSys.start()
+    if net == 0 { fail Denied { why: "this system has no more threads" } }
+    defer NetSys.stop(net)
+    NetSys.run(net, 1, std.json.encode(program))
+    let said: Vec<str> = []
+    loop {
+        match next_event(net, MINUTE) {
+            .Some(.Text { text, .. }) => said.push(text)
+            .Some(.Closed { code, why, .. }) => {
+                if code != 0 { fail Denied { why: "`${program.path} ${std.text.join(program.args, " ")}` failed: $why" } }
+                return std.text.join(said, "\n")
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn run_command(command: Vec<str>) -> str needs { NetSys } fails { Denied } {
+    run_program(Program { path: command[0].clone(), args: command.slice(1, command.len()) })?
+}
+
+/// Start a program that goes on without this one, without a window, and with nothing of this process. Somebody
+/// may wait for the end of what this one puts out.
+pub fn start_apart(command: Vec<str>, folder: str) needs { std.sys.Process } fails { Denied } {
+    let program = std.sys.argv_command(command)
+    std.sys.in_dir(mut program, folder)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(program, options) catch { std.sys.IoError { kind, .. } => fail Denied { why: "cannot start ${command[0]}: ${kind.message()}" } }
+    if move (std.sys.IoChild.detach(move child)) is .Err(e) {
+        let std.sys.IoDetachError { child, .. } = move e
+        std.sys.IoChild.abort(move child)
+        fail Denied { why: "cannot leave ${command[0]} running" }
+    }
+}
+
+/// For what only a script can do on Windows. `values` are variables for it, so they cannot become a part of it.
+pub fn powershell(script: str, values: Vec<Variable>) -> Program {
+    // Without the first line, it writes in the letters of the region.
+    let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $script"]
+    Program { path: "powershell", args, env: values.clone() }
+}

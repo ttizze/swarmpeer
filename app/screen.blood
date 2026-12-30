@@ -1,0 +1,17 @@
+/// News on the owner's screen, with programs that the system has already.
+namespace swarmpeer
+
+/// Texts are arguments or variables of these scripts, so that they cannot become a part of them.
+priv const TELL_ON_MAC: str = "on run argv
+display notification (item 2 of argv) with title \"swarmpeer\" subtitle (item 1 of argv)
+end run"
+/// A notification needs the name of an app that Windows knows. This one is PowerShell itself.
+priv const TELL_ON_WINDOWS: str = "$$all = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; $$form = $$all::GetTemplateContent('ToastText02'); $$i = 0; foreach ($$text in $$env:ABOUT, $$env:TEXT) { $$null = $$form.GetElementsByTagName('text').Item($$i).AppendChild($$form.CreateTextNode($$text)); $$i++ }; $$all::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($$form))"
+pub fn notification(about: str, text: str) -> Option<Program> {
+    match std.os.target() {
+        .MacOs => .Some(Program { path: "/usr/bin/osascript", args: ["-e", TELL_ON_MAC.clone(), about.clone(), text.clone()] })
+        .Linux => .Some(Program { path: "notify-send", args: ["--app-name=swarmpeer", "--", about.clone(), text.clone()] })
+        .Windows => .Some(powershell(TELL_ON_WINDOWS, [Variable { name: "ABOUT", value: .Some(about.clone()) }, Variable { name: "TEXT", value: .Some(text.clone()) }]))
+        _ => .None
+    }
+}

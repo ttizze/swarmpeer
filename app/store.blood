@@ -1,0 +1,260 @@
+/// What this computer remembers. Only the service touches it, and everything that must survive is here: what is
+/// in memory besides can be lost at any time.
+namespace swarmpeer
+
+const SCHEMA: str = "
+CREATE TABLE IF NOT EXISTS boards(
+    id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, member TEXT NOT NULL,
+    secret TEXT NOT NULL, invite TEXT NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
+    seen INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS members(
+    board TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', since INTEGER NOT NULL DEFAULT 0,
+    here INTEGER NOT NULL, seats TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(board, id));
+CREATE TABLE IF NOT EXISTS seats(
+    board TEXT NOT NULL, name TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL, also TEXT NOT NULL,
+    folder TEXT NOT NULL, path TEXT NOT NULL, permission TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0,
+    day INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0, most INTEGER NOT NULL, PRIMARY KEY(board, name));
+CREATE TABLE IF NOT EXISTS posts(
+    place INTEGER PRIMARY KEY, board TEXT NOT NULL, id TEXT NOT NULL, n INTEGER NOT NULL, member TEXT NOT NULL,
+    kind TEXT NOT NULL, seat TEXT NOT NULL, receivers TEXT NOT NULL, re TEXT NOT NULL, text TEXT NOT NULL,
+    wants_reply INTEGER NOT NULL, by_owner INTEGER NOT NULL, at INTEGER NOT NULL, refused TEXT NOT NULL DEFAULT '',
+    UNIQUE(board, id));
+CREATE INDEX IF NOT EXISTS posts_by_number ON posts(board, n);
+CREATE TABLE IF NOT EXISTS handovers(
+    board TEXT NOT NULL, seat TEXT NOT NULL, post TEXT NOT NULL, stage TEXT NOT NULL, tried INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(board, seat, post));
+CREATE TABLE IF NOT EXISTS questions(
+    place INTEGER PRIMARY KEY, board TEXT NOT NULL, seat TEXT NOT NULL, text TEXT NOT NULL);
+"
+
+/// `stage` is one of these: `new` until the server has created it, `joining` until the server has let this
+/// computer in, `open`, and `over`.
+@derive(sql.Row, Eq, Show)
+pub struct Board {
+    id: str
+    server: str
+    name: str
+    /// What all members encrypt posts with.
+    key: str
+    /// This computer's ID there, and the secret from which it follows.
+    member: str
+    secret: str
+    /// The secret of the invitation, while this computer is joining.
+    invite: str
+    stage: str
+    /// Why it is over.
+    why: str
+    /// All posts up to this one are here.
+    seen: u64
+    /// Up to this one, the server did not have the posts any more that this computer has missed.
+    lost: u64
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    id: str
+    name: str
+    /// Whether they are on the board now.
+    here: bool
+    /// The names of their seats.
+    seats: Vec<str>
+}
+/// `seats` is JSON here, and `name` may be the one of somebody else too.
+@derive(sql.Row)
+priv struct StoredMember { id: str, name: str, here: bool, seats: str }
+
+/// An agent's conversation on this computer that takes part in a board.
+@derive(sql.Row, Eq, Show)
+pub struct Seat {
+    board: str
+    name: str
+    agent: str
+    /// The agent's ID of the conversation. It is empty if nobody can tell.
+    session: str
+    /// All IDs of the same conversation, as JSON.
+    also: str
+    folder: str
+    /// Where its agent finds programs.
+    path: str
+    permission: str
+    /// The last post that the conversation was shown with `read`.
+    read: u64
+    /// The day of the last turn that a post caused, how many there were on it, and how many there may be.
+    day: u64
+    turns: u64
+    most: u64
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Post {
+    id: str
+    /// 0 until the server has it.
+    n: u64
+    member: str
+    /// `message`, or `profile` for what this computer says about itself.
+    kind: str
+    seat: str
+    /// Seats, as JSON.
+    receivers: str
+    re: str
+    text: str
+    wants_reply: bool
+    by_owner: bool
+    at: u64
+    refused: str
+}
+
+/// A list of names that is stored as JSON.
+pub fn names_in(stored: str) -> Vec<str> { std.json.decode<Vec<str>>(stored) catch { _ => [] } }
+
+// Boards.
+
+pub fn boards() -> Vec<Board> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM boards ORDER BY rowid".query_as<Board>()?
+}
+
+pub fn board(id: str) -> Option<Board> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM boards WHERE id = $id".query_opt<Board>()?
+}
+
+/// `owner` is the name that the others see.
+pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO boards(id, server, name, key, member, secret, invite, stage) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage})".exec()?
+    let _ = sql"INSERT INTO members(board, id, name, here) VALUES(${b.id}, ${b.member}, $owner, 1)".exec()?
+}
+
+/// What was not sent until now is not said any more. Nothing stays of a board that has never been open.
+pub fn set_over(b: Board, why: str) needs { sql.Db } fails { sql.Error } {
+    if b.stage == "new" || b.key == "" {
+        let _ = sql"DELETE FROM boards WHERE id = ${b.id}".exec()?
+        let _ = sql"DELETE FROM members WHERE board = ${b.id}".exec()?
+        let _ = sql"DELETE FROM seats WHERE board = ${b.id}".exec()?
+        let _ = sql"DELETE FROM posts WHERE board = ${b.id}".exec()?
+        return
+    }
+    let _ = sql"UPDATE boards SET stage = 'over', why = $why WHERE id = ${b.id}".exec()?
+    let _ = sql"UPDATE posts SET refused = $why WHERE board = ${b.id} AND n = 0 AND refused = ''".exec()?
+}
+
+/// Somebody says who they are with post `n`. Returns whether it is the first time.
+pub fn set_since(board: str, member: str, n: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE members SET since = $n WHERE board = $board AND id = $member AND since = 0".exec()? == 1
+}
+
+/// Everybody who is or was on a board. Names that are the same get numbers, in the order in which people have
+/// come. So every computer shows the same ones.
+pub fn people(b: Board) -> Vec<Member> needs { sql.Db } fails { sql.Error } {
+    let all: Vec<Member> = []
+    for m in sql"SELECT * FROM members WHERE board = ${b.id} ORDER BY CASE WHEN since = 0 THEN 1 ELSE 0 END, since, rowid".query_as<StoredMember>()? {
+        let name = if m.name == "" { "" } else { free_name(m.name, [other.name.clone() for other in all]) }
+        // This computer knows its own seats best.
+        let names = if m.id == b.member { [seat.name.clone() for seat in seats(b.id)?] } else { names_in(m.seats) }
+        all.push(Member { id: m.id.clone(), name, here: m.here, seats: names })
+    }
+    all
+}
+
+/// A name that nobody has yet: the wanted one, or the same with a number.
+pub fn free_name(wanted: str, taken: Vec<str>) -> str {
+    let name = wanted.clone()
+    let i: u64 = 2
+    while taken.contains(name) {
+        name = "$wanted$i"
+        i += 1
+    }
+    name
+}
+
+// Seats of this computer.
+
+pub fn seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM seats WHERE board = $board ORDER BY rowid".query_as<Seat>()?
+}
+
+pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO seats(board, name, agent, session, also, folder, path, permission, most) VALUES(${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.path}, ${s.permission}, ${s.most})".exec()?
+}
+
+/// What was meant for it, and what it has asked, goes with it.
+pub fn remove_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM seats WHERE board = ${s.board} AND name = ${s.name}".exec()?
+    let _ = sql"DELETE FROM handovers WHERE board = ${s.board} AND seat = ${s.name}".exec()?
+    let _ = sql"DELETE FROM questions WHERE board = ${s.board} AND seat = ${s.name}".exec()?
+}
+
+// Posts.
+
+/// Returns whether it was not there yet.
+pub fn add_post(board: str, p: Post) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO posts(board, id, n, member, kind, seat, receivers, re, text, wants_reply, by_owner, at) VALUES($board, ${p.id}, ${p.n}, ${p.member}, ${p.kind}, ${p.seat}, ${p.receivers}, ${p.re}, ${p.text}, ${p.wants_reply}, ${p.by_owner}, ${p.at}) ON CONFLICT DO NOTHING".exec()? == 1
+}
+
+pub fn post(board: str, id: str) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM posts WHERE board = $board AND id = $id".query_opt<Post>()?
+}
+
+pub fn post_numbered(board: str, n: u64) -> Option<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM posts WHERE board = $board AND n = $n AND n > 0".query_opt<Post>()?
+}
+
+/// What the server does not have yet, the oldest first.
+pub fn unsent_posts(board: str, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM posts WHERE board = $board AND n = 0 AND refused = '' ORDER BY place LIMIT $most".query_as<Post>()?
+}
+
+/// Comes after every post.
+const END: u64 = 9007199254740992
+
+/// The latest messages before a number, the oldest first.
+pub fn posts_before(board: str, n: u64, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let posts = sql"SELECT * FROM posts WHERE board = $board AND n > 0 AND n < $n AND kind = 'message' ORDER BY n DESC LIMIT $most".query_as<Post>()?
+    posts.reverse()
+    posts
+}
+
+/// The first messages after a number.
+pub fn posts_after(board: str, n: u64, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM posts WHERE board = $board AND n > $n AND kind = 'message' ORDER BY n LIMIT $most".query_as<Post>()?
+}
+
+/// The latest messages that a seat has neither written nor been given since it has last read, the oldest
+/// first. `me` is this computer's ID.
+pub fn unread_posts(s: Seat, me: str, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let posts = sql"SELECT * FROM posts WHERE board = ${s.board} AND n > ${s.read} AND kind = 'message' AND NOT (member = $me AND seat = ${s.name}) AND id NOT IN (SELECT post FROM handovers WHERE board = ${s.board} AND seat = ${s.name} AND stage <> 'waiting') ORDER BY n DESC LIMIT $most".query_as<Post>()?
+    posts.reverse()
+    posts
+}
+
+/// How many of these there are before a post, without those that the seat is going to be given.
+pub fn count_unread(s: Seat, me: str, before: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM posts WHERE board = ${s.board} AND n > ${s.read} AND n < $before AND kind = 'message' AND NOT (member = $me AND seat = ${s.name}) AND id NOT IN (SELECT post FROM handovers WHERE board = ${s.board} AND seat = ${s.name})".scalar<u64>()?
+}
+
+// What has to get into conversations. `stage` is `waiting`, `handing` or `handed`. `tried` means that the
+// conversation may know the post, because something went wrong while it was given.
+
+pub fn waiting_for(board: str, seat: str, most: u64) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = h.board AND p.id = h.post WHERE h.board = $board AND h.seat = $seat AND h.stage = 'waiting' AND p.n > 0 ORDER BY p.n LIMIT $most".query_as<Post>()?
+}
+
+pub fn was_tried(board: str, seat: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM handovers WHERE board = $board AND seat = $seat AND stage = 'waiting' AND tried = 1".scalar<u64>()? > 0
+}
+
+pub fn set_handover(board: str, seat: str, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO handovers(board, seat, post, stage) VALUES($board, $seat, $post, $stage) ON CONFLICT(board, seat, post) DO UPDATE SET stage = excluded.stage".exec()?
+}
+
+/// What was not given to a conversation may be known to it from now on.
+pub fn set_tried(board: str, seat: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE handovers SET stage = 'waiting', tried = 1 WHERE board = $board AND seat = $seat AND stage = 'handing'".exec()?
+}
+
+// What an agent has asked its owner.
+
+@derive(sql.Row, Eq, Show)
+pub struct Asked { text: str }
+
+pub fn open_questions(board: str, seat: str) -> Vec<Asked> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT text FROM questions WHERE board = $board AND seat = $seat ORDER BY place".query_as<Asked>()?
+}

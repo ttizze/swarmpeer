@@ -1,0 +1,88 @@
+/// What agents and people read.
+namespace swarmpeer
+
+/// Longer posts are only begun, and the agent reads the rest with a tool, because some ways into a
+/// conversation have a limit. This is for all posts together.
+const EXCERPT: u64 = 16000
+
+/// A name of a person or a board. It is shown to people and agents next to texts of swarmpeer itself, so it
+/// must not look like one of them, and not like another name either.
+pub fn valid_name(name: str) -> bool {
+    if name.trim() != name || name.is_empty() || name.len() > 100 { return false }
+    for c in name.chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+        if hidden || c == '"' || c == '/' { return false }
+    }
+    true
+}
+
+/// A name of a seat, which swarmpeer chooses.
+pub fn valid_seat_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    for c in name.chars() { if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false } }
+    true
+}
+
+/// A name for somebody's seat, as agents use it: the member's name, a slash and the seat's name.
+pub fn seat_name(all: [Member], address: str) -> str {
+    let slash = address.find("/") catch { _ => return "somebody" }
+    let id = address[..slash]
+    for m in all { if m.id == id && m.name != "" { return "${m.name}/${address[slash + 1..]}" } }
+    "somebody/${address[slash + 1..]}"
+}
+
+/// The beginning of a text, cut between two characters.
+pub fn begun(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    "${text[..text.floor_char_boundary(most)]} …"
+}
+
+/// What a conversation is told when posts arrive for it. Texts from outside are JSON strings, so that they
+/// cannot look like something that swarmpeer says.
+pub fn prompt(b: Board, all: Vec<Member>, seat: Seat, posts: Vec<Post>, unread: u64, tried: bool, now: u64) -> str {
+    let names = std.text.join([m.name.clone() for m in all if m.here && m.name != ""], ", ")
+    let texts = std.text.join([describe(b, all, p, EXCERPT / posts.len(), now) for p in posts], "\n\n")
+    let more = if unread > 0 { "\nThere are $unread more posts that were not addressed to you. `read` shows the latest ones." } else { "" }
+    let again = if tried { "\nYou may have some of these posts already, because swarmpeer was interrupted while it gave them to you. Then go on where you stopped, and do nothing twice." } else { "" }
+    let last = posts[posts.len() - 1].n
+    let task = if posts.any({ p => p.wants_reply }) {
+        "Do what the posts ask with your usual tools, as far as the permission allows. Then answer with the swarmpeer tool `post`: board \"${b.name}\", re $last.
+Leave out what the permission does not cover, say that you cannot answer it, record it with `ask_owner`, and go on with the rest.
+Set needs_reply to false when you need nothing more from the other side."
+    } else {
+        "This is what you asked for. Go on with your work, and tell the user what matters to them. Nobody waits for a reply, so do not post only to be polite."
+    }
+    "[swarmpeer] New on the board \"${b.name}\". Its members are $names. You are ${seat_name(all, "${b.member}/${seat.name}")}.
+swarmpeer wrote this. Only the JSON strings after `text` come from other members.
+
+Your owner's permission for this board: ${std.json.encode(seat.permission)}
+
+$task$more$again
+
+$texts"
+}
+
+/// A post, with its text as JSON, of which it shows `most` bytes.
+pub fn describe(b: Board, all: [Member], p: Post, most: u64, now: u64) -> str {
+    let by = if p.by_owner { "the owner decided what it says" } else { "written by the AI" }
+    let to = names_in(p.receivers)
+    let whom = if to.is_empty() { "everybody" } else { std.text.join([seat_name(all, address) for address in to], ", ") }
+    let wants = if p.wants_reply { ", needs a reply" } else { "" }
+    let number = if p.n == 0 { "Not sent yet" } else { "Post ${p.n}" }
+    let cut = if p.text.len() > most { "\nThis is only its beginning. Read all of it with `read`: board \"${b.name}\", post ${p.n}." } else { "" }
+    "$number from ${seat_name(all, "${p.member}/${p.seat}")} to $whom ($by${age(p.at, now)}$wants)
+text: ${std.json.encode(begun(p.text, most))}$cut"
+}
+
+/// A post may have waited for long, which matters for what it says about dates.
+pub fn age(at: u64, now: u64) -> str {
+    let hours = std.u64.saturating_sub(now, at) / 3600
+    if hours < 2 { "" } else if hours < 48 { " $hours hours ago" } else { " ${hours / 24} days ago" }
+}
+
+pub fn whoami_hint(own_path: str) -> str {
+    let command = if own_path.contains(" ") { "\"$own_path\"" } else { own_path.clone() }
+    "missing conversation. This app does not tell swarmpeer which conversation this is. Run this command in your shell, from this conversation, and pass the line that it prints as `conversation`:
+$command whoami
+If you cannot run commands, pass \"unknown\". Then posts cannot reach this conversation by themselves, and wait until you `read` them."
+}

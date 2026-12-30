@@ -1,0 +1,178 @@
+/// The service and the servers of boards.
+namespace swarmpeer
+
+fn Service.say(mut s: Service, at: u64, m: ToServer) { s.effects.push(.Send { id: s.lines[at].id, text: std.json.encode(m) }) }
+
+/// Connect with the server of a board, and tell it who this is.
+fn Service.connect(mut s: Service, at: u64, b: Board) needs { NetSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.lines[at].id = s.number()
+    s.effects.push(.Connect { id: s.lines[at].id, url: "${b.server}/v1/boards/${b.id}" })
+    let secret = b.secret.clone()
+    s.say(at, match b.stage {
+        "new" => .Create { secret, token: s.settings().token }
+        "joining" => .Join { invite: invite_id(b.invite), secret }
+        _ => .Hello { secret, after: b.seen }
+    })
+}
+
+/// The connection is gone. The next attempts have growing pauses, up to five minutes.
+fn Service.lost_line(mut s: Service, at: u64, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let failures = s.lines[at].failures + 1
+    // After a server was away, not everybody should come back at the same moment.
+    let spread = random(1)[0].to_u64() * 4
+    let pause = std.num.min(1000 << std.num.min(failures, 9), 5 * MINUTE) + spread
+    s.log("${s.lines[at].board}: $why, next attempt in $pause ms")
+    s.lines[at] = Line { board: s.lines[at].board.clone(), again: moment() + pause, failures }
+}
+
+fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.Error } {
+    let m: FromServer = std.json.decode(text) catch { _ => return s.log("A server says something unknown. A newer version of swarmpeer may be needed.") }
+    if !m.is_plausible() { return s.log("${s.lines[at].board}: the server says something impossible") }
+    let .Some(b) = board(s.lines[at].board)? else { return }
+    match m {
+        .Joined(box) => {
+            let opening = open_opening(b.invite, b.id, box) catch { Denied { why } => return s.end_board(b, "You could not join: $why.")? }
+            let _ = sql"UPDATE boards SET key = ${opening.key}, name = ${opening.name}, invite = '', stage = 'open' WHERE id = ${b.id}".exec()?
+        }
+        .Welcome { first, members } => {
+            s.lines[at].ready = true
+            s.lines[at].failures = 0
+            let _ = sql"UPDATE boards SET stage = 'open' WHERE id = ${b.id}".exec()?
+            if first > b.seen + 1 { let _ = sql"UPDATE boards SET lost = ${first - 1} WHERE id = ${b.id}".exec()? }
+            s.take_members(b, members)?
+            // The others have to know this computer. What it said before may be too old for the server.
+            let known = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND member = ${b.member} AND kind = 'profile' AND refused = '' AND (n = 0 OR n >= $first)".scalar<u64>()?
+            if known == 0 { s.introduce(b)? }
+            s.reached(.Opened(b.id.clone()), "The board \"${b.name}\" is open. `read` shows what is on it, and the user can watch it at ${s.control.page()}/${b.id}", false)
+            s.go_on(b.id)?
+        }
+        .Members(members) => s.take_members(b, members)?
+        .Posts(posts) => {
+            for post in posts { s.take_post(b, post)? }
+            if posts.is_empty() { return }
+            let n = posts[posts.len() - 1].n
+            let _ = sql"UPDATE boards SET seen = max(seen, $n) WHERE id = ${b.id}".exec()?
+            s.say(at, .Ack(n))
+        }
+        .Accepted { id, n } => {
+            if s.lines[at].sending == id { s.lines[at].sending = "" }
+            s.has_number(b, id, n)?
+            // Everything before it may still be on its way.
+            let _ = sql"UPDATE boards SET seen = $n WHERE id = ${b.id} AND seen = ${n - 1}".exec()?
+        }
+        .Invited(id) => s.reached(.Invited(id.clone()), "", false)
+        .Refused { why, id } => s.refused(at, b, why, id)?
+    }
+}
+
+fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) needs { Here } fails { sql.Error } {
+    match why {
+        .NotMember => s.end_board(b, if b.stage == "new" { "The server only creates boards for those who know its token." } else { "You are not on this board any more." })?
+        .UnknownBoard => s.end_board(b, "The board has ended.")?
+        .UnknownInvite => s.end_board(b, "The invitation does not work any more. Ask for a new one.")?
+        .TooMany if b.stage == "joining" => s.end_board(b, "The board is full.")?
+        // It limits how many boards somebody creates in a short time. The next connection tries again.
+        .TooMany if b.stage == "new" => s.effects.push(.Close(s.lines[at].id))
+        _ => {
+            s.log("${b.id}: the server refused something: $why")
+            s.reached(.Invited(id.clone()), "The server did not take the invitation. A board can have 20 unused ones, and each ends after 24 hours.", true)
+            if id == "" || s.lines[at].sending != id { return }
+            s.lines[at].sending = ""
+            let told = "The server did not take the post."
+            let _ = sql"UPDATE posts SET refused = $told WHERE board = ${b.id} AND id = $id".exec()?
+            s.reached(.Posted { board: b.id.clone(), id: id.clone() }, told, true)
+            s.notify(b.name, told)
+        }
+    }
+}
+
+fn Service.end_board(mut s: Service, b: Board, why: str) needs { Here } fails { sql.Error } {
+    set_over(b, why)?
+    s.reached(.Opened(b.id.clone()), why, true)
+    s.go_on(b.id)?
+    s.notify(b.name, why)
+}
+
+/// Send the next post that the server does not have.
+fn Service.send_next(mut s: Service, at: u64, b: Board) needs { Here } fails { sql.Error } {
+    if s.lines[at].sending != "" { return }
+    let waiting = unsent_posts(b.id, 1)?
+    let p = waiting.try_remove(0) ?? return
+    let content: Content = if p.kind == "profile" { .Profile { name: p.text.clone(), seats: names_in(p.receivers) } } else {
+        .Message {
+            seat: p.seat.clone(), to: names_in(p.receivers), re: p.re.clone(),
+            text: p.text.clone(), wants_reply: p.wants_reply, by_owner: p.by_owner, at: p.at,
+        }
+    }
+    s.say(at, seal_post(b.key, b.id, b.member, p.id, content))
+    s.lines[at].sending = p.id.clone()
+}
+
+/// Tell the others who this is, and which seats there are here.
+fn Service.introduce(s: Service, b: Board) needs { Here } fails { sql.Error } {
+    let _ = sql"DELETE FROM posts WHERE board = ${b.id} AND kind = 'profile' AND n = 0".exec()?
+    let names = [seat.name.clone() for seat in seats(b.id)?]
+    let owner = sql"SELECT name FROM members WHERE board = ${b.id} AND id = ${b.member}".scalar<str>()?
+    let _ = add_post(b.id, Post {
+        id: random_id(), n: 0, member: b.member.clone(), kind: "profile", seat: "", receivers: std.json.encode(names), re: "", text: owner,
+        wants_reply: false, by_owner: false, at: wall_time(), refused: "",
+    })?
+}
+
+/// Who is on the board now. New ones say themselves who they are.
+fn Service.take_members(mut s: Service, b: Board, now: Vec<str>) needs { Here } fails { sql.Error } {
+    for id in now { let _ = sql"INSERT INTO members(board, id, here) VALUES(${b.id}, $id, 1) ON CONFLICT(board, id) DO UPDATE SET here = 1".exec()? }
+    for m in people(b)? {
+        if !m.here || now.contains(m.id) { continue }
+        let _ = sql"UPDATE members SET here = 0 WHERE board = ${b.id} AND id = ${m.id}".exec()?
+        s.reached(.Removed { board: b.id.clone(), member: m.id.clone() }, "", false)
+        if m.id != b.member && m.name != "" { s.notify(b.name, "${m.name} is not on the board any more.") }
+    }
+}
+
+fn Service.take_post(mut s: Service, b: Board, sealed: SealedPost) needs { Here } fails { sql.Error } {
+    let content = open_post(b.key, b.id, sealed) catch { Denied { why } => return s.notify_once("ignored ${b.id} ${sealed.author}", b.name, "Post ${sealed.n} was ignored: $why.") }
+    match content {
+        .Profile { name, seats: names } => {
+            // This computer knows its own seats best.
+            if sealed.author == b.member { return s.has_number(b, sealed.id, sealed.n)? }
+            let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES(${b.id}, ${sealed.author}, $name, 0, ${std.json.encode(names)}) ON CONFLICT(board, id) DO UPDATE SET name = excluded.name, seats = excluded.seats".exec()?
+            // Who came before this computer is no news.
+            let own = sql"SELECT since FROM members WHERE board = ${b.id} AND id = ${b.member}".scalar<u64>()?
+            if set_since(b.id, sealed.author, sealed.n)? && own > 0 && own < sealed.n { s.notify(b.name, "$name joined.") }
+        }
+        .Message { seat, to, re, text, wants_reply, by_owner, at } => {
+            let is_new = add_post(b.id, Post {
+                id: sealed.id.clone(), n: sealed.n, member: sealed.author.clone(), kind: "message", seat: seat.clone(),
+                receivers: std.json.encode(to), re: re.clone(), text: text.clone(), wants_reply, by_owner, at, refused: "",
+            })?
+            if sealed.author == b.member { return s.has_number(b, sealed.id, sealed.n)? }
+            if !is_new { return }
+            let answered = if re == "" { Option<Post>.None } else { post(b.id, re)? }
+            for own in seats(b.id)? {
+                if !concerns(own, b.member, to, wants_reply, answered) { continue }
+                set_handover(b.id, own.name, sealed.id, "waiting")?
+                if !wants_reply { s.notify(b.name, "${seat_name(people(b)?, "${sealed.author}/$seat")} answered your ${own.name}: $text") }
+            }
+        }
+    }
+}
+
+/// The server has a post of this computer. It says so once or twice, because the first time may get lost.
+fn Service.has_number(mut s: Service, b: Board, id: str, n: u64) needs { Here } fails { sql.Error } {
+    if sql"UPDATE posts SET n = $n, refused = '' WHERE board = ${b.id} AND id = $id AND n = 0".exec()? == 0 { return }
+    s.reached(.Posted { board: b.id.clone(), id: id.clone() }, "Posted as number $n.", false)
+    let .Some(p) = post(b.id, id)? else { return }
+    if p.kind == "profile" { let _ = set_since(b.id, b.member, n)? }
+    if p.kind == "message" && p.re != "" && !p.wants_reply { s.notify(b.name, "Your ${p.seat} answered: ${p.text}") }
+}
+
+/// Whether a post has to get into the conversation of a seat: if it is addressed to the seat, and either wants a
+/// reply or is the reply that the seat asked for. Thanks for an answer end there, so nobody goes on forever.
+pub fn concerns(seat: Seat, me: str, to: [str], wants_reply: bool, answered: Option<Post>) -> bool {
+    let address = "$me/${seat.name}"
+    let addressed = false
+    for one in to { if one == address { addressed = true } }
+    let asked = answered is .Some(p) && p.member == me && p.seat == seat.name && p.wants_reply
+    addressed && (wants_reply || asked)
+}

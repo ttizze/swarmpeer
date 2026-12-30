@@ -1,0 +1,84 @@
+/// The folder where this computer keeps its settings and what it remembers.
+namespace swarmpeer
+
+/// Where people get this program.
+const HOMEPAGE: str = "https://swarmpeer.dev"
+/// Where new boards are created, unless the owner has chosen another server.
+const OFFICIAL_SERVER: str = "wss://swarmpeer.dev"
+
+@derive(std.Json)
+pub struct Settings {
+    /// The name that others see.
+    name: str = ""
+    server: str = OFFICIAL_SERVER
+    /// Some servers want one before they create a board.
+    token: str = ""
+    /// Whether news are shown on the screen. They are in the log too.
+    notifications: bool = true
+}
+
+/// How programs on this computer reach the service. Only its owner can read the file. `view` only allows to
+/// look at the boards, because it is shown in conversations and in the address of a browser.
+@derive(std.Json)
+pub struct Control { port: u64, token: str, view: str }
+
+/// Where a browser on this computer shows the boards.
+pub fn Control.page(c: Control) -> str { "http://127.0.0.1:${c.port}/#${c.view}" }
+
+pub struct Profile { home: str }
+
+/// Chooses another folder than the usual one.
+const HOME: str = "SWARMPEER_HOME"
+
+pub fn Profile.open() -> Profile needs { std.sys.Env, std.sys.Fs } fails { Denied } {
+    let home = usual_home()?
+    if !(std.sys.Fs.exists(home) ?? false) {
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(home) ?? "/")?
+            std.sys.Fs.create_dir_mode(home, 448)?
+        } catch { e => fail Denied { why: "cannot create $home: $e" } }
+    }
+    Profile { home }
+}
+
+/// Where a program of this system keeps the data of its user.
+priv fn usual_home() -> str needs { std.sys.Env } fails { Denied } {
+    if std.sys.Env.var_non_empty(HOME) is .Some(chosen) { return chosen }
+    let user = std.sys.home_dir()
+    let base: Option<str> = match std.os.target() {
+        .MacOs => if user is .Some(user) { .Some("$user/Library/Application Support") } else { .None }
+        .Windows => std.sys.Env.var_non_empty("LOCALAPPDATA")
+        _ => if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(data) { .Some(data) } else if user is .Some(user) { .Some("$user/.local/share") } else { .None }
+    }
+    let .Some(base) = base else { fail Denied { why: "set $HOME" } }
+    "$base/swarmpeer"
+}
+
+pub fn Profile.file(p: Profile, name: str) -> str { "${p.home}/$name" }
+
+pub fn Profile.save(p: Profile, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Denied } { save_file(p.file(name), bytes, PRIVATE)? }
+
+pub fn Profile.settings(p: Profile) -> Settings needs { std.sys.Fs } fails { Denied } {
+    let .Some(text) = read_file(p.file("settings.json"))? else { return Settings {} }
+    std.json.decode<Settings>(text) catch { _ => fail Denied { why: "${p.file("settings.json")} is damaged" } }
+}
+
+pub fn Profile.control(p: Profile) -> Control needs { std.sys.Fs } fails { Denied } {
+    let .Some(text) = read_file(p.file("service.json"))? else { fail Denied { why: "the swarmpeer service is not running. Start it with: swarmpeer install" } }
+    std.json.decode<Control>(text) catch { _ => fail Denied { why: "the swarmpeer service is just starting" } }
+}
+
+/// A log that has become long begins again with the service. In bytes.
+priv const LONG_LOG: u64 = 1000000
+priv const LOG: str = "log"
+
+pub fn Profile.begin_log(p: Profile) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(p.file(LOG))) is .Ok(old) && old.len > LONG_LOG { let _ = try remove_file(p.file(LOG)) }
+}
+
+/// If this fails, there is nobody to tell.
+pub fn Profile.add_to_log(p: Profile, text: str) needs { std.sys.Fs } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p.file(LOG)), .Append, PRIVATE) catch { _ => return }
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = try std.sys.Fs.write_all(file, "$text\n")
+}

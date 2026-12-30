@@ -1,0 +1,215 @@
+/** People with their own computers, conversations and agents, all on this machine. */
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:net'
+import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
+import assert from 'node:assert/strict'
+
+const root = new URL('..', import.meta.url).pathname
+const program = `${root}target/swarmpeer`
+const workerd = createRequire(`${root}server/package.json`)('workerd').default as string
+const worlds = new Set<World>()
+process.on('exit', () => { for (const w of worlds) for (const p of w.running) p.kill('SIGKILL') })
+const ended = (p: ChildProcess) => new Promise<void>((done) => { p.exitCode === null && p.signalCode === null ? p.on('exit', () => done()) : done() })
+
+export async function until<T>(what: string, look: () => T | undefined | false | Promise<T | undefined | false>, seconds = 10): Promise<T> {
+  for (const end = Date.now() + seconds * 1000; Date.now() < end; await new Promise((r) => setTimeout(r, 40))) {
+    const found = await look()
+    if (found) return found
+  }
+  return assert.fail(`${what} did not happen`)
+}
+
+/** One server and the people who use it. */
+export class World {
+  readonly folder = mkdtempSync('/tmp/swarmpeer-e2e-')
+  readonly running = new Set<ChildProcess>()
+  port = 0
+  private server!: ChildProcess
+
+  static async begin() {
+    const w = new World()
+    worlds.add(w)
+    await w.serve()
+    return w
+  }
+
+  start(command: string, args: string[], options: object) {
+    const p = spawn(command, args, options)
+    this.running.add(p)
+    p.on('exit', () => this.running.delete(p))
+    return p
+  }
+
+  async serve() {
+    this.server = this.start(workerd, ['serve', `${root}server/self-hosted/wrangler.json`, `--socket-addr=http=127.0.0.1:${this.port}`, `--data-dir=${this.folder}/server`], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let said = ''
+    for (const out of [this.server.stdout!, this.server.stderr!]) out.on('data', (d) => (said += d))
+    this.port = Number(await until('the server', () => /127\.0\.0\.1:(\d+)/.exec(said)?.[1]))
+  }
+
+  async stopServer() {
+    this.server.kill('SIGKILL')
+    await ended(this.server)
+  }
+
+  async person(name: string) {
+    const p = new Person(this, name)
+    await p.on()
+    return p
+  }
+
+  async end() {
+    for (const p of [...this.running]) { p.kill('SIGKILL'); await ended(p) }
+    // With KEEP set, logs and databases stay, to look at a failure.
+    if (!process.env.KEEP) rmSync(this.folder, { recursive: true, force: true })
+  }
+}
+
+/** Somebody with a computer. Its agents are stand-ins, which write down what they are given. */
+export class Person {
+  readonly home: string
+  readonly env: Record<string, string>
+  readonly program = program
+  readonly name: string
+  readonly world: World
+  private service!: ChildProcess
+
+  constructor(world: World, name: string) {
+    this.world = world
+    this.name = name
+    this.home = `${world.folder}/${name}`
+    mkdirSync(`${this.home}/bin`, { recursive: true })
+    mkdirSync(`${this.home}/.t3/bin`, { recursive: true })
+    mkdirSync(`${this.home}/data`, { mode: 0o700 })
+    writeFileSync(`${this.home}/data/settings.json`, JSON.stringify({ name, server: `ws://127.0.0.1:${world.port}`, token: '', notifications: false }))
+    this.env = { HOME: this.home, PATH: `${this.home}/bin:/usr/bin:/bin`, SWARMPEER_HOME: `${this.home}/data` }
+  }
+
+  async on() {
+    this.service = this.world.start(program, ['run'], { env: this.env, stdio: 'ignore' })
+    await until(`the service of ${this.name}`, () => this.run('status').status === 0)
+  }
+
+  async off() {
+    this.service.kill('SIGKILL')
+    await ended(this.service)
+  }
+
+  log() { return existsSync(`${this.home}/data/log`) ? readFileSync(`${this.home}/data/log`, 'utf8') : '' }
+
+  /** Something that goes on beside the service. */
+  start(args: string[], env: Record<string, string>) { this.world.start(program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
+  run(...args: string[]) { return this.runIn({}, ...args) }
+  runIn(env: Record<string, string>, ...args: string[]) {
+    const { status, stdout, stderr } = spawnSync(program, args, { env: { ...this.env, ...env }, encoding: 'utf8', cwd: this.home, timeout: 30_000 })
+    return { status, text: (stdout + stderr).trim() }
+  }
+
+  /** Put a stand-in for a program on this computer. It can use $GOT, a file for what it was given. */
+  agent(name: string, script: string) {
+    const path = name === 't3' ? `${this.home}/.t3/bin/t3` : `${this.home}/bin/${name}`
+    writeFileSync(path, `#!/bin/sh\nGOT="${this.home}/${name}.got"\n${script}`)
+    chmodSync(path, 0o755)
+  }
+  got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
+
+  /** What an agent finds out about its conversation in its shell. */
+  whoami(env: Record<string, string>) { return this.runIn(env, 'whoami').text }
+
+  /** Call the service without its program, as the page in a browser does. */
+  async call(token: string, call: unknown): Promise<{ text: string; failed: boolean }> {
+    const { port } = JSON.parse(readFileSync(`${this.home}/data/service.json`, 'utf8'))
+    return (await fetch(`http://127.0.0.1:${port}/`, { method: 'POST', body: JSON.stringify({ token, call }) })).json() as never
+  }
+}
+
+/** A conversation in an app. Claude Code takes texts for it at a socket while it is open. */
+export class Conversation {
+  readonly got: string[] = []
+  private readonly mcp: ChildProcess
+  private readonly answers = new Map<number, (m: any) => void>()
+  private readonly entrance?: Server
+  private last = 0
+  private readonly app: string
+  readonly owner: string
+
+  private constructor(person: Person, id: string, app: string, env: Record<string, string>) {
+    this.app = app
+    this.owner = person.name
+    const path = `${person.home}/${id}.sock`
+    if (app === 'claude-code') {
+      env = { CLAUDE_CODE_SESSION_ID: id, CLAUDE_CODE_MESSAGING_SOCKET: path, CLAUDE_CODE_MESSAGING_TOKEN: `token of ${id}`, ...env }
+      this.entrance = createServer((line) => {
+        let text = ''
+        line.on('data', (d) => (text += d)).on('end', () => {
+          const [auth, message] = text.trim().split('\n').map((l) => JSON.parse(l))
+          assert.deepEqual(auth, { type: 'auth', token: `token of ${id}` })
+          this.got.push(message.message.content)
+        })
+      }).listen(path)
+      this.entrance.unref()
+    }
+    this.mcp = person.world.start(program, ['mcp'], { env: { ...person.env, ...env }, cwd: person.home, stdio: ['pipe', 'pipe', 'inherit'] })
+    createInterface({ input: this.mcp.stdout! }).on('line', (l) => { const m = JSON.parse(l); this.answers.get(m.id)?.(m) })
+  }
+
+  static async open(person: Person, id: string, { app = 'claude-code', env = {} } = {}) {
+    const c = new Conversation(person, id, app, env)
+    // Claude Code speaks the protocol that knows no beginning. The others begin with one.
+    if (app === 'claude-code') await c.call('server/discover', {})
+    else {
+      await c.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: app, version: '1' } })
+      c.mcp.stdin!.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    }
+    // The service hears at the same time that the conversation is open.
+    await new Promise((r) => setTimeout(r, 150))
+    return c
+  }
+
+  private call(method: string, params: object): Promise<any> {
+    const id = ++this.last
+    if (this.app === 'claude-code') {
+      const mcp = 'io.modelcontextprotocol'
+      params = { ...params, _meta: { [`${mcp}/protocolVersion`]: '2026-07-28', [`${mcp}/clientInfo`]: { name: this.app, version: '2.1.355' }, [`${mcp}/clientCapabilities`]: {} } }
+    }
+    this.mcp.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    return new Promise((done) => this.answers.set(id, done))
+  }
+
+  async try(tool: string, args: object = {}): Promise<{ failed: boolean; text: string }> {
+    const { result, error } = await this.call('tools/call', { name: tool, arguments: args })
+    return error ? { failed: true, text: error.message } : { failed: result.isError === true, text: result.content[0].text }
+  }
+
+  /** Use a tool that has to work. */
+  async use(tool: string, args: object = {}) {
+    const { failed, text } = await this.try(tool, args)
+    assert.ok(!failed, `${tool}: ${text}`)
+    return text
+  }
+
+  async close() {
+    this.entrance?.close()
+    this.mcp.kill('SIGKILL')
+    await ended(this.mcp)
+    await new Promise((r) => setTimeout(r, 150))
+  }
+
+  /** The text that arrives as number `n`, counted from 1. */
+  arrival(n: number) { return until(`arrival ${n}`, () => this.got[n - 1]) }
+}
+
+export const codeIn = (text: string) => /swarmpeer:\/\/\S+/.exec(text)?.[0] ?? assert.fail(`no code in: ${text}`)
+
+/** Somebody creates a board, and others join it. */
+export async function board(host: Conversation, ...guests: [Person, Conversation][]) {
+  await host.use('create_board', { name: 'API', permission: `what ${host.owner} allows` })
+  for (const [guest, conversation] of guests) await join(host, guest, conversation)
+}
+
+export async function join(host: Conversation, guest: Person, conversation: Conversation) {
+  await conversation.use('join', { code: codeIn(await host.use('invite')), permission: `what ${guest.name} allows` })
+  await until(`${guest.name} is known`, async () => (await host.use('boards')).includes(`${guest.name}/`))
+}

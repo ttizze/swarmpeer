@@ -1,0 +1,9 @@
+.direnv/
+node_modules/
+result
+/server/dist/
+/server/.data/
+/server/.wrangler/
+/target/
+/app/lib/
+__pycache__/

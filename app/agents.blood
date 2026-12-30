@@ -1,0 +1,272 @@
+/// The agents: how they tell which conversation this is, and how a text gets into one.
+namespace swarmpeer
+
+/// A conversation, by the ID that its agent uses.
+@derive(std.Json, Eq, Show)
+pub struct Conversation { agent: str, id: str }
+
+/// Which conversation this is, and where it works.
+@derive(std.Json, Eq, Show)
+pub struct Identity {
+    /// An app and the agent in it may each have an ID of their own. Texts go to the first one. Without any,
+    /// nobody can tell.
+    known: Vec<Conversation> = []
+    folder: str = ""
+}
+
+/// Where an app takes texts for conversations that are open in it.
+@derive(std.Json, Eq, Show)
+pub enum Entrance {
+    Closed
+    /// Claude Code has one for each conversation.
+    Socket { path: str, token: str }
+    /// The Antigravity app has one for all of its conversations. It is open to programs with this environment.
+    Antigravity { env: Vec<Variable> }
+}
+
+/// What a program of swarmpeer knows about the app that has started it.
+@derive(std.Json, Eq, Show)
+pub struct Caller {
+    /// The conversation is only known if the app starts this program for each one, or tells it with a call.
+    identity: Identity = Identity {}
+    /// Whether this is all that can be known of it.
+    complete: bool = false
+    /// What the app calls itself.
+    app: str = ""
+    /// Where it finds programs.
+    path: str = ""
+    entrance: Entrance = .Closed
+    /// The seat, as the board's ID, a slash and the seat's name, if the service started the agent for it.
+    seat: str = ""
+}
+
+priv struct Agent {
+    name: str
+    /// Tells the conversation to commands that the agent runs.
+    variable: str
+    /// Starts the agent's server for ACP.
+    acp: Vec<str> = []
+}
+
+const T3: str = "t3"
+const CLAUDE: str = "claude"
+const CODEX: str = "codex"
+const ANTIGRAVITY: str = "antigravity"
+const ANTIGRAVITY_APP: str = "antigravity-app"
+
+priv const T3_THREAD: str = "T3CODE_THREAD_ID"
+/// Everything that Claude Code starts gets this, even other agents.
+priv const CLAUDE_SESSION: str = "CLAUDE_CODE_SESSION_ID"
+priv const CLAUDE_SOCKET: str = "CLAUDE_CODE_MESSAGING_SOCKET"
+priv const CLAUDE_TOKEN: str = "CLAUDE_CODE_MESSAGING_TOKEN"
+priv const SEAT_NAME: str = "SWARMPEER_SEAT"
+
+priv fn agents() -> Vec<Agent> {
+    [
+        Agent { name: T3, variable: T3_THREAD }
+        Agent { name: CLAUDE, variable: CLAUDE_SESSION, acp: ["npx", "--yes", "@agentclientprotocol/claude-agent-acp@0.118.0"] }
+        Agent { name: CODEX, variable: "CODEX_THREAD_ID" }
+        Agent { name: ANTIGRAVITY, variable: "ANTIGRAVITY_CONVERSATION_ID", acp: ["agy", "acp"] }
+        Agent { name: "copilot", variable: "COPILOT_AGENT_SESSION_ID", acp: ["copilot", "--acp"] }
+        Agent { name: "qwen", variable: "QWEN_CODE_SESSION_ID", acp: ["qwen", "--acp"] }
+        Agent { name: "goose", variable: "AGENT_SESSION_ID", acp: ["goose", "acp"] }
+        Agent { name: "kimi", variable: "KIMI_CODE_SESSION_ID", acp: ["kimi", "acp"] }
+    ]
+}
+
+// Who is it?
+
+/// Find out in which conversation a command runs. Agents tell this to their commands, but mostly not to MCP
+/// servers.
+pub fn Identity.of_command() -> Identity needs { NetSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let inner: Vec<Conversation> = []
+    for a in agents() {
+        if a.name == T3 || a.name == CLAUDE { continue }
+        let .Some(id) = std.sys.Env.var_non_empty(a.variable) else { continue }
+        // The app and the CLI of Antigravity use the same variable, but keep their conversations apart.
+        let saved = "${std.sys.home_dir() ?? ""}/.gemini/antigravity-cli/conversations/$id.db"
+        let agent = if a.name == ANTIGRAVITY && !(std.sys.Fs.exists(saved) ?? false) { ANTIGRAVITY_APP.clone() } else { a.name.clone() }
+        inner.push(Conversation { agent, id })
+    }
+    let t3 = std.sys.Env.var_non_empty(T3_THREAD)
+    if t3 is .Some(_) && inner.any({ c => c.agent == CODEX }) && in_service_of_codex() { t3 = .None }
+    Identity { known: conversation_of(t3, inner, std.sys.Env.var_non_empty(CLAUDE_SESSION)), folder: std.sys.Fs.resolve(".") ?? "" }
+}
+
+/// Which conversation the variables of a command mean. All of them may come from an agent that started this
+/// one. T3 comes first, because it shows the conversations of the agents that run in it.
+pub fn conversation_of(t3: Option<str>, inner: Vec<Conversation>, claude: Option<str>) -> Vec<Conversation> {
+    let known: Vec<Conversation> = []
+    if t3 is .Some(id) { known.push(Conversation { agent: T3, id: id.clone() }) }
+    if inner.len() == 1 { known.push(inner[0].clone()) }
+    if inner.is_empty() && claude is .Some(id) { known.push(Conversation { agent: CLAUDE, id: id.clone() }) }
+    known
+}
+
+/// Codex's service keeps the environment of whoever started it. A thread of T3 in there is not the one that
+/// the service works for.
+priv fn in_service_of_codex() -> bool needs { NetSys, std.sys.Process } {
+    let list = if std.os.target() is .Windows {
+        powershell("Get-CimInstance Win32_Process | ForEach-Object { \"$$($$_.ProcessId) $$($$_.ParentProcessId) $$($$_.CommandLine)\" }", [])
+    } else { Program { path: "ps", args: ["-axww", "-o", "pid=,ppid=,command="] } }
+    // A sandbox may not allow this. Then the variable has to be taken for true.
+    let listed = run_program(list) catch { Denied { .. } => return false }
+    runs_in_service_of_codex(listed, std.sys.Process.pid().to_u64())
+}
+
+/// `processes` has a line for each process, with its number, that of its parent, and its command.
+pub fn runs_in_service_of_codex(processes: str, own: u64) -> bool {
+    let parents = std.Map.new<str, (str, str)>()
+    for line in processes.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 3 { continue }
+        parents.insert(words[0].clone(), (words[1].clone(), std.text.join(words.slice(2, words.len()), " ")))
+    }
+    let at = "$own"
+    for _ in 0..64 {
+        let .Some((parent, command)) = parents.get_cloned(at) else { return false }
+        if command.contains("codex") && command.contains(" app-server ") && command.contains(" --managed-daemon") { return true }
+        at = parent
+    }
+    false
+}
+
+/// For an agent to pass on, like `t3:12ab codex:34cd in /home/me/my%20project`. The folder is a path as in a
+/// URL, because not every terminal gives all letters to an agent.
+pub fn Identity.write(i: Identity) -> str {
+    let names = if i.known.is_empty() { UNKNOWN.clone() } else { std.text.join(["${c.agent}:${c.id}" for c in i.known], " ") }
+    let text = "$names in "
+    std.enc.push_percent(mut text, i.folder, .Path)
+    text
+}
+priv const UNKNOWN: str = "unknown"
+
+pub fn Identity.read(text: str) -> Identity fails { Denied } {
+    let whole = text.trim()
+    if whole == UNKNOWN { return Identity {} }
+    let at = whole.find(" in ") catch { _ => fail Denied { why: NOT_PRINTED } }
+    let known: Vec<Conversation> = []
+    let names = whole[..at].clone()
+    for word in names.split(" ") {
+        if word == UNKNOWN { continue }
+        let colon = word.find(":") catch { _ => fail Denied { why: NOT_PRINTED } }
+        let c = Conversation { agent: word[..colon].clone(), id: word[colon + 1..].clone() }
+        if !valid_conversation(c) { fail Denied { why: NOT_PRINTED } }
+        known.push(c)
+    }
+    let folder = std.enc.percent_decode_bytes(whole[at + 4..]) catch { _ => fail Denied { why: NOT_PRINTED } }
+    Identity { known, folder: std.text.from_utf8_slice(folder) catch { _ => fail Denied { why: NOT_PRINTED } } }
+}
+priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command printed"
+
+/// IDs become arguments of programs, so they must not look like options.
+priv fn valid_conversation(c: Conversation) -> bool {
+    if c.agent != ANTIGRAVITY_APP && !agents().any({ a => a.name == c.agent }) { return false }
+    if c.id.is_empty() || c.id.len() > 256 || c.id.starts_with("-") { return false }
+    for letter in c.id.chars() { if letter <= 32 || letter >= 127 { return false } }
+    true
+}
+
+/// Who started an MCP server. Only Claude Code starts one for each conversation. The others share theirs, so
+/// what the environment says may belong to another one.
+pub fn Caller.of_server(app: str) -> Caller needs { std.sys.Env, std.sys.Fs } {
+    let (session, socket) = (std.sys.Env.var_non_empty(CLAUDE_SESSION), variable(CLAUDE_SOCKET))
+    let complete = app == "claude-code" && session is .Some(_)
+    Caller {
+        identity: Identity {
+            known: if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
+            folder: std.sys.Fs.resolve(".") ?? ""
+        }
+        complete, app: app.clone(), path: variable("PATH"), seat: variable(SEAT_NAME)
+        entrance: if complete && socket != "" { .Socket { path: socket, token: variable(CLAUDE_TOKEN) } } else { .Closed }
+    }
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+/// Runs beside the Antigravity app, which gives its programs a way to its conversations.
+pub fn Caller.of_sidecar() -> Caller needs { std.sys.Env } {
+    let env = [Variable { name: name.clone(), value: .Some(value.clone()) } for (name, value) in std.sys.Env.vars()]
+    Caller { app: ANTIGRAVITY_APP, entrance: .Antigravity(env) }
+}
+
+// How does a text get in?
+
+@derive(Eq, Show)
+pub enum Way {
+    T3
+    Codex
+    Socket { path: str, token: str }
+    Antigravity { env: Vec<Variable> }
+    /// The agent goes on with the saved conversation.
+    Acp { program: Vec<str> }
+    /// There is none at the moment. `hint` tells the owner what helps.
+    Wait { hint: str }
+}
+
+/// `open` are the apps whose programs of swarmpeer run at the moment.
+pub fn way_into(seat: Seat, open: [Caller]) -> Way {
+    if seat.agent == T3 { return .T3 }
+    if seat.agent == CODEX { return .Codex }
+    if seat.agent == ANTIGRAVITY_APP {
+        for c in open { if c.entrance is .Antigravity(env) { return .Antigravity(env.clone()) } }
+        return .Wait("Open the Antigravity app, and it goes on by itself.")
+    }
+    let own = Conversation { agent: seat.agent.clone(), id: seat.session.clone() }
+    for c in open { if c.entrance is .Socket { path, token } && c.identity.known.contains(own) { return .Socket { path: path.clone(), token: token.clone() } } }
+    let .Some(agent) = agents().find({ a => a.name == seat.agent }) else { return .Wait("Nothing can wake it, so tell it to look at the board.") }
+    // Two programs must not write to one conversation.
+    if open.any({ c => may_have_open(c, seat, own) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
+    .Acp(agent.acp)
+}
+
+priv fn may_have_open(c: Caller, seat: Seat, own: Conversation) -> bool {
+    // The service started this one, for a turn.
+    if c.seat != "" { return false }
+    if c.complete { return c.identity.known.contains(own) }
+    // It does not tell which conversations are open, so one in the same folder may be this one.
+    c.identity.folder == seat.folder && may_run(c.app, seat.agent)
+}
+
+/// Whether an app can be the one of an agent, by the name that it gives itself.
+pub fn may_run(app: str, agent: str) -> bool {
+    agent.starts_with((agents().find({ a => app.contains(a.name) }) ?? return true).name)
+}
+
+/// A program for a seat's conversation. It has to know nothing about the one in which the service was started.
+priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u64) -> Program {
+    let env = [Variable { name: a.variable.clone(), value: .None } for a in agents()]
+    for name in ["CLAUDECODE", CLAUDE_SOCKET, CLAUDE_TOKEN, SEAT_NAME] { env.push(Variable { name: name.clone(), value: .None }) }
+    if seat.path != "" { env.push(Variable { name: "PATH", value: .Some(seat.path.clone()) }) }
+    Program { path: command[0].clone(), args: command[1..].to_vec(), folder: seat.folder.clone(), env, input: input.clone(), patience }
+}
+
+/// Asks T3 about the thread, because a text for one that waits for an answer would be taken for that answer.
+pub fn look_at_thread(t3: str, seat: Seat) -> Program { program_for(seat, [t3.clone(), "thread", "show", seat.session.clone(), "--json", "--messages", "1"], .Some(""), 60) }
+
+pub fn thread_waits(shown: str) -> bool {
+    let v = std.json.Value.parse(shown) catch { _ => return false }
+    if value_at(v, ["thread", "pendingRequestCount"]) is .Some(count) { (count.as_u64() ?? 0) > 0 } else { false }
+}
+
+pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }
+
+pub fn queue_for_codex(seat: Seat, text: str) -> Program { program_for(seat, ["codex", "queue", "--thread", seat.session.clone(), "--resume", "--message", text.clone()], .Some(""), 180) }
+
+pub fn send_to_antigravity(env: Vec<Variable>, seat: Seat, text: str) -> Program {
+    Program { env: env.clone(), ..program_for(seat, ["agentapi", "send-message", seat.session.clone(), "--", text.clone()], .Some(""), 60) }
+}
+
+/// For half a day, because an agent may have a lot to do.
+pub fn start_agent(program: [str], seat: Seat) -> Program { program_for(seat, program, .None, 43200) }
+
+/// What Claude Code takes at its socket.
+pub fn socket_lines(token: str, text: str) -> str {
+    "{\"type\":\"auth\",\"token\":${std.json.encode(token)}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(text)}}}\n"
+}
+
+/// The tools of swarmpeer for an agent that the service starts, as ACP wants it.
+pub fn tools_for(own_path: str, home: str, seat: Seat) -> str {
+    let env = std.text.join(["{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}" for (name, value) in [(SEAT_NAME, place_of(seat)), (HOME, home.clone())]], ",")
+    "[{\"name\":\"swarmpeer\",\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"env\":[$env]}]"
+}

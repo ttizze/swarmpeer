@@ -1,0 +1,267 @@
+/// Makes swarmpeer start with the login, and gives its tools to the agents of this computer.
+namespace swarmpeer
+
+/// What the system and the agents know it by.
+priv const NAME: str = "swarmpeer"
+/// What an agent may do without asking, because posts come and go while nobody is there. The other tools
+/// follow the agent's usual rules.
+priv const UNASKED: [str; 4] = ["boards", "read", "post", "ask_owner"]
+priv const SHARED: u32 = 0o644
+
+bundle System = { NetSys, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+/// It can be repeated, for example after an update. Returns what to tell the user.
+pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock } fails { Denied } {
+    let user = user_folder()?
+    let started = try start_service(user, own_path, p)
+    let failed = started is .Err(_)
+    let told: Vec<str> = [outcome("The service", "runs, and starts with your login", started)]
+    for (app, done) in give_tools(user, own_path, true) { told.push(outcome(app, "has the tools", done)) }
+    told.push("Any other app: add an MCP server that runs `$own_path mcp`.\n\nApps that are open now find the tools once you open them again. Then tell your AI to create a swarmpeer board.")
+    Reply { text: std.text.join(told, "\n"), failed }
+}
+
+/// Undo all of that. What swarmpeer remembers stays.
+pub fn uninstall(p: Profile, own_path: str) -> str needs { System } fails { Denied } {
+    let user = user_folder()?
+    let told: Vec<str> = [outcome("The service", "is gone", try stop_service(user, p))]
+    for (app, done) in give_tools(user, own_path, false) { told.push(outcome(app, "does not have the tools any more", done)) }
+    told.push("Your boards are still in ${p.home}. The program is $own_path.")
+    std.text.join(told, "\n")
+}
+
+priv fn user_folder() -> str needs { std.sys.Env } fails { Denied } { std.sys.home_dir() ?? fail Denied { why: "missing the user's home folder" } }
+
+priv fn outcome(what: str, well: str, done: Result<(), Denied>) -> str {
+    match done {
+        .Ok(_) => "$what $well."
+        .Err(Denied { why }) => "$what: $why"
+    }
+}
+
+// The service.
+
+priv fn launch_agent(user: str) -> str { "$user/Library/LaunchAgents/$NAME.plist" }
+priv fn unit(user: str) -> str { "$user/.config/systemd/user/$NAME.service" }
+
+priv fn start_service(user: str, own_path: str, p: Profile) needs { System, std.sys.Clock } fails { Denied } {
+    match std.os.target() {
+        .MacOs => {
+            let domain = "gui/${run_command(["id", "-u"])?.trim()}"
+            make_folder("$user/Library/LaunchAgents")?
+            save_file(launch_agent(user), launch_agent_text(own_path, p.home), SHARED)?
+            let _ = try run_command(["launchctl", "bootout", "$domain/$NAME"])
+            let begin: Vec<str> = ["launchctl", "bootstrap", domain, launch_agent(user)]
+            // The old one may take a moment to end.
+            for _ in 0..20 {
+                if (try run_command(begin)) is .Ok(_) { break }
+                std.sys.Clock.sleep(std.time.millis(250))
+            } else { let _ = run_command(begin)? }
+        }
+        .Linux => {
+            if (try run_command(["systemctl", "--user", "show-environment"])) is .Err(_) {
+                fail Denied { why: "there is no systemd for your user here. Keep this command running in another way: $own_path run" }
+            }
+            make_folder("$user/.config/systemd/user")?
+            save_file(unit(user), unit_text(own_path, p.home), SHARED)?
+            let _ = run_command(["systemctl", "--user", "daemon-reload"])?
+            let _ = run_command(["systemctl", "--user", "enable", NAME])?
+            let _ = run_command(["systemctl", "--user", "restart", NAME])?
+        }
+        .Windows => {
+            let command = "\"$own_path\" run --background"
+            let _ = run_command(["reg", "add", LOGIN, "/v", NAME, "/t", "REG_SZ", "/d", command.clone(), "/f"])?
+            let _ = try ask(p, .Stop)
+            // That service of Windows may be turned off. The other way works for as long as the agent does that
+            // runs this.
+            if (try run_program(powershell(START_APART, [Variable { name: "COMMAND", value: .Some(command) }]))) is .Err(_) { run_in_background(p, own_path)? }
+        }
+        _ => fail Denied { why: "this system is not known. Keep this command running in another way: $own_path run" }
+    }
+    for _ in 0..40 {
+        if (try ask(p, .Status)) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    fail Denied { why: "it does not answer. ${p.file("log")} may say why" }
+}
+
+/// Where Windows keeps what starts with the login.
+priv const LOGIN: str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/// Some agents end all that their commands have started, once they end themselves. Only a service of Windows
+/// can start something without a window that goes on.
+priv const START_APART: str = "$$ErrorActionPreference = 'Stop'; $$how = ([wmiclass]'Win32_ProcessStartup').CreateInstance(); $$how.CreateFlags = 0x9000000; exit ([wmiclass]'Win32_Process').Create($$env:COMMAND, $$env:USERPROFILE, $$how).ReturnValue"
+
+/// Start the service without a terminal.
+pub fn run_in_background(p: Profile, own_path: str) needs { std.sys.Process } fails { Denied } { start_apart([own_path.clone(), "run"], p.home)? }
+
+priv fn stop_service(user: str, p: Profile) needs { System } fails { Denied } {
+    match std.os.target() {
+        .MacOs => {
+            let _ = try run_command(["launchctl", "bootout", "gui/${run_command(["id", "-u"])?.trim()}/$NAME"])
+            remove_file(launch_agent(user))?
+        }
+        .Windows => {
+            let _ = try run_command(["reg", "delete", LOGIN, "/v", NAME, "/f"])
+            let _ = try ask(p, .Stop)
+        }
+        _ => {
+            let _ = try run_command(["systemctl", "--user", "disable", "--now", NAME])
+            remove_file(unit(user))?
+            let _ = try run_command(["systemctl", "--user", "daemon-reload"])
+        }
+    }
+}
+
+priv fn for_xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+pub fn launch_agent_text(own_path: str, home: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>Label</key>
+    <string>$NAME</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${for_xml(own_path)}</string>
+        <string>run</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>$HOME</key>
+        <string>${for_xml(home)}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+"
+}
+
+priv fn for_unit(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")}\"" }
+
+pub fn unit_text(own_path: str, home: str) -> str {
+    // An agent's command may leave something running that has nothing to do with swarmpeer.
+    "[Unit]
+Description=swarmpeer, boards for AIs
+[Service]
+Environment=${for_unit("$HOME=$home")}
+ExecStart=${for_unit(own_path).replace("$$", "$$$$")} run
+Restart=always
+RestartSec=5
+KillMode=process
+[Install]
+WantedBy=default.target
+"
+}
+
+// The tools. T3 uses the settings of the agents that run in it.
+
+/// `wanted` is false to take them away. Returns how it went for each app that is there.
+priv fn give_tools(user: str, own_path: str, wanted: bool) -> Vec<(str, Result<(), Denied>)> needs { System } {
+    let all: Vec<(str, Result<(), Denied>)> = []
+    let claude = std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "$user/.claude"
+    if is_there(claude) { all.push(("Claude Code", try for_claude(claude, own_path, wanted))) }
+    let codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? "$user/.codex"
+    if is_there(codex) { all.push(("Codex", try for_codex("$codex/config.toml", own_path, wanted))) }
+    if is_there("$user/.gemini/config") { all.push(("Antigravity", try for_antigravity("$user/.gemini", own_path, wanted))) }
+    all
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Its own command changes its settings, because running conversations change them too.
+priv fn for_claude(folder: str, own_path: str, wanted: bool) needs { System } fails { Denied } {
+    let _ = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
+    if wanted { let _ = run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? }
+    allow("$folder/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted)?
+}
+
+priv fn for_codex(path: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+    let before = read_file(path)? ?? ""
+    let rest = without_tables(before, "mcp_servers.$NAME")
+    let after = if wanted { "${rest}${codex_tables(own_path)}" } else { rest }
+    if after != before { save_file(path, after, PRIVATE)? }
+}
+
+pub fn codex_tables(own_path: str) -> str {
+    let table = "\n[mcp_servers.$NAME]\ncommand = ${std.json.encode(own_path)}\nargs = [\"mcp\"]\n"
+    for tool in UNASKED { table.push("\n[mcp_servers.$NAME.tools.$tool]\napproval_mode = \"approve\"\n") }
+    table
+}
+
+/// A TOML document without a table and those in it. Each of them begins with a line of its own.
+pub fn without_tables(toml: str, name: str) -> str {
+    let kept: Vec<str> = []
+    let inside = false
+    for line in toml.split("\n") {
+        let head = line.trim()
+        if head.starts_with("[") { inside = head.starts_with("[$name]") || head.starts_with("[$name.") }
+        if !inside { kept.push(line.clone()) }
+    }
+    let text = std.text.join(kept, "\n").trim_end()
+    if text == "" { "" } else { "$text\n" }
+}
+
+priv fn for_antigravity(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+    let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}"
+    change_json("$folder/config/mcp_config.json", ["mcpServers", NAME], { _ => if wanted { server.clone() } else { "" } })?
+    if is_there("$folder/antigravity") {
+        let sidecar = "$folder/config/sidecars/$NAME"
+        if wanted {
+            make_folder(sidecar)?
+            save_file("$sidecar/sidecar.json", "{\n  \"display_name\": \"swarmpeer\",\n  \"description\": \"Brings posts of your boards into conversations.\",\n  \"command\": ${std.json.encode(own_path)},\n  \"args\": [\"sidecar\"]\n}\n", SHARED)?
+        } else {
+            remove_file("$sidecar/sidecar.json")?
+            let _ = try std.sys.Fs.remove(sidecar)
+        }
+        change_json("$folder/config/config.json", ["sidecars", NAME], { _ => if wanted { "{\"enabled\":true}" } else { "" } })?
+    }
+    if is_there("$folder/antigravity-cli") { allow("$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted)? }
+}
+
+/// Add these rules to what an agent may do without asking, or take them away.
+priv fn allow(path: str, rules: Vec<str>, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+    change_json(path, ["permissions", "allow"], { before =>
+        let all: Vec<str> = std.json.decode(before) catch { _ => [] }
+        all.retain({ rule => !rules.contains(rule) })
+        if wanted { for rule in rules { all.push(rule.clone()) } }
+        if all.is_empty() { "" } else { std.json.encode(all) }
+    }) catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
+}
+
+priv fn change_json(path: str, at: [str], change: (str) -> str from { change }) needs { std.sys.Fs } fails { Denied } {
+    let before = read_file(path)? ?? ""
+    let after = edited(before, at, change) catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
+    // Without a change, even its form stays.
+    if (try edited(before, at, { old => old.clone() })) is .Ok(same) && same == after { return }
+    save_file(path, after, PRIVATE)?
+}
+
+/// A JSON object with something else at a path. `change` is given what is there, and gives what should be
+/// there, both as JSON. An empty text means nothing.
+pub fn edited(doc: str, at: [str], change: (str) -> str from { change }) -> str fails { Denied } {
+    let v = if doc.trim() == "" { std.json.Value.Null } else { std.json.Value.parse(doc) catch { _ => fail Denied { why: "it is not plain JSON" } } }
+    let text = std.json.format_pretty(edited_object(v, at, change)) catch { _ => fail Denied { why: "it is not plain JSON" } }
+    "$text\n"
+}
+
+priv fn edited_object(v: std.json.Value, at: [str], change: (str) -> str from { change }) -> str {
+    let parts: Vec<str> = []
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let mine = keys[i] == at[0]
+            if mine { found = true }
+            let text = if !mine { values[i].encode() } else if at.len() == 1 { change(values[i].encode()) } else { edited_object(values[i], at[1..], change) }
+            if text != "" { parts.push("${std.json.encode(keys[i])}:$text") }
+        }
+    }
+    if !found {
+        let text = if at.len() == 1 { change("") } else { edited_object(.Null, at[1..], change) }
+        if text != "" && text != "{}" { parts.push("${std.json.encode(at[0])}:$text") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}

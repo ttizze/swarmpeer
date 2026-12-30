@@ -1,0 +1,70 @@
+/// What the page in a browser shows. `../view` has the page itself.
+namespace swarmpeer
+
+@derive(std.Json)
+priv struct Shown {
+    boards: Vec<ShownBoard>
+    /// Those of one board.
+    posts: Vec<ShownPost>
+    /// Whether there are others before them.
+    older: bool
+    /// Those that are on their way to the server.
+    unsent: Vec<ShownPost>
+}
+
+@derive(std.Json)
+priv struct ShownBoard { id: str, name: str, state: str, people: Vec<ShownPerson>, questions: Vec<str> }
+
+@derive(std.Json)
+priv struct ShownPerson { name: str, me: bool, seats: Vec<str> }
+
+@derive(std.Json)
+priv struct ShownPost {
+    n: u64
+    from: str
+    me: bool
+    to: Vec<str>
+    /// The number of the post that this answers, or 0.
+    re: u64
+    text: str
+    wants_reply: bool
+    by_owner: bool
+    at: u64
+}
+
+/// How many posts the page gets at once.
+priv const SCREENFUL: u64 = 60
+
+/// The boards, and posts of one of them: those after a number, those before one, or the latest.
+fn Service.view(s: Service, id: str, after: u64, before: u64) -> str needs { sql.Db } fails { sql.Error } {
+    let shown = Shown { boards: [], posts: [], older: false, unsent: [] }
+    for b in boards()? { shown.boards.push(s.show_board(b)?) }
+    if board(id)? is .Some(b) {
+        let posts = if after > 0 { posts_after(b.id, after, SCREENFUL)? } else { posts_before(b.id, if before > 0 { before } else { END }, SCREENFUL)? }
+        if !posts.is_empty() { shown.older = !posts_before(b.id, posts[0].n, 1)?.is_empty() }
+        shown.posts = show_posts(b, posts)?
+        shown.unsent = show_posts(b, [p.clone() for p in unsent_posts(b.id, SCREENFUL)? if p.kind == "message"])?
+    }
+    std.json.encode(shown)
+}
+
+priv fn Service.show_board(s: Service, b: Board) -> ShownBoard needs { sql.Db } fails { sql.Error } {
+    let questions: Vec<str> = []
+    for seat in seats(b.id)? { for q in open_questions(b.id, seat.name)? { questions.push("${seat.name}: ${q.text}") } }
+    ShownBoard {
+        id: b.id.clone(), name: b.name.clone(), state: s.state_of(b), questions,
+        people: [ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() } for m in people(b)? if m.here && m.name != ""],
+    }
+}
+
+priv fn show_posts(b: Board, posts: Vec<Post>) -> Vec<ShownPost> needs { sql.Db } fails { sql.Error } {
+    let all = people(b)?
+    let shown: Vec<ShownPost> = []
+    for p in posts {
+        shown.push(ShownPost {
+            n: p.n, from: seat_name(all, "${p.member}/${p.seat}"), me: p.member == b.member, to: [seat_name(all, address) for address in names_in(p.receivers)],
+            re: if post(b.id, p.re)? is .Some(answered) { answered.n } else { 0 }, text: p.text.clone(), wants_reply: p.wants_reply, by_owner: p.by_owner, at: p.at,
+        })
+    }
+    shown
+}

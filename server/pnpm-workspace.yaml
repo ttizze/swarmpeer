@@ -1,0 +1,5 @@
+# Both work without their install scripts, because their programs come as packages.
+allowBuilds:
+  esbuild: false
+  workerd: false
+  sharp: false

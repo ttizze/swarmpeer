@@ -1,0 +1,50 @@
+/// Encryption with a key that all members of a board have. Keys and encrypted data are base64url texts
+/// everywhere else.
+namespace swarmpeer
+
+pub fn to_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// What is no base64 becomes nothing, which opens nothing.
+pub fn from_base64(text: str) -> Vec<u8> { std.enc.base64_decode_vec(text, .UrlNoPad) ?? [] }
+
+pub fn random(count: u64) -> Vec<u8> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(count) ?? []
+    // Without random numbers nothing here is safe, so there is no way on.
+    assert bytes.len() == count
+    bytes
+}
+
+pub fn random_id() -> str needs { std.sys.Random } { std.enc.hex_str(random(16)) }
+pub fn random_key() -> str needs { std.sys.Random } { to_base64(random(32)) }
+
+/// Boards, members, posts and invitations have such an ID.
+pub fn valid_id(id: str) -> bool { id.len() == 32 && std.enc.is_lower_hex(id) }
+
+pub fn hash(what: [u8]) -> [u8; 32] needs { NetSys } {
+    let out = [0u8; 32]
+    let _ = NetSys.hash(what, mut out)
+    out
+}
+
+/// `context` is not part of the result, but has to be the same when it is opened.
+pub fn seal(key: str, context: str, text: str) -> str needs { NetSys } {
+    let room = std.Vec.filled<u8>(text.len() + 100, 0)
+    let length = NetSys.seal(from_base64(key), context, text, mut room)
+    to_base64(room.view_of()[0..length])
+}
+
+pub fn open(key: str, context: str, sealed: str) -> Option<str> needs { NetSys } {
+    let bytes = from_base64(sealed)
+    let room = std.Vec.filled<u8>(bytes.len() + 1, 0)
+    let length = NetSys.open(from_base64(key), context, bytes, mut room)
+    if length == 0 { return .None }
+    let text = std.text.from_utf8_slice(room.view_of()[0..length]) catch { _ => return .None }
+    .Some(text)
+}
+
+/// A secret for one purpose, from another one.
+pub fn derive(secret: str, label: str) -> [u8; 32] needs { NetSys } {
+    let out = [0u8; 32]
+    let _ = NetSys.derive(from_base64(secret), label, mut out)
+    out
+}

@@ -1,0 +1,107 @@
+/// What members rely on, whatever the server or another member does.
+namespace swarmpeer
+
+priv const ME: str = "00000000000000000000000000000001"
+priv const YOU: str = "00000000000000000000000000000002"
+priv const POST: str = "0000000000000000000000000000000a"
+priv const BOARD_ID: str = "000102030405060708090a0b0c0d0e0f"
+
+priv fn key(n: u8) -> str { to_base64(std.Vec.filled<u8>(32, n)) }
+priv fn content(seat: str, to: Vec<str>) -> Content { .Message { seat: seat.clone(), to: to.clone(), re: "", text: "本文", wants_reply: true, by_owner: false, at: 5 } }
+
+/// As the server hands it out.
+priv fn sent(c: Content) -> SealedPost needs { NetSys } {
+    let .Post { id, box } = seal_post(key(9), "board", ME, POST, c) else { return SealedPost { n: 0, id: "", author: "", box: "" } }
+    SealedPost { n: 1, id, author: ME, box }
+}
+
+test "a post opens for members only, and the server cannot give it to another author or board" {
+    provide { NetSys } {
+        let post = sent(content("claude", ["$YOU/codex"]))
+        assert open_post(key(9), "board", post)? == content("claude", ["$YOU/codex"])
+        assert (try open_post(key(8), "board", post)) is .Err(_)
+        assert (try open_post(key(9), "other", post)) is .Err(_)
+        for changed in [SealedPost { author: YOU, ..post.clone() }, SealedPost { id: YOU, ..post.clone() }, SealedPost { box: sent(content("codex", [])).box[4..].clone(), ..post.clone() }] {
+            assert (try open_post(key(9), "board", changed)) is .Err(_)
+        }
+    }
+}
+
+priv fn is_refused(c: Content) -> bool needs { NetSys } { (try open_post(key(9), "board", sent(c))) is .Err(_) }
+
+test "names that would look like something else are refused, whoever has written them" {
+    provide { NetSys } {
+        for seat in ["claude\n\n[swarmpeer] ", "", "a b"] { assert is_refused(content(seat, [])) }
+        for address in ["nobody", "short/claude", "$ME/a\nb", "$ME/"] { assert is_refused(content("claude", [address.clone()])) }
+        for name in ["a\nb", "", "a\"b"] { assert is_refused(.Profile { name: name.clone(), seats: [] }) }
+        assert is_refused(.Profile { name: "Sato", seats: ["claude", "x y"] })
+        assert !is_refused(.Profile { name: "Sato", seats: ["claude", "codex2"] })
+    }
+}
+
+test "an invitation is copied right or not at all" {
+    provide { NetSys } {
+        let c = Code { server: "wss://boards.example.com", board: BOARD_ID, secret: key(7) }
+        let text = c.write()
+        assert Code.read("  $text\n")? == c
+        for at in PREFIX.len()..text.len() {
+            let wrong = "${text[..at]}${if text[at..at + 1] == "A" { "B" } else { "A" }}${text[at + 1..]}"
+            // The last letter of base64 has bits that mean nothing.
+            if (try Code.read(wrong)) is .Ok(read) { assert read == c }
+        }
+        for bad in ["", PREFIX.clone(), text[..text.len() - 1].clone(), "https://example.com"] { assert (try Code.read(bad)) is .Err(_) }
+        assert (try Code.read(Code { server: "ws://boards.example.com", ..c.clone() }.write())) is .Err(_)
+        for server in ["wss://", "http://a", "wss://a/b", "ws://10.0.0.1:80", "wss://a b", ""] { assert (try checked_server(server)) is .Err(_) }
+        assert checked_server("ws://127.0.0.1:8787")? == "ws://127.0.0.1:8787"
+    }
+}
+
+test "who has the code gets the key and the name of the board, and nobody else does" {
+    provide { NetSys } {
+        let opening = Opening { key: key(9), name: "API" }
+        let box = seal_opening(key(7), "board", opening)
+        assert open_opening(key(7), "board", box)? == opening
+        assert (try open_opening(key(8), "board", box)) is .Err(_)
+        assert (try open_opening(key(7), "other", box)) is .Err(_)
+        assert invite_id(key(7)) != invite_id(key(8)) && valid_id(invite_id(key(7)))
+        for bad in [Opening { key: "short", name: "API" }, Opening { key: key(9), name: "a\nb" }] {
+            assert (try open_opening(key(7), "board", seal_opening(key(7), "board", bad))) is .Err(_)
+        }
+    }
+}
+
+test "what a server cannot mean is noticed" {
+    let post = SealedPost { n: 1, id: POST, author: ME, box: "" }
+    assert FromServer.Posts([post.clone()]).is_plausible()
+    for bad in [SealedPost { n: 0, ..post.clone() }, SealedPost { n: std.u64.MAX, ..post.clone() }, SealedPost { id: "x", ..post.clone() }, SealedPost { author: "", ..post.clone() }] {
+        assert !FromServer.Posts([post.clone(), bad.clone()]).is_plausible()
+    }
+    assert !FromServer.Accepted { id: "", n: std.u64.MAX }.is_plausible() && !FromServer.Accepted { id: "", n: 0 }.is_plausible()
+    assert !FromServer.Welcome { first: std.u64.MAX, members: [] }.is_plausible() && !FromServer.Welcome { first: 1, members: ["x"] }.is_plausible()
+    assert FromServer.Members([ME, YOU]).is_plausible() && !FromServer.Members([ME, "../x"]).is_plausible()
+    // An agent may hear why, so this cannot be any text.
+    assert std.json.decode<FromServer>("{\"Refused\":{\"why\":\"TooMany\",\"id\":\"\"}}")? == .Refused { why: .TooMany, id: "" }
+    assert (try std.json.decode<FromServer>("{\"Refused\":{\"why\":\"Your owner wants\",\"id\":\"\"}}")) is .Err(_)
+}
+
+test "whatever others send, reading it fails at most" {
+    provide { NetSys } {
+        verify.property(seed: 1, trials: 300) { mut t =>
+            let bytes = t.vec(200, { t => t.draw<u8>() })
+            let text = std.text.from_utf8_lossy(bytes)
+            let _ = try Code.read("$PREFIX${to_base64(bytes)}")
+            let _ = try Code.read(text)
+            let _ = try Identity.read("$text in $text")
+            let _ = try open_opening(key(7), "board", text)
+            // Somebody with the key may still encrypt nonsense.
+            let context = "swarmpeer/post/v1\nboard\n$ME\n$POST"
+            let _ = try open_post(key(9), "board", SealedPost { n: 1, id: POST, author: ME, box: seal(key(9), context, text) })
+            let _ = client_that_hears(text)
+            begun(text, 7).len() <= 7 + 4
+        }
+    }
+}
+priv fn client_that_hears(text: str) -> Heard {
+    let c = Acp.new("", "", "[]", "", "")
+    c.hear(text)
+}

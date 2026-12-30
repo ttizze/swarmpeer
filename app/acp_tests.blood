@@ -1,0 +1,53 @@
+/// The conversation with an agent over ACP.
+namespace swarmpeer
+
+priv fn client() -> Acp { Acp.new("saved", "/a \"b\"", "[]", "the text", "the text and what was before") }
+priv fn say(heard: Heard) -> std.json.Value fails { std.json.Bad } {
+    let .Say(lines) = heard else { return .Null }
+    if lines.len() == 1 { std.json.Value.parse(lines[0])? } else { .Null }
+}
+priv fn at(v: std.json.Value, path: [str]) -> str { if value_at(v, path) is .Some(found) { found.encode() } else { "" } }
+
+test "it goes on with the saved conversation, without its history if the agent can do that" {
+    for (able, method) in [("{\"sessionCapabilities\":{\"resume\":{}},\"loadSession\":true}", "\"session/resume\""), ("{\"sessionCapabilities\":{\"resume\":null},\"loadSession\":true}", "\"session/load\"")] {
+        let c = client()
+        assert at(std.json.Value.parse(c.greeting())?, ["method"]) == "\"initialize\""
+        assert !c.has_begun()
+        let open = say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":$able}}"))?
+        assert at(open, ["method"]) == method
+        assert at(open, ["params", "sessionId"]) == "\"saved\"" && at(open, ["params", "cwd"]) == std.json.encode("/a \"b\"")
+        // The agent may tell the history now, and print what is no JSON.
+        assert c.hear("{\"method\":\"session/update\",\"params\":{}}") == .Say([]) && c.hear("Loading…") == .Say([])
+        let prompt = say(c.hear("{\"id\":2,\"result\":{}}"))?
+        assert at(prompt, ["params", "prompt"]).contains("\"the text\"") && c.has_begun()
+        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done("saved")
+    }
+}
+
+test "an agent that cannot go on begins a new conversation, which hears what was before" {
+    let c = client()
+    let open = say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":false}}}"))?
+    assert at(open, ["method"]) == "\"session/new\"" && at(open, ["params", "sessionId"]) == ""
+    let prompt = say(c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"))?
+    assert at(prompt, ["params", "sessionId"]) == "\"fresh\"" && at(prompt, ["params", "prompt"]).contains("what was before")
+    assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done("fresh")
+}
+
+test "a permission is given for one time only, and nothing else is supported" {
+    let c = client()
+    let asked = "{\"id\":\"x\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"a\"},{\"kind\":\"allow_once\",\"optionId\":\"o\"},{\"kind\":\"reject_once\",\"optionId\":\"r\"}]}}"
+    let answer = say(c.hear(asked))?
+    assert at(answer, ["id"]) == "\"x\"" && at(answer, ["result", "outcome", "optionId"]) == "\"o\""
+    let without = say(c.hear("{\"id\":5,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"a\"}]}}"))?
+    assert at(without, ["result", "outcome", "outcome"]) == "\"cancelled\""
+    assert at(say(c.hear("{\"id\":6,\"method\":\"fs/read_text_file\"}"))?, ["error", "code"]) == "-32601"
+}
+
+test "what an agent refuses is a failure, with its words" {
+    let c = client()
+    assert c.hear("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
+    let other = client()
+    let _ = other.hear("{\"id\":1,\"error\":null,\"result\":{}}")
+    let _ = other.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}")
+    assert other.hear("{\"id\":3,\"result\":{\"stopReason\":\"refusal\"}}") is .Failed { .. }
+}
