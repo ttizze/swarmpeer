@@ -107,21 +107,30 @@ test "a server hears no token but its own" {
     }
 }
 
+/// The server is still there after something impossible, on a new connection.
+priv fn distrusts(mut s: Service, m: FromServer) -> bool needs { Here } fails { sql.Error } {
+    hears(mut s, m)?
+    let has_ended = s.lines[0].id == 0 && s.lines[0].again > 0
+    s.lines[0].id = 1
+    has_ended
+}
+
 test "each number belongs to one post, and only the post that is on its way gets one" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
         assert add_post("b", Post { id: POST, n: 0, member: ME, kind: "message", seat: "claude", receivers: "[]", re: "", answers: 0, text: "mine", wants_reply: false, by_owner: false, at: 5, refused: "" })?
         // Nobody has sent it yet.
-        hears(mut s, .Accepted { id: POST, n: 1 })?
+        assert distrusts(mut s, .Accepted { id: POST, n: 1 })?
         assert post("b", POST)? is .Some(p) && p.n == 0
         hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
         s.lines[0].sending = POST
-        for n in [1u64, 4] { hears(mut s, .Accepted { id: POST, n })? }
+        assert distrusts(mut s, .Accepted { id: POST, n: 1 })?
+        s.lines[0].sending = POST
+        assert !distrusts(mut s, .Accepted { id: POST, n: 4 })?
         assert post("b", POST)? is .Some(p) && p.n == 4
         // The same number again, numbers that go back, and one that has another owner.
         for posts in [[handed_out(1, ITO, saying("again"))].to_vec(), [handed_out(3, ITO, saying("later")), handed_out(2, ITO, saying("earlier"))].to_vec(), [handed_out(4, ITO, saying("taken"))].to_vec()] {
-            hears(mut s, .Posts(posts.clone()))?
-            assert stored()?.seen == 1
+            assert distrusts(mut s, .Posts(posts.clone()))? && stored()?.seen == 1
         }
         assert post_numbered("b", 1)? is .Some(p) && p.text == "one"
         // What this computer has written may come back late.
@@ -131,6 +140,31 @@ test "each number belongs to one post, and only the post that is on its way gets
         s.effects.clear()
         hears(mut s, .Posts([SealedPost { n: 4, id: POST, author: ME, box }, handed_out(5, ITO, saying("five"))]))?
         assert stored()?.seen == 5 && says(s) == ["{\"Ack\":{\"n\":5}}"]
+    }
+}
+
+test "two boards never have the same name here, also if one of them is over" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let invite = key(7)
+        let s = service_with(Board { title: "API", ..board_that("open") })?
+        hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
+        let _ = s.take_seat("b", someone("1"))?
+        let other = Board { id: BOARD_ID, name: "a board that has not opened yet", key: "", invite: invite.clone(), ..board_that("joining") }
+        add_board(other, "Sato")?
+        let _ = s.take_seat(BOARD_ID, someone("1"))?
+        s.lines.push(Line { board: BOARD_ID, id: 2 })
+        s.heard(1, std.json.encode(FromServer.Joined(seal_opening(invite, BOARD_ID, Opening { key: key(8), name: "API" }))))?
+        assert [b.name.clone() for b in boards()?] == ["API", "API2"]
+        // What is said late to the first one does not get onto the other one.
+        hears(mut s, .Refused { why: .NotMember, id: "" })?
+        uses(mut s, "post", "{\"board\":\"API\",\"text\":\"for the first one\"}", claude("1"))?
+        assert answers(s)[0].failed && answers(s)[0].text.contains("no board called") && unsent_posts(BOARD_ID, 9)?.all({ p => p.kind == "profile" })
+        // Whoever is invited hears the name that it has for everybody.
+        uses(mut s, "invite", "{\"board\":\"API2\"}", claude("1"))?
+        let w = s.waiters[0].clone()
+        let .Some(.Invite { box, .. }) = w.request else { assert false; return }
+        let code = Code.read(w.answer[w.answer.find("$PREFIX")?..])?
+        assert open_opening(Board { invite: code.secret, ..other.clone() }, box)?.name == "API"
     }
 }
 
@@ -156,6 +190,39 @@ test "a conversation gets its seat back with what waits for it, and nobody else 
         for seat in seats("b")? { assert waiting_for(seat, 9)?.is_empty() && open_questions(seat)?.is_empty() }
         assert s.take_seat("b", someone("1"))? == "claude"
         assert [p.text.clone() for p in waiting_for(first, 9)?] == ["is being handed over", "waits", "comes later"] && close_question(first, question)?
+    }
+}
+
+test "what an agent in the background has done is done, and it hears once that it has not answered" {
+    for (most, dies) in [(9u64, false), (9, true), (1, false)] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            let _ = s.take_seat("b", someone("1"))?
+            hears(mut s, work(1, "work"))?
+            let _ = sql"UPDATE seats SET most = $most, turns = 1, day = ${wall_time() / DAY}".exec()?
+            let own = seats("b")?[0].clone()
+            let posts = waiting_for(own, 1)?
+            set_handover(own, posts[0].id, "handing")?
+            let agent = client()
+            for answer in ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"] { let _ = agent.hear(answer) }
+            s.turns.push(Turn { id: 5, seat: own.clone(), posts, step: .Talking(agent) })
+            s.effects.clear()
+            s.turn_said(0, "{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")?
+            // Whatever happens next, this turn is over, and the seat belongs to the new conversation.
+            assert waiting_for(own, 9)?.is_empty() && seats("b")?[0].session == "fresh"
+            let is_reminded = says(s).any({ text => text.contains("You have not answered post 1") })
+            assert is_reminded == (most > 1) && seats("b")?[0].turns == (if is_reminded { 2u64 } else { 1 })
+            if is_reminded {
+                // It is still busy, so nothing else begins in this conversation.
+                hears(mut s, work(2, "more"))?
+                s.effects.clear()
+                s.plan()?
+                assert s.turns.len() == 1
+                if dies { s.turn_ended(0, 1, "")? } else { s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")? }
+            }
+            assert s.effects.any({ e => e is .Run { program, .. } && std.json.encode(program).contains("has not answered post 1, and somebody waits") })
+            assert s.turns.is_empty() && !waiting_for(own, 9)?.any({ p => p.n == 1 })
+        }
     }
 }
 

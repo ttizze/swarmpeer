@@ -60,16 +60,17 @@ test('an agent goes on with its closed conversation, with the tools and without 
   assert.equal(heard(sato, 'copilot').length, all.length, 'it has answered, so nobody asks for that')
 })
 
-test('an agent in the background that ends without an answer hears of that once, and then its owner does', async (t) => {
-  const { world, sato, a, b } = await withCopilot('{"loadSession":true}')
+for (const [what, more] of [['ends', ''], ['dies', '[ -e "$HOME/asked" ] && exit 1; touch "$HOME/asked";']]) test(`an agent in the background that ends without an answer hears of that once, and if it ${what} then, its owner does`, async (t) => {
+  const { world, sato, a, b } = await withCopilot('{"loadSession":true}', more)
   t.after(() => world.end())
   await a.close()
   await b.use('post', { text: 'what?' })
   await until('the owner hears of it', () => sato.log().includes('Your copilot has not answered post 3, and somebody waits for that.'), 12)
-  const [first, second, ...more] = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+  const [first, second, ...others] = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
   assert.match(first, /text: "what\?"\n\nYou work in the background here\. What you have started ends when you finish/)
   assert.match(second, /You have not answered post 3 on the board "API"/)
-  assert.deepEqual(more, [])
+  assert.deepEqual(others, [])
+  assert.ok(!sato.run('status').text.includes('posts wait for your copilot'), 'the work itself is done')
 })
 
 test('an agent that cannot go on gets the latest posts in a new conversation', async (t) => {

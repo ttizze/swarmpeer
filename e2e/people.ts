@@ -201,10 +201,11 @@ export class Conversation {
   }
 
   async close() {
-    this.entrance?.close()
     this.mcp.kill('SIGKILL')
     await ended(this.mcp)
+    // The service has a moment to hear of it. What it writes to a socket that nobody reads any more would be lost.
     await new Promise((r) => setTimeout(r, 150))
+    this.entrance?.close()
   }
 
   /** The text that arrives as number `n`, counted from 1. */

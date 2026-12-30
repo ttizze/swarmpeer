@@ -26,10 +26,11 @@ priv struct Line {
 priv struct Turn {
     id: u64
     seat: Seat
+    posts: Vec<Post>
     step: Step
     /// What the program has put out.
     said: str = ""
-    /// Whether an agent in the background has heard already that it has not answered.
+    /// Whether an agent in the background has done what it was given, and only hears once more that these need an answer.
     reminded: bool = false
 }
 priv enum Step {
@@ -209,10 +210,7 @@ fn Service.plan(mut s: Service) needs { Here } fails { sql.Error } {
         if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()
         if at == s.lines.len() { s.lines.push(Line { board: b.id.clone() }) }
-        if s.lines[at].due <= now {
-            s.effects.push(.Close(s.lines[at].id))
-            s.lost_line(at, "the server does not answer")
-        }
+        if s.lines[at].due <= now { s.give_up(at, "the server does not answer") }
         if s.lines[at].id == 0 && s.lines[at].again <= now { s.connect(at, b) }
         if s.lines[at].ready {
             s.make_requests(at)

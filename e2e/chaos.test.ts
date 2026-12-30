@@ -59,7 +59,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   const world = await World.begin()
   t.after(() => world.end())
   const people = await Promise.all(['Sato', 'Tanaka', 'Ito'].map((name) => world.person(name)))
-  const all = await Promise.all(people.flatMap((p) => ['a', 'b'].map(async (id) => ({ p, id, c: await Conversation.open(p, id), got: [] as string[], isSure: true }))))
+  const all = await Promise.all(people.flatMap((p) => ['a', 'b'].map(async (id) => ({ p, id, c: await Conversation.open(p, id), before: [] as Conversation[], read: [] as string[], isSure: true }))))
   const boards = ['API', 'Web']
   // This conversation stays on both boards, and nobody removes it.
   const host = all[0]!
@@ -75,7 +75,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       const [board, dice] = [missing || any(boards), Math.random()]
       if (dice < 0.03) {
         await one.c.close()
-        one.got.push(...one.c.got)
+        one.before.push(one.c)
         one.c = await Conversation.open(one.p, one.id)
         continue
       }
@@ -94,7 +94,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       const { failed, text } = await one.c.try(tool, args)
       assert.ok(Date.now() - begun < 19_000, `${tool} took ${Date.now() - begun} ms`)
       if (tool === 'read') {
-        one.got.push(text)
+        one.read.push(text)
         // Nobody knows what the service has written down before it was killed.
         if (/did not answer/.test(text)) one.isSure = false
       }
@@ -116,7 +116,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
     await c.use('set_permission', { board, turns_per_day: 1_000_000 })
   }
   // Everybody reaches everybody.
-  const heard = (one: (typeof all)[number]) => [...one.got, ...one.c.got]
+  const heard = (one: (typeof all)[number]) => [...one.read, ...[...one.before, one.c].flatMap((c) => c.got)]
   for (const board of boards) for (const one of all) {
     const others = await until('the others', async () => {
       const { text } = await one.c.try('post', { board, text: 'x' })

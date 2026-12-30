@@ -24,7 +24,7 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   sato.agent('claude', `echo "$@" >> "$GOT"
 case "$2" in
 add) echo '{"mcpServers":{"swarmpeer":{"type":"stdio","command":"'"$7"'","args":["mcp"],"env":{}}}}' > "$HOME/.claude.json";;
-remove) rm -f "$HOME/.claude.json";;
+remove) [ ! -e "$HOME/stuck" ] || { echo "no rights" >&2; exit 1; }; rm -f "$HOME/.claude.json";;
 esac\n`)
   const settings: Record<string, string> = {
     '.claude/settings.json': '{"permissions":{"defaultMode":"default","allow":["Bash(ls)"]},"rate":1.50}',
@@ -93,11 +93,11 @@ esac\n`)
   writeFileSync(at('.gemini/config/sidecars'), 'in the way')
   writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": [}')
   const first = sato.run('install').text
-  assert.match(first, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts/)
+  assert.match(first, /Claude Code has the tools\.\nWhat Claude Code may do without asking: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts/)
   assert.match(first, /Antigravity: cannot read .*sidecar\.json/)
   rmSync(at('.gemini/config/sidecars'))
   writeFileSync(at('.claude/settings.json'), '{"permissions": {"allow": ["mcp__swarmpeer__read", "Bash(ls)"]}}')
-  assert.match(sato.run('install').text, /Claude Code has the tools\.[^]*Antigravity has the tools\./)
+  assert.match(sato.run('install').text, /Claude Code has the tools\.\nCodex has the tools\.\nAntigravity has the tools\./)
   assert.ok(existsSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json')))
   assert.deepEqual(JSON.parse(text('.claude/settings.json')).permissions.allow.map((r: string) => r.replace('mcp__swarmpeer__', '')), ['read', 'Bash(ls)', 'boards', 'post', 'ask_owner'])
   // After that, what the user changes stays.
@@ -108,12 +108,21 @@ esac\n`)
   assert.equal(sato.run('uninstall').status, 0)
   mkdirSync(at('.gemini/config/sidecars/swarmpeer'), { recursive: true })
   writeFileSync(at('.gemini/config/sidecars/swarmpeer/sidecar.json'), '{"command":"my-own"}')
-  for (const command of ['install', 'uninstall']) {
+  for (const command of ['install', 'install', 'uninstall']) {
     assert.match(sato.run(command).text, /Antigravity: it has something else called `swarmpeer`, which stays/)
+    // The user takes the rules away. That is no reason to begin again.
+    if (command === 'install') writeFileSync(at('.gemini/antigravity-cli/settings.json'), '{}')
+    else assert.equal(text('.gemini/antigravity-cli/settings.json'), '{}')
     assert.equal(text('.gemini/config/sidecars/swarmpeer/sidecar.json'), '{"command":"my-own"}')
     assert.equal(JSON.parse(text('.gemini/config/config.json')).sidecars?.swarmpeer, undefined)
   }
   assert.ok(!text('.gemini/config/mcp_config.json').includes('swarmpeer'), 'the other parts are independent')
+
+  assert.equal(sato.run('install').status, 0)
+  writeFileSync(at('stuck'), '')
+  assert.match(sato.run('uninstall').text, /Claude Code: `claude mcp remove --scope user swarmpeer` failed: no rights/)
+  rmSync(at('stuck'))
+  assert.match(sato.run('uninstall').text, /Claude Code does not have the tools any more\./)
 
   // Settings that somebody else looks after are left alone.
   const mine = '{"mcpServers":{"swarmpeer":{"command":"my-own"}}}'
@@ -125,7 +134,7 @@ esac\n`)
   assert.equal(status, 0)
   assert.match(told, /Codex: \S+\/config\.toml is read-only/)
   assert.equal(text('.codex/config.toml'), settings['.codex/config.toml'])
-  assert.match(told, /Claude Code: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
+  assert.match(told, /What Claude Code may do without asking: cannot change .*settings\.json: it is not plain JSON\. It will ask before it posts, until you add these to `permissions\.allow` there: \["mcp__swarmpeer__boards"/)
   assert.equal(text('.claude/settings.json'), '// not plain JSON\n{}')
   assert.match(told, /Antigravity: it has something else called `swarmpeer`, which stays/)
   assert.equal(text('.gemini/config/mcp_config.json'), mine)

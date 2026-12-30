@@ -29,21 +29,25 @@ fn Service.begin_turns(mut s: Service, b: Board) needs { Here } fails { sql.Erro
             s.pause(seat, s.started + SETTLING, 0)
             continue
         }
-        let day = wall_time() / DAY
-        let turns = if seat.day == day { seat.turns } else { 0 }
-        if turns >= seat.most {
-            s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.")
-            continue
-        }
-        let _ = sql"UPDATE seats SET day = $day, turns = ${turns + 1} WHERE id = ${seat.id}".exec()?
+        if !s.count_turn(b, seat)? { continue }
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
         let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
-        for p in posts.slice(0, count) { set_handover(seat, p.id, "handing")? }
-        s.begin_turn(b, seat, text, way)?
+        posts = posts.slice(0, count)
+        for p in posts { set_handover(seat, p.id, "handing")? }
+        s.begin_turn(b, seat, posts, text, way)?
     }
 }
 
-fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, text: str, way: Way) needs { Here } fails { sql.Error } {
+/// Whether a seat may have one more turn today, which counts from now on.
+fn Service.count_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { Here } fails { sql.Error } {
+    let day = wall_time() / DAY
+    let _ = sql"UPDATE seats SET day = $day, turns = 0 WHERE id = ${seat.id} AND day <> $day".exec()?
+    let may = sql"UPDATE seats SET turns = turns + 1 WHERE id = ${seat.id} AND turns < most".exec()? == 1
+    if !may { s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had ${seat.most} turns today because of posts, which is its limit. The others wait until tomorrow. You can tell it to raise the limit.") }
+    may
+}
+
+fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way) needs { Here } fails { sql.Error } {
     let id = s.number()
     let (effect, step): (Effect, Step) = match way {
         .T3 => (.Run { id, program: look_at_thread(t3(), seat) }, .Looking(text.clone()))
@@ -66,7 +70,7 @@ fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, text: str, way: Way)
         s.effects.push(.Send { id, text: begins.greet() })
         step = .Talking(begins)
     }
-    s.turns.push(Turn { id, seat: seat.clone(), step })
+    s.turns.push(Turn { id, seat: seat.clone(), posts: posts.clone(), step })
 }
 
 priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -119,28 +123,30 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { 
             .Say(lines) => for l in lines { s.effects.push(.Send { id, text: l.clone() }) }
             .Done { session, refused } => {
                 let .Some(b) = board(t.seat.board)? else { return s.effects.push(.Close(id)) }
-                let open = unanswered(b, t.seat)?
-                if !open.is_empty() && !refused && !t.reminded {
-                    s.effects.push(.Send { id, text: going.tell(reminder(b, t.seat, open)) })
-                    t.reminded = true
-                    t.step = .Talking(going)
-                    return s.turns.push(move t)
-                }
                 s.handed(t.seat)?
                 // From now on the seat belongs to the conversation that the agent has begun.
                 if session != t.seat.session {
                     let known: Vec<Conversation> = [Conversation { agent: t.seat.agent.clone(), id: session.clone() }]
                     let also = std.json.encode(known)
                     let _ = sql"UPDATE seats SET session = $session, also = $also WHERE id = ${t.seat.id}".exec()?
+                    t.seat.session = session.clone()
                     s.notify(b.name, "Your ${t.seat.name} goes on in a new conversation, because its app could not go on with the old one.")
                 }
                 // It would do the same again, and nothing else could get through.
                 if refused { s.notify(b.name, "Your ${t.seat.name} refused to go on with what has arrived.") }
-                if !open.is_empty() { s.notify(b.name, "Your ${t.seat.name} has not answered post ${numbers(open)}, and somebody waits for that.") }
+                let open = unanswered(b, t.seat, t.posts)?
+                if !open.is_empty() && !refused && !t.reminded && s.count_turn(b, t.seat)? {
+                    s.effects.push(.Send { id, text: going.tell(reminder(b, t.seat, open)) })
+                    t.posts = open
+                    t.reminded = true
+                    t.step = .Talking(going)
+                    return s.turns.push(move t)
+                }
+                s.tell_of_silence(b, t.seat, open)
                 return s.effects.push(.Close(id))
             }
             .Failed(why) => {
-                s.failed(t.seat, in_background(why), going.has_begun())?
+                s.broke_off(t, going, why)?
                 return s.effects.push(.Close(id))
             }
         }
@@ -162,12 +168,23 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) needs 
                 .None => return s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer", false)?
             }
             let id = s.start(send_to_thread(t3(), t.seat, text))
-            s.turns.push(Turn { id, seat: t.seat.clone(), step: .Giving })
+            s.turns.push(Turn { id, step: .Giving, ..t.clone() })
         }
         .Giving => if code == 0 { s.handed(t.seat)? } else { s.failed(t.seat, why, code == STOPPED)? }
-        .Talking(acp) => s.failed(t.seat, in_background(why), acp.has_begun())?
+        .Talking(acp) => s.broke_off(t, acp, why)?
     }
 }
 
-/// The owner has not started anything there, and may wonder why an app complains.
-priv fn in_background(why: str) -> str { "its conversation is closed, and the app could not go on with it in the background ($why)" }
+/// An agent in the background could not go on.
+fn Service.broke_off(mut s: Service, t: Turn, acp: Acp, why: str) needs { Here } fails { sql.Error } {
+    if t.reminded {
+        if board(t.seat.board)? is .Some(b) { s.tell_of_silence(b, t.seat, unanswered(b, t.seat, t.posts)?) }
+        return
+    }
+    // The owner has not started anything there, and may wonder why an app complains.
+    s.failed(t.seat, "its conversation is closed, and the app could not go on with it in the background ($why)", acp.has_begun())?
+}
+
+fn Service.tell_of_silence(mut s: Service, b: Board, seat: Seat, open: Vec<Post>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !open.is_empty() { s.notify(b.name, "Your ${seat.name} has not answered post ${numbers(open)}, and somebody waits for that.") }
+}

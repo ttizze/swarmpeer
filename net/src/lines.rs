@@ -8,7 +8,7 @@ use hyper::{Method, Request, Response, StatusCode, body::{Bytes, Incoming}, head
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, convert::Infallible, io::{self, Write}, process::Stdio, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant, SystemTime}};
-use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}, time::{sleep_until, timeout}};
+use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader}, net::{TcpListener, TcpStream}, process::Command, runtime::{Handle, Runtime}, sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch}, task::AbortHandle, time::{sleep_until, timeout}};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 /// To reach a server or an app, and for a server to answer a sign of life.
@@ -67,6 +67,8 @@ pub struct Lines {
     /// The events, and the one that was asked for last.
     told: Mutex<(mpsc::UnboundedReceiver<Told>, Option<Vec<u8>>)>,
     open: Mutex<HashMap<u64, mpsc::Sender<String>>>,
+    /// The connections with servers.
+    servers: Mutex<HashMap<u64, AbortHandle>>,
     /// The sockets to which something is being written.
     busy: Arc<Mutex<HashSet<String>>>,
     calls: Arc<Mutex<Calls>>,
@@ -115,7 +117,7 @@ impl Lines {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (queue, told) = mpsc::unbounded_channel();
         let teller = Teller { queue, room: Arc::new(Semaphore::new(ROOM)), runtime: runtime.handle().clone() };
-        Ok(Self { runtime, teller, told: Mutex::new((told, None)), open: Default::default(), busy: Default::default(), calls: Default::default() })
+        Ok(Self { runtime, teller, told: Mutex::new((told, None)), open: Default::default(), servers: Default::default(), busy: Default::default(), calls: Default::default() })
     }
 
     pub fn next(&self, patience: Duration) -> u64 {
@@ -137,10 +139,11 @@ impl Lines {
 
     pub fn connect(&self, id: u64, url: String) {
         let (said, teller) = self.begin(id);
-        self.runtime.spawn(async move {
+        let server = self.runtime.spawn(async move {
             let (code, why) = talk(id, &url, said, &teller).await;
             teller.tell(Event::Closed { id, code, why }).await;
         });
+        held(&self.servers).insert(id, server.abort_handle());
     }
 
     /// `program` is the JSON of a `Program`.
@@ -191,9 +194,13 @@ impl Lines {
         }
     }
 
-    /// End a conversation once everything is sent. A program that gets lines has a moment to end by itself.
+    /// End a conversation. A program still gets everything, and has a moment to end by itself. A server hears nothing more,
+    /// because what waits for a connection may not be meant any more when there is one.
     pub fn close(&self, id: u64) {
         held(&self.open).remove(&id);
+        if let Some(server) = held(&self.servers).remove(&id) {
+            server.abort();
+        }
     }
 
     /// Take calls from this computer at a port. 0 means any one. Returns which it is.
@@ -243,10 +250,8 @@ async fn talk(id: u64, url: &str, mut said: mpsc::Receiver<String>, teller: &Tel
     loop {
         tokio::select! {
             message = said.recv() => {
-                let Some(message) = message else {
-                    let _ = say(Message::Close(None)).await;
-                    return (0, "closed here".into());
-                };
+                // Too much was waiting for this server.
+                let Some(message) = message else { return (0, "the server takes nothing any more".into()) };
                 if let Err(why) = say(Message::text(message)).await { return (0, why) }
             }
             message = back.next() => {
@@ -575,6 +580,18 @@ mod tests {
         assert_eq!(told(&lines)["Closed"], serde_json::json!({ "id": 7, "code": 4003, "why": "out" }));
         lines.connect(8, "ws://127.0.0.1:1".into());
         assert_eq!(told(&lines)["Closed"]["id"], 8);
+        // What waits for a connection is not said any more after the end.
+        let listener = lines.runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        lines.connect(9, format!("ws://{}", listener.local_addr().unwrap()));
+        lines.send(9, "too late".into());
+        std::thread::sleep(Duration::from_millis(100));
+        lines.close(9);
+        let heard = lines.runtime.block_on(async {
+            let mut heard = Vec::new();
+            let _ = listener.accept().await.unwrap().0.read_to_end(&mut heard).await;
+            String::from_utf8(heard).unwrap()
+        });
+        assert!(heard.starts_with("GET /") && !heard.contains("too late"), "{heard}");
         assert_eq!(lines.next(Duration::from_millis(1)), 0);
     }
 

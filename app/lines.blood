@@ -23,6 +23,18 @@ fn Service.hang_up(mut s: Service, board: str) {
     s.lines.retain({ l => l.board != board })
 }
 
+/// End a connection that does not help any more, and try again later.
+fn Service.give_up(mut s: Service, at: u64, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    s.effects.push(.Close(s.lines[at].id))
+    s.lost_line(at, why)
+}
+
+/// The same for a server that is not to be believed, which will not be better in a moment.
+fn Service.distrust(mut s: Service, at: u64, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    s.lines[at].failures = 8
+    s.give_up(at, why)
+}
+
 /// The connection is gone. The next attempts have growing pauses, up to five minutes.
 fn Service.lost_line(mut s: Service, at: u64, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let failures = s.lines[at].failures + 1
@@ -35,7 +47,7 @@ fn Service.lost_line(mut s: Service, at: u64, why: str) needs { std.sys.Clock, s
 
 fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.Error } {
     let m: FromServer = std.json.decode(text) catch { _ => return s.log("A server says something unknown. A newer version of swarmpeer may be needed.") }
-    if !m.is_plausible() { return s.log("${s.lines[at].board}: the server says something impossible") }
+    if !m.is_plausible() { return s.distrust(at, "the server says something impossible") }
     let .Some(b) = board(s.lines[at].board)? else { return }
     if m is .Refused { why, id } { return s.refused(at, b, why, id)? }
     match b.stage {
@@ -44,7 +56,8 @@ fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.
             let .Joined(box) = m else { return s.log("${b.id}: the server goes on without having let this computer in") }
             let opening = open_opening(b, box) catch { Denied { why } => return s.end_board(b, "You could not join: $why.", true)? }
             // All posts come, also if this computer was here before. What it said about itself then is not true any more.
-            let _ = sql"UPDATE boards SET key = ${opening.key}, name = ${opening.name}, invite = '', stage = 'open', seen = 0 WHERE id = ${b.id}".exec()?
+            let name = if b.key == "" { name_for(opening.name)? } else { b.name.clone() }
+            let _ = sql"UPDATE boards SET key = ${opening.key}, name = $name, title = ${opening.name}, invite = '', stage = 'open', seen = 0 WHERE id = ${b.id}".exec()?
             s.introduce(b)?
         }
         // This computer has left, and says so until the server does not know it any more.
@@ -74,7 +87,7 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
                 // Each has a number of its own, and they come in order. Only what this computer has written may come
                 // back after it has heard the number.
                 let is_late = post.n <= b.seen && post.author != b.member
-                if post.n <= n || is_late || is_taken(b.id, post.n, post.id)? { return s.log("${b.id}: the server says something impossible about post ${post.n}") }
+                if post.n <= n || is_late || is_taken(b.id, post.n, post.id)? { return s.distrust(at, "the server says something impossible about post ${post.n}") }
                 n = post.n
                 s.take_post(b, post)?
             }
@@ -82,7 +95,7 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
             s.say(at, .Ack(n))
         }
         .Accepted { id, n } => {
-            if s.lines[at].sending != id || is_taken(b.id, n, id)? { return s.log("${b.id}: the server says something impossible about post $n") }
+            if s.lines[at].sending != id || is_taken(b.id, n, id)? { return s.distrust(at, "the server says something impossible about post $n") }
             s.has_sent(at)
             s.has_number(b, id, n)?
             // Everything before it may still be on its way.
@@ -110,7 +123,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
         .UnknownInvite => s.end_board(b, "The invitation does not work any more. Ask for a new one.", true)?
         .TooMany if b.stage == "joining" => s.end_board(b, "The board is full.", false)?
         // It limits how many boards somebody creates in a short time. The next connection tries again.
-        .TooMany if b.stage == "new" => s.effects.push(.Close(s.lines[at].id))
+        .TooMany if b.stage == "new" => s.give_up(at, "the server does not create more boards at the moment")
         _ => {
             s.log("${b.id}: the server refused something: $why")
             if id == "" || s.lines[at].sending != id { return }

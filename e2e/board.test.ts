@@ -123,6 +123,7 @@ test('another conversation does not get the work of the one before', async (t) =
   assert.equal(a.got.length, 0)
   await a.use('sit', { permission: 'x' })
   await a.use('set_permission', { turns_per_day: 9 })
+  await until('Tanaka hears of it', async () => (await b.use('boards')).includes('"Sato/claude"'))
   await b.use('post', { text: 'for the old one again', to: ['Sato/claude'] })
   const all = await until('all of it', () => a.got.join('\n').includes('for the old one again') && a.got.join('\n'))
   assert.match(all, /You are "Sato\/claude"[^]*work that has arrived[^]*work that has not[^]*an answer for the old one[^]*for the old one again/)

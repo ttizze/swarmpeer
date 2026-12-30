@@ -4,7 +4,7 @@ namespace swarmpeer
 
 const SCHEMA: str = "
 CREATE TABLE IF NOT EXISTS boards(
-    id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL, member TEXT NOT NULL,
+    id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL UNIQUE, title TEXT NOT NULL, key TEXT NOT NULL, member TEXT NOT NULL,
     secret TEXT NOT NULL, invite TEXT NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
     leaves INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS members(
@@ -34,7 +34,11 @@ CREATE TABLE IF NOT EXISTS questions(
 pub struct Board {
     id: str
     server: str
+    /// What it is called on this computer. No other board here gets that name, also after this one is over. Otherwise
+    /// something that an agent says late could get to other people.
     name: str
+    /// What it is called for everybody.
+    title: str = ""
     /// What all members encrypt posts with.
     key: str
     /// This computer's ID there, and the secret from which it follows.
@@ -137,9 +141,12 @@ pub fn board(id: str) -> Option<Board> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM boards WHERE id = $id".query_opt<Board>()?
 }
 
+/// What to call a board here that has this title.
+pub fn name_for(title: str) -> str needs { sql.Db } fails { sql.Error } { free_name(title, [b.name.clone() for b in boards()?]) }
+
 /// `owner` is the name that the others see.
 pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO boards(id, server, name, key, member, secret, invite, stage) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage})".exec()?
+    let _ = sql"INSERT INTO boards(id, server, name, title, key, member, secret, invite, stage) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.title}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage})".exec()?
     let _ = sql"INSERT INTO members(board, id, name, here) VALUES(${b.id}, ${b.member}, $owner, 1)".exec()?
 }
 
@@ -279,10 +286,14 @@ pub fn waiting_for(s: Seat, most: u64) -> Vec<Post> needs { sql.Db } fails { sql
     sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${s.board} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'waiting' ORDER BY p.n LIMIT $most".query_as<Post>()?
 }
 
-/// What a seat is being given, wants a reply, and has none from there.
-pub fn unanswered(b: Board, s: Seat) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.* FROM handovers h JOIN posts p ON p.board = ${b.id} AND p.id = h.post WHERE h.seat = ${s.id} AND h.stage = 'handing' AND p.wants_reply
-        AND NOT EXISTS (SELECT 1 FROM posts a WHERE a.board = ${b.id} AND a.re = p.id AND a.member = ${b.member} AND a.seat = ${s.name}) ORDER BY p.n".query_as<Post>()?
+/// Those that want a reply and have none from this seat.
+pub fn unanswered(b: Board, s: Seat, posts: Vec<Post>) -> Vec<Post> needs { sql.Db } fails { sql.Error } {
+    let open: Vec<Post> = []
+    for p in posts {
+        let answers = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND re = ${p.id} AND member = ${b.member} AND seat = ${s.name}".scalar<u64>()?
+        if p.wants_reply && answers == 0 { open.push(p.clone()) }
+    }
+    open
 }
 
 pub fn set_handover(s: Seat, post: str, stage: str) needs { sql.Db } fails { sql.Error } {
