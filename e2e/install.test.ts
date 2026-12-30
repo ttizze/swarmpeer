@@ -66,7 +66,7 @@ esac\n`)
   assert.equal(text('.codex/config.toml') + text('.claude/settings.json'), before)
   // Something else than the installer was made for does not take the place of the program.
   for (const path of programs) writeFileSync(path, 'something else')
-  assert.deepEqual(install(), { status: 1, text: 'The download is damaged. Try again.' })
+  assert.deepEqual(install(), { status: 1, text: 'The download is damaged, or a new version is just being published. Try again in a few minutes.' })
   assert.equal(sato.run('status').status, 0)
 
   // What somebody has changed stays through an update.

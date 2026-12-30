@@ -22,7 +22,7 @@
     curl -fsSL --retry 2 "{{address}}/$name" -o "$new"
     if command -v sha256sum >/dev/null; then got=$(sha256sum "$new"); else got=$(shasum -a 256 "$new"); fi
     if [ "${got%% *}" != "$sum" ]; then
-        echo 'The download is damaged. Try again.' >&2
+        echo 'The download is damaged, or a new version is just being published. Try again in a few minutes.' >&2
         exit 1
     fi
     chmod 755 "$new"

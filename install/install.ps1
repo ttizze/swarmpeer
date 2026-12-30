@@ -11,7 +11,7 @@
     $new = Join-Path $folder "swarmpeer.$id.new"
     try {
         Invoke-WebRequest -UseBasicParsing -Uri '{{address}}/swarmpeer-windows-x64.exe' -OutFile $new
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $new).Hash -ne '{{swarmpeer-windows-x64.exe}}') { throw 'The download is damaged. Try again.' }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $new).Hash -ne '{{swarmpeer-windows-x64.exe}}') { throw 'The download is damaged, or a new version is just being published. Try again in a few minutes.' }
         # Windows does not replace a program that is running, but it lets it have another name.
         if (Test-Path -LiteralPath $program) { Move-Item -LiteralPath $program -Destination (Join-Path $folder "swarmpeer.$id.old") }
         Move-Item -LiteralPath $new -Destination $program
