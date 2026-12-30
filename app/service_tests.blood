@@ -21,6 +21,32 @@ priv fn ends(mut s: Service, code: u64) needs { Here } fails { sql.Error } {
     let ready = s.turn_ended(0, code, "")?
     s.plan(moment(), ready)?
 }
+/// What the program of the first turn puts out, and the service goes on.
+priv fn puts_out(mut s: Service, line: str) needs { Here } fails { sql.Error } {
+    let ready = s.turn_said(0, line)?
+    s.plan(moment(), ready)?
+}
+/// The app of the first turn gets ready to take something. The conversation of Codex is open in some app, and Claude goes on
+/// with its own.
+priv fn gets_ready(mut s: Service) needs { Here } fails { sql.Error } {
+    if s.turns[0].step is .Looking {
+        puts_out(mut s, "{\"thread\":{\"pendingRequestCount\":0}}")?
+        return ends(mut s, 0)?
+    }
+    puts_out(mut s, "{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")?
+    // Claude starts its tools before it answers, and one of them is swarmpeer.
+    let seat = s.turns[0].seat.clone()
+    if seat.agent == CLAUDE { s.called(99, std.json.encode(Asking { token: "", call: .Here(Caller { seat: seat.id.clone(), entrance: .Socket { path: "/its own", token: "t" }, ..claude(seat.session) }) }))? }
+    puts_out(mut s, if s.turns[0].seat.agent == CODEX { "{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread 1 already has an active writer\"}}" } else { "{\"id\":2,\"result\":{}}" })?
+}
+/// The agent in the background comes to the end of what it was told.
+priv fn finishes(mut s: Service) needs { Here } fails { sql.Error } {
+    let .Talking(c) = s.turns[0].step else { assert false; return }
+    let n = c.last
+    if c.protocol == .Acp { return puts_out(mut s, "{\"id\":$n,\"result\":{\"stopReason\":\"end_turn\"}}")? }
+    puts_out(mut s, "{\"id\":$n,\"result\":{\"turn\":{\"id\":\"turn $n\"}}}")?
+    puts_out(mut s, "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn $n\",\"status\":\"completed\"}}}")?
+}
 /// How often the owner is told something with these words.
 priv fn news(s: Service, words: str) -> u64 { s.effects.count({ e => e is .Run { program, .. } && std.json.encode(program).contains(words) }) }
 priv fn stored() -> Board needs { sql.Db } fails { sql.Error } { board("b")? ?? board_that("gone") }
@@ -206,34 +232,34 @@ test "a conversation gets its seat back with what waits for it, and nobody else 
 }
 
 test "what an agent in the background has done is done, and it hears once that it has not answered" {
-    for (most, dies) in [(9u64, false), (9, true), (1, false)] {
-        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
-            let s = service_with(board_that("open"))?
-            let _ = s.take_seat("b", someone("1"))?
-            hears(mut s, work(1, "work"))?
-            let _ = sql"UPDATE seats SET most = $most, turns = 1, day = ${wall_time() / DAY}".exec()?
-            let own = seats("b")?[0].clone()
-            let posts = waiting_for(own, 1)?
-            set_handover(own, posts[0].id, "handing")?
-            let agent = client()
-            for answer in ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"] { let _ = agent.hear(answer) }
-            s.turns.push(Turn { id: 5, seat: own.clone(), posts, step: .Talking(agent) })
-            s.effects.clear()
-            s.turn_said(0, "{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")?
-            // Whatever happens next, this turn is over, and the seat belongs to the new conversation.
-            assert waiting_for(own, 9)?.is_empty() && seats("b")?[0].session == "fresh"
-            let is_reminded = says(s).any({ text => text.contains("You have not answered post 1") })
-            assert is_reminded == (most > 1) && seats("b")?[0].turns == (if is_reminded { 2u64 } else { 1 })
-            if is_reminded {
-                // It is still busy, so nothing else begins in this conversation.
-                hears(mut s, work(2, "more"))?
+    for agent in [CLAUDE, CODEX] {
+        for (most, dies) in [(9u64, false), (9, true), (1, false)] {
+            provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+                let s = with_work_for(agent)?
+                let _ = sql"UPDATE seats SET most = $most".exec()?
+                let own = seats("b")?[0].clone()
+                // It does not have the old conversation any more.
+                for answer in ["{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}", "{\"id\":2,\"error\":{\"code\":-32002,\"message\":\"no rollout found\"}}", "{\"id\":3,\"result\":{\"sessionId\":\"fresh\",\"thread\":{\"id\":\"fresh\"}}}"] { puts_out(mut s, answer)? }
+                assert gets(s).len() == 1 && gets(s)[0].contains("You work in the background here") && gets(s)[0].contains("You are in a new conversation")
+                assert s.turns[0].posts.len() == 1 && seats("b")?[0].turns == 1 && seats("b")?[0].session == "1"
+                let turn = s.turns[0].id
                 s.effects.clear()
-                s.plan(moment(), .None)?
-                assert s.turns.len() == 1
-                if dies { let _ = s.turn_ended(0, 1, "")? } else { s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")? }
+                finishes(mut s)?
+                // Whatever happens next, this turn is over, and the seat belongs to the new conversation.
+                assert waiting_for(own, 9)?.is_empty() && seats("b")?[0].session == "fresh"
+                let is_reminded = gets(s).any({ text => text.contains("You have not answered post 1") })
+                assert is_reminded == (most > 1) && seats("b")?[0].turns == (if is_reminded { 2u64 } else { 1 })
+                if is_reminded {
+                    // It is still busy, so nothing else begins in this conversation.
+                    hears(mut s, .Posts([handed_out(2, TANAKA, for_seat(agent))]))?
+                    s.effects.clear()
+                    s.plan(moment(), .None)?
+                    assert s.turns.len() == 1
+                    if dies { ends(mut s, 1)? } else { finishes(mut s)? }
+                }
+                assert news(s, "has not answered post 1, and somebody waits") == 1
+                assert !s.turns.any({ t => t.id == turn }) && !waiting_for(own, 9)?.any({ p => p.n == 1 })
             }
-            assert news(s, "has not answered post 1, and somebody waits") == 1
-            assert s.turns.is_empty() && !waiting_for(own, 9)?.any({ p => p.n == 1 })
         }
     }
 }
@@ -241,11 +267,9 @@ test "what an agent in the background has done is done, and it hears once that i
 test "an agent in the background that comes to its end late changes nothing that is not its own any more" {
     for change in ["", "limit", "over", "sat down"] {
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
-            let s = service_with(board_that("open"))?
-            let _ = s.take_seat("b", known_as("claude:1"))?
-            hears(mut s, work(1, "work"))?
-            s.plan(moment(), .None)?
-            for said in ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"] { s.turn_said(0, said)? }
+            let s = with_work_for(CLAUDE)?
+            // It begins a new conversation.
+            for answer in ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}"] { puts_out(mut s, answer)? }
             assert s.turns.len() == 1 && seats("b")?[0].turns == 1
             s.effects.clear()
             match change {
@@ -254,18 +278,31 @@ test "an agent in the background that comes to its end late changes nothing that
                 "sat down" => { let _ = s.take_seat("b", known_as("t3:thread claude:1"))? }
                 _ => ()
             }
-            s.turn_said(0, "{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")?
+            finishes(mut s)?
             let own = seats("b")?[0].clone()
             assert (own.agent.clone(), own.session.clone()) == (if change == "sat down" { (T3.clone(), "thread") } else { (CLAUDE.clone(), "fresh") })
             // It hears once more that somebody waits for an answer, if that can still change something.
-            let is_reminded = says(s).any({ text => text.contains("You have not answered post 1") })
+            let is_reminded = gets(s).any({ text => text.contains("You have not answered post 1") })
             assert is_reminded == (change == "" || change == "sat down") && own.turns == (if is_reminded { 2u64 } else { 1 })
             for words in ["its limit is 1.", "somebody waits for that"] { assert news(s, words) == (if change == "limit" { 1u64 } else { 0 }) }
             if is_reminded {
-                s.turn_said(0, "{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}")?
+                finishes(mut s)?
                 assert s.turns.is_empty() && seats("b")?[0] == own
             }
         }
+    }
+}
+
+test "a conversation that somebody opens while an agent gets ready for it takes the text itself" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = with_work_for(CLAUDE)?
+        let agent = s.turns[0].id
+        puts_out(mut s, "{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")?
+        s.open.push(OpenOne { call: 1, caller: Caller { entrance: .Socket { path: "/s", token: "t" }, ..claude("1") } })
+        s.effects.clear()
+        puts_out(mut s, "{\"id\":2,\"result\":{}}")?
+        assert gets(s).is_empty() && s.effects.any({ e => e is .Tell { path: "/s", text, .. } && text.contains("work") }) && s.effects.any({ e => e is .Close(id) && id == agent })
+        assert s.turns.len() == 1 && s.turns[0].step is .Giving && seats("b")?[0].turns == 1
     }
 }
 
@@ -321,29 +358,35 @@ priv fn with_work_for(agent: str) -> Service needs { Here } fails { sql.Error } 
     s.plan(moment(), .None)?
     s
 }
+/// What conversations get, by a command or from the client of an agent.
+priv fn gets(s: Service) -> Vec<str> {
+    let all = says(s)
+    for c in commands(s) { all.push(c.clone()) }
+    [text.clone() for text in all if text.contains("[swarmpeer]")]
+}
 /// The commands for an agent that go out, each as JSON.
 priv fn commands(s: Service) -> Vec<str> { [std.json.encode(program) for e in s.effects if e is .Run { program, .. } && (program.path == "codex" || program.path.ends_with("t3"))] }
 
 test "what a conversation gets is decided when its app is ready, by what its owner allows then" {
-    for (agent, first, second) in [(CODEX, "\"daemon\",\"start\"", "\"queue\""), (T3, "\"thread\",\"show\",\"1\"", "\"thread\",\"send\",\"1\"")] {
+    for agent in [CODEX, T3, CLAUDE] {
         for (change, permission) in [("", "p"), ("UPDATE seats SET permission = 'only the weather'", "only the weather"), ("UPDATE seats SET most = 0", "")] {
             provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
                 let s = with_work_for(agent)?
-                assert commands(s).len() == 1 && commands(s)[0].contains(first)
                 // It gets ready once, and until then this is no turn.
                 s.plan(moment(), .None)?
-                assert s.turns.len() == 1 && seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
+                assert s.turns.len() == 1 && s.turns[0].posts.is_empty() && gets(s).is_empty()
+                assert seats("b")?[0].turns == 0 && waiting_for(seats("b")?[0], 9)?.len() == 1
                 if change != "" { sql.exec_script(change)? }
-                s.effects.clear()
-                if agent == T3 { s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")? }
-                ends(mut s, 0)?
+                gets_ready(mut s)?
                 let own = seats("b")?[0].clone()
                 if permission == "" {
                     s.plan(moment(), .None)?
-                    assert commands(s).is_empty() && s.turns.is_empty() && own.turns == 0
+                    assert gets(s).is_empty() && s.turns.is_empty() && own.turns == 0
+                    // The agent ends too.
+                    assert (agent == T3) || s.effects.any({ e => e is .Close { .. } })
                 } else {
-                    assert commands(s).len() == 1 && commands(s)[0].contains(second) && commands(s)[0].contains("this board: \\\"$permission\\\"")
-                    assert s.turns.len() == 1 && own.turns == 1 && waiting_for(own, 9)?.is_empty()
+                    assert gets(s).len() == 1 && gets(s)[0].contains("this board: \\\"$permission\\\"")
+                    assert s.turns.len() == 1 && s.turns[0].posts.len() == 1 && own.turns == 1 && waiting_for(own, 9)?.is_empty()
                 }
             }
         }
@@ -362,13 +405,13 @@ test "a conversation that sits down in another way while its app gets ready has 
             assert s.take_seat("b", known_as("codex:1"))? == CODEX
             s.plan(moment(), .None)?
             assert commands(s).len() == 1 && commands(s)[0].contains("\"show\"")
-            s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")?
-            for result in [code, 0, 0] {
-                let ready = s.turn_ended(0, result, "")?
-                s.rests.clear()
-                s.plan(moment(), ready)?
-            }
-            assert commands(s).len() == 3 && commands(s)[1].contains("\"daemon\"") && commands(s)[2].contains("\"queue\"")
+            puts_out(mut s, "{\"thread\":{\"pendingRequestCount\":0}}")?
+            let ready = s.turn_ended(0, code, "")?
+            s.rests.clear()
+            s.plan(moment(), ready)?
+            gets_ready(mut s)?
+            ends(mut s, 0)?
+            assert commands(s).len() == 3 && commands(s)[1].contains("\"app-server\"") && commands(s)[2].contains("\"queue\"") && gets(s).len() == 1
             assert s.turns.is_empty() && seats("b")?[0].turns == 1 && waiting_for(seats("b")?[0], 9)?.is_empty()
         }
     }
@@ -383,10 +426,10 @@ test "another board does not get in between once the app of a conversation is re
         set_handover(seats("c")?[0], POST, "waiting")?
         s.plan(moment(), .None)?
         hears(mut s, .Posts([handed_out(1, TANAKA, for_seat(CODEX))]))?
-        ends(mut s, 0)?
+        gets_ready(mut s)?
         assert s.turns.len() == 1 && s.turns[0].seat.board == "c" && s.turns[0].step is .Giving
         ends(mut s, 0)?
-        assert s.turns.len() == 1 && s.turns[0].seat.board == "b" && s.turns[0].step is .Preparing
+        assert s.turns.len() == 1 && s.turns[0].seat.board == "b" && s.turns[0].posts.is_empty()
     }
 }
 
@@ -407,9 +450,8 @@ test "a conversation on two boards has one turn at a time, and each board gets i
             work_on_another_board(mut s, ids)?
             for n in 2u64..8 {
                 s.plan(moment(), .None)?
-                assert s.turns.len() == 1 && s.turns[0].step is .Preparing
-                s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":0}}")?
-                ends(mut s, 0)?
+                assert s.turns.len() == 1 && s.turns[0].posts.is_empty()
+                gets_ready(mut s)?
                 assert s.turns.len() == 1 && s.turns[0].step is .Giving
                 // The first board always has something more.
                 hears(mut s, .Posts([handed_out(n, TANAKA, for_seat(CODEX))]))?
@@ -452,7 +494,7 @@ test "the owner hears of what waits now, and in the way that it waits now" {
             let _ = s.take_seat("b", known_as("t3:thread claude:1"))?
             s.plan(moment(), .None)?
             if change == "read" { uses(mut s, "read", "{}", claude("1"))? }
-            s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":1}}")?
+            puts_out(mut s, "{\"thread\":{\"pendingRequestCount\":1}}")?
             ends(mut s, 0)?
             let expected: u64 = if change == "read" { 0 } else { 1 }
             assert news(s, "its thread in T3 Code has asked something") == expected && s.rests.len() == expected
@@ -500,7 +542,7 @@ test "a thread of T3 that waits for an answer, or may do so, gets nothing for a 
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
             let s = with_work_for(T3)?
             for n in 1u64..4 {
-                s.turn_said(0, said)?
+                puts_out(mut s, said)?
                 ends(mut s, code)?
                 assert s.turns.is_empty() && s.rests.len() == 1 && s.rests[0].until > moment()
                 if n < 3 { s.plan(s.rests[0].until, .None)? }

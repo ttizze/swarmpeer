@@ -13,8 +13,8 @@ priv const LONGEST_PAUSE: u64 = 60 * MINUTE
 priv const LONGEST_OUTPUT: u64 = 1000000
 
 /// Give conversations what waits for them, one turn at a time for each. Whoever has waited longest comes first, so no board
-/// keeps a conversation for itself. The app of one seat may have just got `ready` to take something.
-fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Seat>) needs { Here } fails { sql.Error } {
+/// keeps a conversation for itself. The app of one seat may be `ready` to take something.
+fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Turn>) needs { Here } fails { sql.Error } {
     for seat in waiting_seats()? {
         let .Some(b) = board(seat.board)? else { continue }
         // It may be on several boards, and may have sat down again in another way since that turn began.
@@ -28,21 +28,23 @@ fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Seat>) needs { He
             s.notify_once("waits ${seat.id}", b.name, "Posts wait for your ${seat.name}. $hint")
             continue
         }
-        if way is .Acp { .. } && now < s.started + SETTLING {
+        if way is .Background { protocol: .Acp, .. } && now < s.started + SETTLING {
             s.pause(seat, s.started + SETTLING, 0)
             continue
         }
         if !s.may_have_turn(b, seat) { continue }
         let seat = Seat { path: places_for(seat, open), ..seat.clone() }
-        let is_ready = ready is .Some(r) && r.id == seat.id && r.agent == seat.agent && r.session == seat.session
-        if !is_ready && s.prepares(seat, way) { continue }
+        let is_ready = ready is .Some(r) && r.seat.id == seat.id && r.seat.agent == seat.agent && r.seat.session == seat.session
+        if !is_ready && s.gets_ready(seat, way) { continue }
         count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
         let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
         posts = posts.slice(0, count)
         for p in posts { set_handover(seat, p.id, "handing")? }
-        s.begin_turn(b, seat, posts, text, way)?
+        s.give(b, seat, posts, text, way, ready)?
     }
+    // Nobody needs that agent any more.
+    if ready is .Some(r) && r.step is .Talking(_) && !s.turns.any({ t => t.id == r.id }) { s.effects.push(.Close(r.id)) }
 }
 
 /// Whether a seat, as it is now, may have one more turn today.
@@ -61,42 +63,38 @@ priv fn count_turn(seat: Seat) needs { sql.Db, std.sys.Clock } fails { sql.Error
 priv fn uncount_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = sql"UPDATE seats SET turns = max(turns - 1, 0) WHERE id = ${seat.id}".exec()? }
 
 /// Some apps have to do something before they can take a text, and that can take long. What a seat gets is only decided
-/// after it, because until then its owner may change what it may do. Returns whether this one has to.
-fn Service.prepares(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let program = match way {
-        .T3 => look_at_thread(t3(), seat)
-        .Codex => start_service_of_codex(seat)
-        _ => return false
+/// after it, because until then its owner may change what it may do. Returns whether this one begins with that.
+fn Service.gets_ready(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if way is .T3 {
+        let id = s.start(look_at_thread(t3(), seat))
+        s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Looking })
+        return true
     }
-    let id = s.start(program)
-    s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Preparing })
+    let .Background { program, protocol } = way else { return false }
+    let id = s.start(start_agent(program, seat))
+    let client = Client.new(protocol, seat.session, seat.folder, tools_for(protocol, s.own_path, s.profile.home, seat))
+    s.effects.push(.Send { id, text: client.greet() })
+    s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Talking(client) })
     true
 }
 
-fn Service.begin_turn(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way) needs { Here } fails { sql.Error } {
+/// A conversation gets a text, from an app that is `ready` if it had to get ready.
+fn Service.give(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way, ready: Option<Turn>) needs { Here } fails { sql.Error } {
+    if way is .Background { .. } && ready is .Some(r) && r.step is .Talking(client) {
+        let going = client.clone()
+        s.effects.push(.Send { id: r.id, text: going.tell(in_background(b, people(b)?, text, if going.is_new() { latest_posts(b, 20)? } else { [] }, wall_time())) })
+        s.turns.push(Turn { id: r.id, seat: seat.clone(), posts: posts.clone(), step: .Talking(going) })
+        return
+    }
     let id = s.number()
-    let (effect, step): (Effect, Step) = match way {
-        .T3 => (.Run { id, program: send_to_thread(t3(), seat, text) }, .Giving)
-        .Codex => (.Run { id, program: queue_for_codex(seat, text) }, .Giving)
-        .Antigravity(env) => (.Run { id, program: send_to_antigravity(env, seat, text) }, .Giving)
-        .Socket { path, token } => (.Tell { id, path: path.clone(), text: socket_lines(token, text) }, .Giving)
-        .Acp(program) => {
-            // An agent that cannot go on with this conversation needs to know what it was about.
-            let all = people(b)?
-            let before = std.text.join([describe(b, all, p, 1000, wall_time()) for p in latest_posts(b, 20)?], "\n\n")
-            let whole = "$text\n\n$IN_BACKGROUND"
-            let acp = Acp.new(seat.session, seat.folder, tools_for(s.own_path, s.profile.home, seat), whole, "$whole\n\nYou are in a new conversation. These were the latest posts:\n\n$before")
-            (.Run { id, program: start_agent(program, seat) }, .Talking(acp))
-        }
+    s.effects.push(match way {
+        .T3 => .Run { id, program: send_to_thread(t3(), seat, text) }
+        .Background { .. } => .Run { id, program: queue_for_codex(seat, text) }
+        .Antigravity(env) => .Run { id, program: send_to_antigravity(env, seat, text) }
+        .Socket { path, token } => .Tell { id, path: path.clone(), text: socket_lines(token, text) }
         .Wait { .. } => return
-    }
-    s.effects.push(effect)
-    if step is .Talking(acp) {
-        let begins = acp.clone()
-        s.effects.push(.Send { id, text: begins.greet() })
-        step = .Talking(begins)
-    }
-    s.turns.push(Turn { id, seat: seat.clone(), posts: posts.clone(), step })
+    })
+    s.turns.push(Turn { id, seat: seat.clone(), posts: posts.clone(), step: .Giving })
 }
 
 priv fn t3() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -139,34 +137,43 @@ fn Service.failed(mut s: Service, seat: Seat, why: str) needs { Here } fails { s
 
 priv fn name_of(id: str) -> str needs { sql.Db } fails { sql.Error } { if board(id)? is .Some(b) { b.name } else { "" } }
 
-fn Service.turn_said(mut s: Service, at: u64, line: str) needs { Here } fails { sql.Error } {
-    let t = s.turns.try_remove(at) ?? return
-    match t.step {
-        .Preparing => if t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
-        .Giving => ()
-        .Talking(acp) => {
-            let going = acp.clone()
-            let goes_on = match going.hear(line) {
-                .Say(lines) => {
-                    for l in lines { s.effects.push(.Send { id: t.id, text: l.clone() }) }
-                    true
-                }
-                .Done { session, refused } => s.has_more_for(mut t, mut going, session, refused)?
-                .Failed(why) => {
-                    s.broke_off(t, going, why)?
-                    false
-                }
+/// Returns the turn whose app is ready to take something, if that is what was said.
+fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs { Here } fails { sql.Error } {
+    let t = s.turns.try_remove(at) ?? return .None
+    if t.step is .Looking && t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
+    if t.step is .Talking(client) {
+        let going = client.clone()
+        let heard = going.hear(line)
+        t.step = .Talking(going)
+        let goes_on = match heard {
+            .Say(lines) => {
+                for l in lines { s.effects.push(.Send { id: t.id, text: l.clone() }) }
+                true
             }
-            if !goes_on { return s.effects.push(.Close(t.id)) }
-            t.step = .Talking(going)
+            .Open => return .Some(move t)
+            .OpenElsewhere => {
+                s.effects.push(.Close(t.id))
+                t.step = .OpenElsewhere
+                return .Some(move t)
+            }
+            .Done { session, refused } => s.has_more_for(mut t, session, refused)?
+            .Failed(why) => {
+                s.broke_off(t, why)?
+                false
+            }
+        }
+        if !goes_on {
+            s.effects.push(.Close(t.id))
+            return .None
         }
     }
     s.turns.push(move t)
+    .None
 }
 
 /// An agent in the background has done what it was given, in this `session`. Returns whether it hears once more, because
 /// somebody still waits for an answer.
-fn Service.has_more_for(mut s: Service, mut t: Turn, mut acp: Acp, session: str, refused: bool) -> bool needs { Here } fails { sql.Error } {
+fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool) -> bool needs { Here } fails { sql.Error } {
     s.handed(t.seat)?
     let .Some(b) = board(t.seat.board)? else { return false }
     // From now on the seat belongs to the conversation that the agent has begun. But the old one may have sat down again in
@@ -185,26 +192,27 @@ fn Service.has_more_for(mut s: Service, mut t: Turn, mut acp: Acp, session: str,
         s.tell_of_silence(b, t.seat, open)
         return false
     }
+    let .Talking(client) = t.step else { return false }
+    let going = client.clone()
     count_turn(t.seat)?
-    s.effects.push(.Send { id: t.id, text: acp.tell(reminder(b, t.seat, open)) })
+    s.effects.push(.Send { id: t.id, text: going.tell(reminder(b, t.seat, open)) })
+    t.step = .Talking(going)
     t.posts = open
     t.reminded = true
     true
 }
 
-/// Returns the seat whose app is ready now to take something, if that is what has ended.
-fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Option<Seat> needs { Here } fails { sql.Error } {
+/// Returns the same, if that is what has ended.
+fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Option<Turn> needs { Here } fails { sql.Error } {
     let t = s.turns.try_remove(at) ?? return .None
     let why = if complaint == "" { "its program ended with $code" } else { begun(complaint, 300) }
     match t.step {
-        .Preparing => {
+        .Looking => {
             // Meanwhile, the conversation may have read by itself what was there.
             if waiting_for(t.seat, 1)?.is_empty() { return .None }
-            // If Codex's service has not started, an app may still have the conversation open.
-            if t.seat.agent != T3 { return .Some(t.seat.clone()) }
             if code != 0 { s.failed(t.seat, why)?; return .None }
             match pending_requests(t.said) {
-                .Some(0) => return .Some(t.seat.clone())
+                .Some(0) => return .Some(move t)
                 .Some(_) => {
                     s.notify_once("waits ${t.seat.id}", name_of(t.seat.board)?, "Posts wait for your ${t.seat.name}, because its thread in T3 Code has asked something. Answer there, and it goes on by itself.")
                     s.pause(t.seat, moment() + MINUTE / 2, 0)
@@ -212,27 +220,23 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
                 .None => s.failed(t.seat, "T3 Code does not say whether the thread waits for an answer")?
             }
         }
-        .Giving => if code == 0 {
-            s.handed(t.seat)?
-            if t.seat.agent == CODEX && is_kept_by_codex(complaint) { s.notify(name_of(t.seat.board)?, "Posts wait for your ${t.seat.name}. Open its conversation in Codex, and it goes on by itself.") }
-        } else {
+        .Giving => if code == 0 { s.handed(t.seat)? } else {
             if code != STOPPED { uncount_turn(t.seat)? }
             s.failed(t.seat, why)?
         }
-        .Talking(acp) => s.broke_off(t, acp, why)?
+        _ => s.broke_off(t, why)?
     }
     .None
 }
 
 /// An agent in the background could not go on.
-fn Service.broke_off(mut s: Service, t: Turn, acp: Acp, why: str) needs { Here } fails { sql.Error } {
+fn Service.broke_off(mut s: Service, t: Turn, why: str) needs { Here } fails { sql.Error } {
     if t.reminded {
         if board(t.seat.board)? is .Some(b) { s.tell_of_silence(b, t.seat, unanswered(b, t.seat, t.posts)?) }
         return
     }
-    if !acp.has_begun() { uncount_turn(t.seat)? }
     // The owner has not started anything there, and may wonder why an app complains.
-    s.failed(t.seat, "its conversation is closed, and the app could not go on with it in the background ($why)")?
+    s.failed(t.seat, "its app could not go on with the conversation in the background ($why)")?
 }
 
 fn Service.tell_of_silence(mut s: Service, b: Board, seat: Seat, open: Vec<Post>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {

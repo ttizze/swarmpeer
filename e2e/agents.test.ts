@@ -4,7 +4,7 @@ import { describe, test } from 'node:test'
 import { Conversation, type Person, World, board, join, until } from './people.ts'
 
 /** An agent that speaks ACP. It writes down what it hears, and what the test wants it to be able to do. */
-const speaksAcp = (able: string, more = '') => `
+const speaksAcp = (able: string, more = '', opens = '') => `
 says() { printf '{"jsonrpc":"2.0","id":%s,%s}\\n' "$1" "$2"; }
 while read -r line; do
   printf '%s\\n' "$line" >> "$GOT"
@@ -12,12 +12,32 @@ while read -r line; do
   case "$line" in
     *'"method":"initialize"'*) says "$id" '"result":{"protocolVersion":1,"agentCapabilities":${able}}';;
     *'"method":"session/new"'*) says "$id" '"result":{"sessionId":"fresh"}';;
-    *'"method":"session/resume"'*|*'"method":"session/load"'*)
+    *'"method":"session/resume"'*|*'"method":"session/load"'*) ${opens}
       if [ -e "$HOME/forgotten" ]; then says "$id" '"error":{"code":-32002,"message":"Resource not found: saved"}'; else says "$id" '"result":{}'; fi;;
     *'"method":"session/prompt"'*) prompt=$id; ${more}
       says 77 '"method":"session/request_permission","params":{"options":[{"optionId":"always","kind":"allow_always"},{"optionId":"once","kind":"allow_once"}]}';;
     *'"id":77'*) while [ -e "$HOME/works" ]; do sleep 0.05; done
       says "$prompt" '"result":{"stopReason":"'"$(cat "$HOME/ends" 2>/dev/null || echo end_turn)"'"}';;
+  esac
+done
+`
+/** Claude Code starts its tools with the conversation, also those of swarmpeer, and then the conversation is open there. */
+const startsItsTools = (program: string) => `seat=\${line#*'"SWARMPEER_SEAT","value":"'}; seat=\${seat%%'"'*}
+      { echo '{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"claude-code"}}}}'; sleep 30; } |
+        SWARMPEER_SEAT="$seat" CLAUDE_CODE_SESSION_ID=a CLAUDE_CODE_MESSAGING_SOCKET="$HOME/a.sock" CLAUDE_CODE_MESSAGING_TOKEN=x "${program}" mcp >/dev/null &
+      sleep 0.5`
+/** Codex has a protocol of its own. This one goes on with a conversation that nobody has open, unless there is a file `limit`. */
+const speaksCodex = `
+while read -r line; do
+  printf '%s\\n' "$line" >> "$GOT"
+  id=\${line#*'"id":'}; id=\${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{"userAgent":"swarmpeer/0.180.0"}}';;
+    *'"method":"thread/resume"'*) echo '{"id":'"$id"',"result":{"thread":{"id":"thread-1","turns":[]}}}';;
+    *'"method":"turn/start"'*) echo '{"id":'"$id"',"result":{"turn":{"id":"turn '"$id"'","status":"inProgress"}}}'; turn=$id
+      if [ -e "$HOME/limit" ]; then echo '{"method":"turn/completed","params":{"turn":{"id":"turn '"$id"'","status":"failed","error":{"message":"You have hit your usage limit."}}}}'
+      else echo '{"id":77,"method":"item/commandExecution/requestApproval","params":{"command":"touch x"}}'; fi;;
+    *'"id":77'*) echo '{"method":"turn/completed","params":{"turn":{"id":"turn '"$turn"'","status":"completed","error":null}}}';;
   esac
 done
 `
@@ -118,38 +138,55 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('codex', '[ -e "$HOME/ok" ] || { echo "login expired" >&2; exit 1; }\nprintf "%s\\n" "$@" >> "$GOT"\n')
+  // It hears nothing more while it still runs. Whoever writes to it then must not end with it.
+  sato.agent('codex', 'read -r line; exec 0<&-; echo \'{"id":1,"result":{}}\'; sleep 0.3; echo "login expired" >&2; exit 1\n')
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'one' })
-  await until('the owner hears why', () => sato.log().includes('did not reach your codex: login expired'))
+  await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (login expired)'))
   await b.use('post', { text: 'two' })
-  writeFileSync(`${sato.home}/ok`, '')
+  sato.codex()
   const got = await until('both', () => sato.got('codex').includes('"two"') && sato.got('codex'))
   assert.match(got, /text: "one"[^]*text: "two"/)
   assert.equal(sato.log().split('did not reach your codex').length, 2, 'the owner hears of it once')
 })
 
-test('the owner hears of what Codex keeps until somebody opens the conversation', async (t) => {
+test('Claude Code goes on with its closed conversation, although it is open there then', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  // The real one says it like this, and calls it a success. Its service does not start here.
-  const keepsBecause = (why: string) => sato.agent('codex', `[ "$1" = queue ] || exit 1
-echo "Warning: message was queued, but could not resume thread thread-1: ${why}" >&2
-printf "%s\\n" "$@" >> "$GOT"\n`)
-  keepsBecause('thread/resume failed: thread thread-1 already has an active writer (code -32600)')
+  sato.agent('npx', speaksAcp('{"loadSession":true}', '', startsItsTools(sato.program)))
+  const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(tanaka, 'b')]
+  await board(a, [tanaka, b])
+  await a.close()
+  await b.use('post', { text: 'work for you' })
+  const all = await until('the turn', () => heard(sato, 'npx').some((m) => m.id === 77) && heard(sato, 'npx'), 12)
+  assert.deepEqual(all.slice(0, 4).map((m) => m.method ?? m.id), ['initialize', 'session/load', 'session/prompt', 77])
+  assert.match(all[2].params.prompt[0].text, /text: "work for you"\n\nYou work in the background here/)
+})
+
+test('Codex goes on with a conversation that nobody has open, and tries again if it could not', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  sato.agent('codex', speaksCodex)
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
-  await b.use('post', { text: 'one' })
-  await until('the app that has it open takes this', () => sato.got('codex').includes('"one"'))
-  keepsBecause('start a local daemon or specify a server with --remote')
-  await b.use('post', { text: 'two' })
-  await until('the owner hears of it', () => sato.log().includes('Posts wait for your codex. Open its conversation in Codex, and it goes on by itself.'))
-  assert.ok(sato.got('codex').includes('"two"'))
-  assert.equal(sato.log().split('Posts wait for your codex').length, 2, 'only of that')
+  writeFileSync(`${sato.home}/limit`, '')
+  await b.use('post', { text: 'work for you' })
+  await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (You have hit your usage limit.)'))
+  rmSync(`${sato.home}/limit`)
+  const all = await until('it has worked, and has heard that it did not answer', () => heard(sato, 'codex').filter((m) => m.id === 77).length === 2 && heard(sato, 'codex'), 15)
+  assert.deepEqual(all.map((m) => m.method ?? m.id), ['initialize', 'thread/resume', 'turn/start', 'initialize', 'thread/resume', 'turn/start', 77, 'turn/start', 77])
+  assert.deepEqual([all[4].params.threadId, all[4].params.config['mcp_servers.swarmpeer'].args, all[6].result], ['thread-1', ['mcp'], { decision: 'accept' }])
+  assert.match(all[5].params.input[0].text, /text: "work for you"\n\nYou work in the background here/)
+  assert.match(all[7].params.input[0].text, /You have not answered post 3/)
+  // It answers with the tools that it was given, as the seat that it works for.
+  const working = await Conversation.open(sato, 'w', { app: 'codex-mcp-client', env: { SWARMPEER_SEAT: all[4].params.config['mcp_servers.swarmpeer'].env.SWARMPEER_SEAT } })
+  await working.use('post', { text: 'done', re: 3 })
+  assert.match(await b.arrival(1), /from "Sato\/codex"[^]*text: "done"/)
 })
 
 test('a conversation of the Antigravity app gets posts through the program that runs beside the app', async (t) => {

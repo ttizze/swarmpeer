@@ -103,8 +103,13 @@ $texts"
 
 pub fn numbers(posts: Vec<Post>) -> str { std.text.join(["${p.n}" for p in posts], ", ") }
 
-/// For a conversation that nobody has open. What it writes there reaches nobody, and its app ends with its turn.
-const IN_BACKGROUND: str = "You work in the background here. What you have started ends when you finish, so wait for it, and answer with `post` before you finish."
+/// The same for an agent in the background. What it writes there reaches nobody, and its app ends with its turn. In a new
+/// conversation, it needs to know what the old one was about.
+pub fn in_background(b: Board, all: [Member], text: str, before: Vec<Post>, now: u64) -> str {
+    let whole = "$text\n\nYou work in the background here. What you have started ends when you finish, so wait for it, and answer with `post` before you finish."
+    if before.is_empty() { return whole }
+    "$whole\n\nYou are in a new conversation. These were the latest posts:\n\n${std.text.join([describe(b, all, p, 1000, now) for p in before], "\n\n")}"
+}
 
 /// What it hears if it finishes without that.
 pub fn reminder(b: Board, seat: Seat, posts: Vec<Post>) -> str {

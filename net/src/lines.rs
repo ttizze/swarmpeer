@@ -26,8 +26,8 @@ const GRACE: Duration = Duration::from_secs(10);
 const REST: Duration = Duration::from_secs(1);
 /// So many messages can wait for a server or a program. One that takes none of them for so long is broken.
 const WAITING: usize = 1000;
-/// Of what a program complains about, the end of it is enough.
-const COMPLAINT: usize = 20_000;
+/// What a program complains about is only for people, so the end of it is enough.
+const COMPLAINT: usize = 2000;
 
 #[derive(Serialize)]
 pub enum Event {
@@ -114,6 +114,9 @@ impl Lines {
     pub fn start() -> io::Result<Self> {
         // It is set already if this process has started before.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Whoever writes to a program that has ended would end too. Only the main program of Rust itself takes care of that.
+        #[cfg(unix)]
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let (queue, told) = mpsc::unbounded_channel();
         let teller = Teller { queue, room: Arc::new(Semaphore::new(ROOM)), runtime: runtime.handle().clone() };

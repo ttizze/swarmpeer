@@ -222,7 +222,7 @@ test('an app that does not tell the conversation has its agent find out', async 
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('codex', 'printf "%s\\n" "$@" >> "$GOT"\n')
+  sato.codex()
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
   // Everything that is missing is asked for at once.
   const { failed, text } = await a.try('create_board', { name: 'API' })
@@ -235,15 +235,14 @@ test('an app that does not tell the conversation has its agent find out', async 
   await join(a, tanaka, b)
   await b.use('post', { text: 'for Codex' })
   const got = await until('Codex has it', () => sato.got('codex').includes('for Codex') && sato.got('codex'))
-  // Only its own service goes on with a conversation that no app has open.
-  assert.ok(got.startsWith('app-server\ndaemon\nstart\nqueue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'), got)
+  assert.ok(got.startsWith('queue\n--thread\nthread-1\n--resume\n--message\n[swarmpeer]'), got)
 })
 
 test('an agent that is a part of an app is found there', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('codex', 'printf "%s\\n" "$@" >> "$GOT"\n')
+  sato.codex()
   mkdirSync(`${sato.home}/app`)
   renameSync(`${sato.home}/bin/codex`, `${sato.home}/app/codex`)
   copyFileSync(process.execPath, `${sato.home}/app/node`, constants.COPYFILE_FICLONE)

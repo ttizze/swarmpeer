@@ -63,7 +63,7 @@ export class World {
   async end() {
     for (const p of [...this.running]) { p.kill('SIGKILL'); await ended(p) }
     // With KEEP set, logs and databases stay, to look at a failure.
-    if (!process.env.KEEP) rmSync(this.folder, { recursive: true, force: true })
+    if (!process.env.KEEP) rmSync(this.folder, { recursive: true, force: true, maxRetries: 5 })
   }
 }
 
@@ -116,6 +116,17 @@ export class Person {
     const path = name === 't3' ? `${this.home}/.t3/bin/t3` : `${this.home}/bin/${name}`
     writeFileSync(path, `#!/bin/sh\nGOT="${this.home}/${name}.got"\n${script}`)
     chmodSync(path, 0o755)
+  }
+  /** Codex, while some app has its conversation open. That app takes what comes into the queue, which `queue` does here. */
+  codex(queue = 'printf "%s\\n" "$@" >> "$GOT"') {
+    this.agent('codex', `[ "$1" = app-server ] || { ${queue}; exit; }
+while read -r line; do
+  id=\${line#*'"id":'}; id=\${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":'"$id"',"result":{}}';;
+    *) echo '{"id":'"$id"',"error":{"code":-32600,"message":"thread thread-1 already has an active writer"}}';;
+  esac
+done\n`)
   }
   got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
 

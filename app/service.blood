@@ -22,7 +22,7 @@ priv struct Line {
     due: u64 = NEVER
 }
 
-/// Posts that a conversation is being given by a program.
+/// Posts that a conversation is being given by a program. There are none until its app is ready to take a text.
 priv struct Turn {
     id: u64
     seat: Seat
@@ -34,12 +34,14 @@ priv struct Turn {
     reminded: bool = false
 }
 priv enum Step {
-    /// Its app gets ready. T3 says whether the thread waits for an answer. Codex starts its own service, which goes on with
-    /// conversations that no app has open.
-    Preparing
+    /// T3 says whether the thread waits for an answer. It would take a text for that.
+    Looking
+    /// An agent in the background opens the conversation, and then works there.
+    Talking { client: Client }
+    /// An app has the conversation of Codex open.
+    OpenElsewhere
     /// A command takes the text.
     Giving
-    Talking { acp: Acp }
 }
 
 /// A tool that waits for the server of a board.
@@ -145,7 +147,7 @@ pub fn serve(move profile: Profile, own_path: str) needs { Here, sql.sqlite.Sqli
     while true {
         let now = moment()
         sql.tx { tx => provide { sql.InTx(tx.id()) } {
-            let ready: Option<Seat> = if event is .Some(event) { s.handle(event)? } else { .None }
+            let ready: Option<Turn> = if event is .Some(event) { s.handle(event)? } else { .None }
             s.stop_waiting(now)
             s.plan(now, ready)?
         } }?
@@ -186,12 +188,12 @@ priv fn Effect.perform(e: Effect, net: u64) needs { NetSys } {
     }
 }
 
-/// Returns the seat whose app has just got ready to take something, if that is what has happened.
-fn Service.handle(mut s: Service, event: Event) -> Option<Seat> needs { Here } fails { sql.Error } {
+/// Returns the turn whose app has just got ready to take something, if that is what has happened.
+fn Service.handle(mut s: Service, event: Event) -> Option<Turn> needs { Here } fails { sql.Error } {
     match event {
         .Text { id, text } => {
             if s.lines.find_index({ l => l.id == id }) is .Some(at) { s.heard(at, text)? }
-            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { s.turn_said(at, text)? }
+            else if s.turns.find_index({ t => t.id == id }) is .Some(at) { return s.turn_said(at, text)? }
         }
         .Closed { id, code, why } => {
             s.effects.push(.Close(id))
@@ -208,7 +210,7 @@ fn Service.handle(mut s: Service, event: Event) -> Option<Seat> needs { Here } f
 }
 
 /// Start whatever can go on `now`.
-fn Service.plan(mut s: Service, now: u64, ready: Option<Seat>) needs { Here } fails { sql.Error } {
+fn Service.plan(mut s: Service, now: u64, ready: Option<Turn>) needs { Here } fails { sql.Error } {
     for b in boards()? {
         if b.stage == "over" && !b.leaves { continue }
         let at = s.lines.find_index({ l => l.board == b.id }) ?? s.lines.len()

@@ -55,7 +55,8 @@ fn Service.called(mut s: Service, call: u64, text: str) needs { Here } fails { s
     try {
         let said: Option<str> = match asking.call {
             .Here(caller) => {
-                s.open.push(OpenOne { call, caller: caller.clone() })
+                // An agent that the service has started itself is not open for anybody.
+                if caller.seat == "" { s.open.push(OpenOne { call, caller: caller.clone() }) }
                 s.is_active(caller, true)?
                 .None
             }

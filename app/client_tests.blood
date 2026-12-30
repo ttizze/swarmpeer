@@ -1,0 +1,121 @@
+/// The conversation with an agent in the background.
+namespace swarmpeer
+
+/// It has said hello already.
+priv fn client(protocol: Protocol) -> Client {
+    let c = Client.new(protocol, "saved", "/a \"b\"", "[\"tools\"]")
+    let _ = c.greet()
+    c
+}
+priv fn say(heard: Heard) -> std.json.Value fails { std.json.Bad } {
+    let .Say(lines) = heard else { return .Null }
+    if lines.len() == 1 { std.json.Value.parse(lines[0])? } else { .Null }
+}
+priv fn at(v: std.json.Value, path: [str]) -> str { if value_at(v, path) is .Some(found) { found.encode() } else { "" } }
+/// The saved conversation is open.
+priv fn opened(protocol: Protocol) -> Client {
+    let c = client(protocol)
+    for answer in ["{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}", "{\"id\":2,\"result\":{\"thread\":{\"id\":\"saved\"}}}"] { let _ = c.hear(answer) }
+    c
+}
+
+test "it goes on with the saved conversation, without its history if the agent can do that" {
+    for (able, method) in [("{\"sessionCapabilities\":{\"resume\":{}},\"loadSession\":true}", "\"session/resume\""), ("{\"sessionCapabilities\":{\"resume\":null},\"loadSession\":true}", "\"session/load\"")] {
+        let c = client(.Acp)
+        let open = say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":$able}}"))?
+        assert at(open, ["method"]) == method && at(open, ["params", "mcpServers"]) == "[\"tools\"]"
+        assert at(open, ["params", "sessionId"]) == "\"saved\"" && at(open, ["params", "cwd"]) == std.json.encode("/a \"b\"")
+        // The agent may tell the history now, and print what is no JSON.
+        assert c.hear("{\"method\":\"session/update\",\"params\":{}}") == .Say([]) && c.hear("Loading…") == .Say([])
+        assert c.hear("{\"id\":2,\"result\":{}}") == .Open && !c.is_new()
+        let prompt = std.json.Value.parse(c.tell("the text"))?
+        assert at(prompt, ["method"]) == "\"session/prompt\"" && at(prompt, ["params", "sessionId"]) == "\"saved\"" && at(prompt, ["params", "prompt"]).contains("\"the text\"")
+        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
+        // It can hear more in the same conversation. An answer that comes twice means nothing.
+        assert at(std.json.Value.parse(c.tell("one more thing"))?, ["params", "prompt"]).contains("one more thing")
+        assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}") == .Say([])
+        assert c.hear("{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}") == .Done { session: "saved", refused: false }
+    }
+}
+
+test "Codex goes on with the saved conversation too, and tells the end of a turn by itself" {
+    let c = Client.new(.Codex, "saved", "/a", "{\"tools\":1}")
+    assert at(std.json.Value.parse(c.greet())?, ["params", "capabilities", "experimentalApi"]) == "true"
+    let open = say(c.hear("{\"id\":1,\"result\":{\"userAgent\":\"swarmpeer/0.180.0\"}}"))?
+    assert at(open, ["method"]) == "\"thread/resume\"" && at(open, ["params"]) == "{\"threadId\":\"saved\",\"excludeTurns\":true,\"config\":{\"tools\":1}}"
+    assert c.hear("{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"name\":\"swarmpeer\",\"status\":\"starting\"}}") == .Say([])
+    assert c.hear("{\"id\":2,\"result\":{\"thread\":{\"id\":\"saved\",\"turns\":[]}}}") == .Open && !c.is_new()
+    for turn in ["t1", "t2"] {
+        let begins = std.json.Value.parse(c.tell("the text"))?
+        assert at(begins, ["method"]) == "\"turn/start\"" && at(begins, ["params"]) == "{\"threadId\":\"saved\",\"input\":[{\"type\":\"text\",\"text\":\"the text\"}]}"
+        assert c.hear("{\"id\":${at(begins, ["id"])},\"result\":{\"turn\":{\"id\":\"$turn\",\"status\":\"inProgress\"}}}") == .Say([])
+        // Something else in this conversation may end meanwhile, such as what an app has put into its queue.
+        assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"other\",\"status\":\"completed\"}}}") == .Say([])
+        assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"saved\",\"turn\":{\"id\":\"$turn\",\"status\":\"completed\",\"error\":null}}}") == .Done { session: "saved", refused: false }
+    }
+    let _ = c.tell("more")
+    let _ = c.hear("{\"id\":5,\"result\":{\"turn\":{\"id\":\"t3\"}}}")
+    let other = c.clone()
+    assert other.hear("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t3\",\"status\":\"interrupted\",\"error\":null}}}") == .Failed("its turn ended as interrupted")
+    assert c.hear("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t3\",\"status\":\"failed\",\"error\":{\"message\":\"You’ve hit your usage limit.\"}}}}") == .Failed("You’ve hit your usage limit.")
+}
+
+test "Codex says if an app has the conversation open" {
+    let c = client(.Codex)
+    let _ = c.hear("{\"id\":1,\"result\":{}}")
+    assert c.hear("{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"thread saved already has an active writer\"}}") == .OpenElsewhere
+}
+
+test "a new conversation begins if the app does not have the old one any more, and only then" {
+    for (protocol, gone, method, result) in [
+        (Protocol.Acp, "\"error\":{\"code\":-32002,\"message\":\"Resource not found: saved\"}", "\"session/new\"", "{\"sessionId\":\"fresh\"}"),
+        (.Codex, "\"error\":{\"code\":-32600,\"message\":\"no rollout found for thread id saved\"}", "\"thread/start\"", "{\"thread\":{\"id\":\"fresh\"}}"),
+    ] {
+        let c = client(protocol)
+        let _ = c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}")
+        let other = c.clone()
+        assert other.hear("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
+        let open = say(c.hear("{\"id\":2,$gone}"))?
+        assert at(open, ["method"]) == method && at(open, ["id"]) == "3" && at(open, ["params", "cwd"]) == std.json.encode("/a \"b\"")
+        assert at(open, ["params", "sessionId"]) == "" && at(open, ["params", "threadId"]) == ""
+        let never = c.clone()
+        assert never.hear("{\"id\":3,$gone}") is .Failed(_)
+        assert c.hear("{\"id\":3,\"result\":$result}") == .Open && c.is_new() && c.tell("x").contains("\"fresh\"")
+    }
+    // An agent may be unable to go on with any.
+    let c = client(.Acp)
+    assert at(say(c.hear("{\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":false}}}"))?, ["method"]) == "\"session/new\""
+    assert c.hear("{\"id\":2,\"result\":{\"sessionId\":\"fresh\"}}") == .Open && c.is_new()
+    let _ = c.tell("x")
+    assert c.hear("{\"id\":3,\"result\":{\"stopReason\":\"max_tokens\"}}") == .Done { session: "fresh", refused: false }
+}
+
+test "a permission is given for one time only, and nothing else is supported" {
+    let c = opened(.Acp)
+    let asked = "{\"id\":\"x\",\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"a\"},{\"kind\":\"allow_once\",\"optionId\":\"o\"},{\"kind\":\"reject_once\",\"optionId\":\"r\"}]}}"
+    let answer = say(c.hear(asked))?
+    assert at(answer, ["id"]) == "\"x\"" && at(answer, ["result", "outcome", "optionId"]) == "\"o\""
+    let without = say(c.hear("{\"id\":5,\"method\":\"session/request_permission\",\"params\":{\"options\":[{\"kind\":\"allow_always\",\"optionId\":\"a\"}]}}"))?
+    assert at(without, ["result", "outcome", "outcome"]) == "\"cancelled\""
+    let codex = opened(.Codex)
+    for (method, params, result) in [
+        ("item/commandExecution/requestApproval", "{\"command\":\"rm x\"}", "{\"decision\":\"accept\"}"),
+        ("item/fileChange/requestApproval", "{}", "{\"decision\":\"accept\"}"),
+        ("item/permissions/requestApproval", "{\"permissions\":{\"network\":{\"enabled\":true}}}", "{\"permissions\":{\"network\":{\"enabled\":true}},\"scope\":\"turn\"}"),
+        ("mcpServer/elicitation/request", "{\"mode\":\"form\",\"_meta\":{\"codex_approval_kind\":\"mcp_tool_call\",\"persist\":[\"always\"]}}", "{\"action\":\"accept\",\"content\":{},\"_meta\":null}"),
+        // This is no permission, but a question to a person.
+        ("mcpServer/elicitation/request", "{\"mode\":\"form\",\"_meta\":null,\"message\":\"Your password?\"}", ""),
+        ("item/tool/requestUserInput", "{}", ""), ("fs/read_text_file", "{}", ""),
+    ] {
+        let answer = say(codex.hear("{\"id\":0,\"method\":\"$method\",\"params\":$params}"))?
+        assert at(answer, ["id"]) == "0" && at(answer, ["result"]) == result && at(answer, ["error", "code"]) == (if result == "" { "-32601" } else { "" })
+    }
+}
+
+test "a failure has the agent's words, and who refuses has finished" {
+    let c = client(.Acp)
+    assert c.hear("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Please log in\"}}") == .Failed("Please log in")
+    let other = opened(.Acp)
+    let _ = other.tell("x")
+    assert other.hear("{\"id\":3,\"error\":null,\"result\":{\"stopReason\":\"refusal\"}}") == .Done { session: "saved", refused: true }
+}

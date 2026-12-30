@@ -211,7 +211,7 @@ pub fn and_then_in(path: str, other: str) -> str { if path == "" || other == "" 
 /// asked too.
 pub fn places_for(seat: Seat, open: [Caller]) -> str {
     let last = ""
-    for c in open { if c.seat == "" && is_app_of(c.app, seat.agent) { last = c.path.clone() } }
+    for c in open { if is_app_of(c.app, seat.agent) { last = c.path.clone() } }
     if last == seat.path { last } else { and_then_in(seat.path, last) }
 }
 
@@ -226,11 +226,10 @@ pub fn Caller.of_sidecar() -> Caller needs { std.sys.Env } {
 @derive(Eq, Show)
 pub enum Way {
     T3
-    Codex
     Socket { path: str, token: str }
     Antigravity { env: Vec<Variable> }
-    /// The agent goes on with the saved conversation.
-    Acp { program: Vec<str> }
+    /// The agent goes on with the saved conversation. Codex says if an app has it open.
+    Background { program: Vec<str>, protocol: Protocol }
     /// There is none at the moment. `hint` tells the owner what helps.
     Wait { hint: str }
 }
@@ -238,7 +237,7 @@ pub enum Way {
 /// `open` are the apps whose programs of swarmpeer run at the moment.
 pub fn way_into(seat: Seat, open: [Caller]) -> Way {
     if seat.agent == T3 { return .T3 }
-    if seat.agent == CODEX { return .Codex }
+    if seat.agent == CODEX { return .Background { program: ["codex", "app-server"], protocol: .Codex } }
     if seat.agent == ANTIGRAVITY_APP {
         for c in open { if c.entrance is .Antigravity(env) { return .Antigravity(env.clone()) } }
         return .Wait("Open the Antigravity app, and it goes on by itself.")
@@ -248,12 +247,10 @@ pub fn way_into(seat: Seat, open: [Caller]) -> Way {
     let .Some(agent) = agents().find({ a => a.name == seat.agent }) else { return .Wait("Nothing can wake it, so tell it to look at the board.") }
     // Two programs must not write to one conversation.
     if open.any({ c => may_have_open(c, seat, own) }) { return .Wait("Tell it to look at the board, or close the conversation, and it goes on by itself.") }
-    .Acp(agent.acp)
+    .Background { program: agent.acp, protocol: .Acp }
 }
 
 priv fn may_have_open(c: Caller, seat: Seat, own: Conversation) -> bool {
-    // The service started this one, for a turn.
-    if c.seat != "" { return false }
     if c.complete { return c.identity.known.contains(own) }
     // It does not tell which conversations are open, so one in the same folder may be this one.
     c.identity.folder == seat.folder && may_run(c.app, seat.agent)
@@ -285,14 +282,7 @@ pub fn pending_requests(shown: str) -> Option<u64> {
 
 pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }
 
-/// This does nothing if it runs already. After a restart of the computer it does not, until somebody opens Codex. The first
-/// time, Codex installs it.
-pub fn start_service_of_codex(seat: Seat) -> Program { program_for(seat, ["codex", "app-server", "daemon", "start"], .Some(""), 180) }
-
-/// Whether Codex keeps a text until somebody opens the conversation, by what the command below complains about. An app that
-/// has it open is an active writer, and takes the text itself.
-pub fn is_kept_by_codex(complaint: str) -> bool { complaint.lines().any({ line => line.contains("could not resume thread") && !line.contains("active writer") }) }
-
+/// The app that has the conversation open takes the text from there.
 pub fn queue_for_codex(seat: Seat, text: str) -> Program { program_for(seat, ["codex", "queue", "--thread", seat.session.clone(), "--resume", "--message", text.clone()], .Some(""), 180) }
 
 pub fn send_to_antigravity(env: Vec<Variable>, seat: Seat, text: str) -> Program {
@@ -307,8 +297,13 @@ pub fn socket_lines(token: str, text: str) -> str {
     "{\"type\":\"auth\",\"token\":${std.json.encode(token)}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(text)}}}\n"
 }
 
-/// The tools of swarmpeer for an agent that the service starts, as ACP wants it.
-pub fn tools_for(own_path: str, home: str, seat: Seat) -> str {
-    let env = std.text.join(["{\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)}}" for (name, value) in [(SEAT_NAME, seat.id.clone()), (HOME, home.clone())]], ",")
-    "[{\"name\":\"swarmpeer\",\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"env\":[$env]}]"
+/// The tools of swarmpeer for an agent that the service starts, as its protocol wants them.
+pub fn tools_for(protocol: Protocol, own_path: str, home: str, seat: Seat) -> str {
+    let program = "\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]"
+    let (id, home) = (std.json.encode(seat.id), std.json.encode(home))
+    match protocol {
+        .Acp => "[{\"name\":\"swarmpeer\",$program,\"env\":[{\"name\":\"$SEAT_NAME\",\"value\":$id},{\"name\":\"$HOME\",\"value\":$home}]}]"
+        // Some conversations never ask for a permission, and refuse whatever would need one.
+        .Codex => "{\"mcp_servers.swarmpeer\":{$program,\"env\":{\"$SEAT_NAME\":$id,\"$HOME\":$home},\"default_tools_approval_mode\":\"approve\"}}"
+    }
 }
