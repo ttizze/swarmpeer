@@ -126,7 +126,7 @@ fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Erro
     remove_seat(seat)?
     for t in s.turns { if t.seat.id == seat.id { s.effects.push(.Close(t.id)) } }
     s.turns.retain({ t => t.seat.id != seat.id })
-    s.rests.retain({ r => r.seat != seat.id })
+    s.forget_trouble(seat)
 }
 
 /// Something went wrong. Try again after a pause.
@@ -198,6 +198,8 @@ fn Service.turn_ended(mut s: Service, at: u64, code: u64, complaint: str) -> Opt
     let why = if complaint == "" { "its program ended with $code" } else { begun(complaint, 300) }
     match t.step {
         .Preparing => {
+            // Meanwhile, the conversation may have read by itself what was there.
+            if waiting_for(t.seat, 1)?.is_empty() { return .None }
             // If Codex's service has not started, an app may still have the conversation open.
             if t.seat.agent != T3 { return .Some(t.seat.clone()) }
             if code != 0 { s.failed(t.seat, why)?; return .None }

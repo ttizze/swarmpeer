@@ -438,6 +438,28 @@ test "the owner hears again of what waits, after the conversation has read what 
     }
 }
 
+test "the owner hears of what waits now, and in the way that it waits now" {
+    for change in ["read", "sit", "leave"] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            let _ = s.take_seat("b", someone("1"))?
+            s.open.push(OpenOne { call: 1, caller: claude("1") })
+            hears(mut s, work(1, "work"))?
+            s.plan(moment(), .None)?
+            assert news(s, "Tell it to look at the board") == 1
+            // Now it goes through T3.
+            if change == "leave" { s.dismiss(seats("b")?[0])? }
+            let _ = s.take_seat("b", known_as("t3:thread claude:1"))?
+            s.plan(moment(), .None)?
+            if change == "read" { uses(mut s, "read", "{}", claude("1"))? }
+            s.turn_said(0, "{\"thread\":{\"pendingRequestCount\":1}}")?
+            ends(mut s, 0)?
+            let expected: u64 = if change == "read" { 0 } else { 1 }
+            assert news(s, "its thread in T3 Code has asked something") == expected && s.rests.len() == expected
+        }
+    }
+}
+
 test "the owner hears of each limit that is reached" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?

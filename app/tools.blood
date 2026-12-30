@@ -243,6 +243,7 @@ fn Service.take_seat(mut s: Service, board: str, who: Newcomer) -> str needs { H
     let (agent, session) = if known.is_empty() { ("", "") } else { (known[0].agent.clone(), known[0].id.clone()) }
     let all = all_seats(board)?
     if all.find({ seat => is_seat_of(seat, known) }) is .Some(old) {
+        s.forget_trouble(old)
         let _ = sql"UPDATE seats SET gone = 0, agent = $agent, session = $session, also = $also, folder = ${who.identity.folder}, path = ${who.path}, permission = ${who.permission} WHERE id = ${old.id}".exec()?
         return old.name.clone()
     }
