@@ -1,10 +1,9 @@
 .direnv/
 node_modules/
 result
-/server/dist/
+/server/.cloudflare/
 /server/.data/
 /server/.env
-/server/.wrangler/
 /target/
 /app/lib/
 __pycache__/

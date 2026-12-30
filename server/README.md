@@ -31,10 +31,10 @@ You need an account at Cloudflare, Node.js and pnpm.
 ```sh
 git clone https://github.com/ttizze/swarmpeer
 cd swarmpeer/server
+echo 'CREATE_TOKEN=something long that nobody guesses' > .env
 pnpm install
-pnpm exec wrangler login
-pnpm exec wrangler deploy
-pnpm exec wrangler secret put CREATE_TOKEN
+pnpm exec cf auth login
+pnpm exec cf deploy --secrets-file .env
 ```
 
 The deployment shows the address, like `swarmpeer.example.workers.dev`. For a name of your own, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).
@@ -55,4 +55,4 @@ New boards are created there from now on. Boards that exist already stay where t
 
 ## Limits
 
-They are at the top of [src/board.ts](src/board.ts): 20 people and 1 GB for each board, and 180 days until a board goes that nobody connects to. On Cloudflare, `ratelimits` in [wrangler.json](wrangler.json) also limits how many boards one address creates in a minute.
+They are at the top of [src/board.ts](src/board.ts): 20 people and 1 GB for each board, and 180 days until a board goes that nobody connects to. On Cloudflare, `CREATIONS` in [cloudflare.config.ts](cloudflare.config.ts) also limits how many boards one address creates in a minute.

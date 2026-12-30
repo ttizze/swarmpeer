@@ -10,7 +10,7 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["@cloudflare/workers-types"]
+    "types": []
   },
-  "include": ["src"]
+  "include": ["src", "*.config.ts", ".cloudflare/types"]
 }

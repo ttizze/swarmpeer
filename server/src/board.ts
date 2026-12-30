@@ -1,8 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { type FromServer, type Post, type Refusal, type ToServer, isBox, isCount, isId, isText } from './wire.ts'
 
-export type Env = {
-  BOARD: DurableObjectNamespace<Board>
+type Env = {
   /** Limits new boards for each address. Not every place that runs this has it. */
   CREATIONS?: RateLimit
   /** If set, only those who know it can create boards here. */

@@ -1,5 +1,6 @@
 export CARGO_TARGET_DIR := justfile_directory() / "target/net"
-version := `sed -n 's/^    version: "\(.*\)"$/\1/p' app/package.blood`
+# Where people get the program, which is the official server too.
+address := `sed -n 's/^const HOMEPAGE: str = "\(.*\)"$/\1/p' app/profile.blood`
 
 # Everything that a change has to pass.
 [parallel]
@@ -28,9 +29,14 @@ build:
 serve port="8787":
     cd server && pnpm install --frozen-lockfile && pnpm build && pnpm exec workerd serve self-hosted/wrangler.json --socket-addr=http=127.0.0.1:{{port}} --data-dir=.data
 
-# Everything that a release on GitHub has, in target/public. This needs a Mac and `nix develop .#release`.
+# The page of the official server with the installers and all programs, in target/public. This needs a Mac and
+# `nix develop .#release`.
 release: release-libraries release-programs
-    node install/make.ts target/public https://github.com/ttizze/swarmpeer/releases/download/v{{version}}
+    node install/make.ts target/public {{address}}
+
+# Publish the official server with what `just release` has made.
+deploy:
+    cd server && pnpm install --frozen-lockfile && pnpm exec cf deploy --mode official
 
 [private]
 release-libraries:
@@ -51,8 +57,8 @@ release-program name target library="libswarmpeer_net.a":
 # The tests with a Linux program of `just release`, in Docker. `cpu` is arm64 or x64.
 check-linux cpu:
     docker run --rm --init --platform linux/{{ replace(cpu, "x64", "amd64") }} -v {{ justfile_directory() }}:/from:ro node:24-bookworm sh -euc ' \
-        mkdir -p /work/target /work/server && cd /work && cp -r /from/e2e /from/install . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
-        cd server && cp -r /from/server/dist /from/server/self-hosted . && echo "{}" > package.json; \
+        mkdir -p /work/target /work/server && cd /work && cp -r /from/e2e /from/install /from/docs . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
+        cd server && cp -r /from/server/.cloudflare /from/server/self-hosted . && echo "{}" > package.json; \
         npm install --silent workerd@$(node -p "require(\"/from/server/package.json\").devDependencies.workerd"); \
         cd .. && node --test e2e/*.test.ts'
 

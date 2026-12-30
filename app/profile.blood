@@ -2,9 +2,9 @@
 namespace swarmpeer
 
 /// Where people get this program.
-const HOMEPAGE: str = "https://github.com/ttizze/swarmpeer"
+const HOMEPAGE: str = "https://swarmpeer.reimei.workers.dev"
 /// Where new boards are created, unless the owner has chosen another server.
-const OFFICIAL_SERVER: str = "wss://swarmpeer.dev"
+const OFFICIAL_SERVER: str = "wss://swarmpeer.reimei.workers.dev"
 
 @derive(std.Json)
 pub struct Settings {
