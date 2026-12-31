@@ -16,6 +16,7 @@ pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock
     let started = try start_service(user, own_path, p)
     let failed = started is .Err(_)
     let told: Vec<str> = [outcome("The service", "runs, and starts with your login", started)]
+    if !failed && until_when() is .Some(hint) { told.push(hint.clone()) }
     // Rules that could not be added are added the next time. Otherwise they stay as the user has them by then.
     let without_rules = p.file("without_rules.json")
     let apps = give_tools(user, own_path, true, names_in(read_file(without_rules)? ?? ""))
@@ -87,6 +88,17 @@ priv fn start_service(user: str, own_path: str, p: Profile) needs { System, std.
         std.sys.Clock.sleep(std.time.millis(250))
     }
     fail Denied { why: "it does not answer. ${p.file("log")} may say why" }
+}
+
+/// Linux may end the service long before the computer. Whether that has to change is for the user to decide.
+priv fn until_when() -> Option<str> needs { NetSys } {
+    if !(std.os.target() is .Linux) { return .None }
+    if (try run_command(["systemd-detect-virt"])) is .Ok(system) && system.trim() == "wsl" {
+        return .Some("Windows shuts WSL down soon after you close its last window, and the service goes with it. To keep it running, add these lines to %USERPROFILE%\\.wslconfig in Windows, and run `wsl --shutdown` once:\n[general]\ninstanceIdleTimeout=-1")
+    }
+    let user = run_command(["id", "-u"]) catch { _ => return .None }
+    let lingers = run_command(["loginctl", "show-user", user.trim().clone(), "--property=Linger", "--value"]) catch { _ => return .None }
+    if lingers.trim() == "no" { .Some("It ends when you log out. To keep it running, run `loginctl enable-linger` once.") } else { .None }
 }
 
 /// Where Windows keeps what starts with the login.

@@ -20,6 +20,8 @@ test('one command installs the service and gives its tools to the agents, and un
 case "$*" in *bootout*|*disable*|*restart*) kill $(cat "$HOME/pid"); rm "$HOME/pid"; sleep 0.1;; esac 2>/dev/null
 case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null & echo $! > "$HOME/pid";; esac\n`
   for (const name of ['launchctl', 'systemctl']) sato.agent(name, service)
+  sato.agent('systemd-detect-virt', 'echo "${VIRT:-none}"; [ -n "$VIRT" ]\n')
+  sato.agent('loginctl', 'echo "$@" >> "$GOT"; echo "${LINGER:-yes}"\n')
   // The real one keeps servers in this file too.
   sato.agent('claude', `echo "$@" >> "$GOT"
 case "$2" in
@@ -59,6 +61,16 @@ esac\n`)
   assert.deepEqual(JSON.parse(text('.gemini/config/mcp_config.json')), { mcpServers: { swarmpeer: { command: program, args: ['mcp'] } } })
   assert.deepEqual(JSON.parse(text('.gemini/config/config.json')).sidecars, { swarmpeer: { enabled: true } })
   assert.deepEqual(JSON.parse(text('.gemini/config/sidecars/swarmpeer/sidecar.json')).args, ['sidecar'])
+
+  // On Linux, the service may end long before the computer does.
+  const hints = { 'ends when you log out[^]*`loginctl enable-linger`': { LINGER: 'no' }, 'Windows shuts WSL down[^]*instanceIdleTimeout=-1': { LINGER: 'no', VIRT: 'wsl' } }
+  for (const [hint, env] of Object.entries(hints)) {
+    Object.assign(sato.env, { LINGER: 'yes', VIRT: '' }, env)
+    const told = sato.runProgram(program, 'install').text
+    for (const other of Object.keys(hints)) assert.equal(new RegExp(other).test(told), process.platform === 'linux' && other === hint, told)
+  }
+  Object.assign(sato.env, { LINGER: 'yes', VIRT: '' })
+  assert.ok(!/log out|WSL/.test(installed.text), installed.text)
 
   // An update installs again. Nothing is there twice then.
   const before = text('.codex/config.toml') + text('.claude/settings.json')
