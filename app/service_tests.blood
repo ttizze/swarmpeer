@@ -95,7 +95,7 @@ test "leaving is said until the server does not know this computer any more" {
         let _ = sql"UPDATE boards SET stage = 'over', leaves = 1, seen = 0".exec()?
         s.connect(0, stored()?)
         hears(mut s, .Welcome { first: 1, members: [] })?
-        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}", "{\"Remove\":{\"member\":\"$ME\"}}"] && stored()?.leaves
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0,\"presence\":true}}", "{\"Remove\":{\"member\":\"$ME\"}}"] && stored()?.leaves
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         assert !stored()?.leaves && stored()?.stage == "over"
     }
@@ -151,7 +151,7 @@ test "a server hears no token but its own" {
             s.effects.clear()
             s.profile.save("settings.json", std.json.encode(Settings { name: "Sato", server: server.clone(), token: "of one" }))?
             s.connect(0, stored()?)
-            assert says(s) == ["{\"Create\":{\"secret\":\"s\",\"token\":\"$token\"}}"]
+            assert says(s) == ["{\"Create\":{\"secret\":\"s\",\"token\":\"$token\",\"presence\":true}}"]
         }
     }
 }
@@ -1029,7 +1029,7 @@ test "a computer that could not join again keeps what it has, leaves the board t
         assert stored()?.stage == "over" && stored()?.leaves && stored()?.seen == 5
         // Maybe the server knows it from before. On this connection, it would never hear who this is.
         s.plan(moment(), .None)?
-        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":5}}"] && s.effects.any({ e => e is .Close(1) })
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":5,\"presence\":true}}"] && s.effects.any({ e => e is .Close(1) })
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         assert stored()?.stage == "over" && !stored()?.leaves && s.lines.is_empty()
     }
@@ -1041,7 +1041,7 @@ test "a computer that hears too late that it was let in leaves again" {
         hears(mut s, .Refused { why: .UnknownInvite, id: "" })?
         s.effects.clear()
         s.plan(moment(), .None)?
-        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0}}"]
+        assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0,\"presence\":true}}"]
         // It has a place there that nobody else can have.
         hears(mut s, .Welcome { first: 1, members: [ME] })?
         assert says(s).len() == 2 && says(s)[1] == "{\"Remove\":{\"member\":\"$ME\"}}"
@@ -1123,5 +1123,29 @@ test "somebody who comes back is news, and so is who goes" {
             let news = std.text.join([std.json.encode(program) for e in s.effects if e is .Run { program, .. }], "")
             assert (told == "" && news == "") || (told != "" && news.contains(told))
         }
+    }
+}
+
+test "only a live connection and a matching membership can report delivery" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let me = Peer { id: ME, online: true, acked: 0 }
+        let other = Peer { id: TANAKA, online: false, acked: 2 }
+        let snapshot = FromServer.Presence { first: 1, last: 2, peers: [me.clone(), other.clone()] }
+        hears(mut s, snapshot.clone())?
+        assert s.lines[0].peers.is_empty()
+        hears(mut s, .Welcome { first: 1, members: [ME, TANAKA] })?
+        hears(mut s, .Posts([handed_out(1, ME, saying("mine")), handed_out(2, TANAKA, saying("reply"))]))?
+        assert s.describe_boards()?.contains("presence unknown · #1 delivery unknown")
+        hears(mut s, snapshot.clone())?
+        assert s.describe_boards()?.contains("offline · #1 delivered to device")
+        hears(mut s, .Presence { first: 2, last: 2, peers: [me.clone(), other.clone()] })?
+        assert s.describe_boards()?.contains("offline · #1 delivery unknown")
+        hears(mut s, .Members([ME]))?
+        assert s.lines[0].peers.is_empty()
+        hears(mut s, snapshot)?
+        assert !s.lines[0].ready
+        assert !FromServer.Presence { first: 1, last: 1, peers: [other.clone()] }.is_plausible()
+        assert !FromServer.Presence { first: 1, last: 2, peers: [me.clone(), me.clone()] }.is_plausible()
     }
 }

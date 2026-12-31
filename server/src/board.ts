@@ -34,7 +34,7 @@ export const LIMITS = {
  * What is known about a connection. It is kept with the connection while this object sleeps. `sent` and `acked`
  * are the last posts that went out there, and that have arrived.
  */
-type Peer = { ip: string; member: string; sent: number; acked: number }
+type Peer = { presence?: boolean; ip: string; member: string; sent: number; acked: number }
 
 type Stored = { last: number; characters: number }
 type Member = { last_id: string; last_n: number }
@@ -53,6 +53,7 @@ async function idOf(secret: string) {
 
 /** One board: its members, and everything that was posted. */
 export class Board extends DurableObject<Env> {
+  private checked = false
   private readonly sql = this.ctx.storage.sql
 
   fetch(request: Request): Response {
@@ -72,6 +73,7 @@ export class Board extends DurableObject<Env> {
       m = null
     }
     if (!m) return refuse(ws, 'BadMessage')
+    if ((m.Create || m.Join || m.Hello) && peerOf(ws).member) return refuse(ws, 'BadMessage')
     if (m.Create) return this.create(ws, m.Create)
     if (!this.board()) return refuse(ws, 'UnknownBoard')
     if (m.Join) return this.join(ws, m.Join)
@@ -87,13 +89,25 @@ export class Board extends DurableObject<Env> {
   }
 
   webSocketClose(ws: WebSocket) {
-    if (this.board()) this.sql.exec('UPDATE members SET seen = ? WHERE id = ?', Date.now(), peerOf(ws).member)
+    const { member } = peerOf(ws)
+    if (!member || !this.board() || !this.member(member)) return
+    this.seen(member)
+    this.presence(ws)
+  }
+
+  webSocketError(ws: WebSocket) {
+    this.webSocketClose(ws)
+  }
+
+  private seen(member: string, after = -1) {
+    this.sql.exec('UPDATE members SET seen = ?, acked = max(acked, ?) WHERE id = ?', Date.now(), after, member)
   }
 
   /** Forget invitations that have ended, and a board that nobody uses. */
   async alarm() {
+    if (!this.board()) return
     const now = Date.now()
-    for (const ws of this.ctx.getWebSockets()) this.webSocketClose(ws)
+    for (const ws of this.ctx.getWebSockets()) if (isOpen(ws)) this.seen(peerOf(ws).member)
     const { newest } = this.sql.exec<{ newest: number }>('SELECT max(seen) AS newest FROM members').one()
     if (newest <= now - LIMITS.unused) return this.end()
     this.sql.exec('DELETE FROM invites WHERE until <= ?', now)
@@ -102,7 +116,7 @@ export class Board extends DurableObject<Env> {
 
   // Members. These check first what takes time. After that nothing waits, so nobody else can come in between.
 
-  private async create(ws: WebSocket, { secret, token }: NonNullable<ToServer['Create']>) {
+  private async create(ws: WebSocket, { secret, token, presence }: NonNullable<ToServer['Create']>) {
     if (!isText(secret, 100)) return refuse(ws, 'BadMessage')
     if (!this.board()) {
       if (this.env.CREATE_TOKEN && token !== this.env.CREATE_TOKEN) return refuse(ws, 'NotMember')
@@ -113,18 +127,18 @@ export class Board extends DurableObject<Env> {
     if (!this.board()) {
       this.sql.exec(`
         CREATE TABLE board(last INTEGER NOT NULL, characters INTEGER NOT NULL);
-        CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE posts(n INTEGER PRIMARY KEY, id TEXT NOT NULL, author TEXT NOT NULL, box TEXT NOT NULL);
         CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
       `)
       this.sql.exec('INSERT INTO board VALUES(0, 0)')
       this.add(member)
     }
-    this.welcome(ws, member, 0)
+    this.welcome(ws, member, 0, presence)
     await this.schedule()
   }
 
-  private async join(ws: WebSocket, { invite, secret }: NonNullable<ToServer['Join']>) {
+  private async join(ws: WebSocket, { invite, secret, presence }: NonNullable<ToServer['Join']>) {
     if (!isId(invite) || !isText(secret, 100)) return refuse(ws, 'BadMessage')
     const member = await idOf(secret)
     // The answer may get lost, so the same member can come again.
@@ -140,29 +154,31 @@ export class Board extends DurableObject<Env> {
       this.tellMembers()
     }
     tell(ws, { Joined: { box: open.box } })
-    this.welcome(ws, member, 0)
+    this.welcome(ws, member, 0, presence)
   }
 
-  private async hello(ws: WebSocket, { secret, after }: NonNullable<ToServer['Hello']>) {
+  private async hello(ws: WebSocket, { secret, after, presence }: NonNullable<ToServer['Hello']>) {
     if (!isText(secret, 100) || !isCount(after)) return refuse(ws, 'BadMessage')
-    this.welcome(ws, await idOf(secret), after)
+    this.welcome(ws, await idOf(secret), after, presence)
   }
 
   private add(member: string) {
-    this.sql.exec('INSERT INTO members(id, seen) VALUES(?, ?)', member, Date.now())
+    this.sql.exec('INSERT INTO members(id, seen, acked) VALUES(?, ?, 0)', member, Date.now())
   }
 
   /** The connection belongs to this member from now on, if there is one. */
-  private welcome(ws: WebSocket, member: string, after: number) {
+  private welcome(ws: WebSocket, member: string, after: number, presence?: boolean) {
     const board = this.board()
     if (!board || !this.member(member)) return refuse(ws, 'NotMember')
+    if (!isOpen(ws) || peerOf(ws).member) return
     // The computer has come back before its last connection was found dead.
     for (const other of this.socketsOf(member)) if (other !== ws) other.close(4000, 'replaced')
-    this.sql.exec('UPDATE members SET seen = ? WHERE id = ?', Date.now(), member)
+    // Hello confirms a saved position even if the last Ack was lost.
+    this.seen(member, after <= board.last ? after : -1)
     const sent = Math.min(after, board.last)
-    ws.serializeAttachment({ ...peerOf(ws), member, sent, acked: sent } satisfies Peer)
-    const { first } = this.sql.exec<{ first: number | null }>('SELECT min(n) AS first FROM posts').one()
-    tell(ws, { Welcome: { first: first ?? board.last + 1, members: this.members() } })
+    ws.serializeAttachment({ ...peerOf(ws), member, presence: presence === true, sent, acked: sent } satisfies Peer)
+    tell(ws, { Welcome: { first: this.first(), members: this.members() } })
+    this.presence()
     this.feed(ws)
   }
 
@@ -175,13 +191,14 @@ export class Board extends DurableObject<Env> {
   }
 
   private remove({ member }: NonNullable<ToServer['Remove']>) {
-    if (!isId(member)) return
+    if (!isId(member) || !this.member(member)) return
     this.sql.exec('DELETE FROM members WHERE id = ?', member)
     // The invitation that brought them does not bring them back, and neither does one that they have made.
     this.sql.exec("DELETE FROM invites WHERE member = ?1 OR (issuer = ?1 AND member = '')", member)
     for (const ws of this.socketsOf(member)) ws.close(4003, 'not a member any more')
     if (!this.members().length) return this.end()
     this.tellMembers()
+    this.presence()
   }
 
   private tellMembers() {
@@ -193,6 +210,24 @@ export class Board extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) ws.close(4004, 'the board has ended')
     await this.ctx.storage.deleteAlarm()
     await this.ctx.storage.deleteAll()
+  }
+
+  private first() {
+    return this.sql.exec<{ first: number }>('SELECT coalesce(min(n), (SELECT last + 1 FROM board)) AS first FROM posts').one().first
+  }
+
+  /** A replaced socket may still be listed. Never send a snapshot before authentication. */
+  private presence(closed?: WebSocket) {
+    const connections = this.ctx.getWebSockets().filter(ws => ws !== closed && isOpen(ws)).map(ws => ({ ws, peer: peerOf(ws) }))
+    if (!connections.some(({ peer }) => peer.presence)) return
+    const peers = this.sql.exec<{ id: string; acked: number }>('SELECT id, acked FROM members ORDER BY rowid').toArray()
+      .map(row => ({ ...row, online: connections.some(({ peer }) => peer.member === row.id) }))
+    const first = this.first()
+    const { last } = this.sql.exec<{ last: number }>('SELECT last FROM board').one()
+    const message = JSON.stringify({ Presence: { first, last, peers } } satisfies FromServer)
+    for (const { ws, peer } of connections) {
+      if (peer.presence && peers.some(p => p.id === peer.member)) ws.send(message)
+    }
   }
 
   // Posts.
@@ -226,6 +261,9 @@ export class Board extends DurableObject<Env> {
 
   private ack(ws: WebSocket, peer: Peer, { n }: NonNullable<ToServer['Ack']>) {
     if (!isCount(n) || n > peer.sent) return refuse(ws, 'BadMessage')
+    if (n <= peer.acked) return
+    const changed = this.sql.exec('UPDATE members SET acked = ? WHERE id = ? AND acked < ? RETURNING id', n, peer.member, n)
+    if (changed.toArray().length) this.presence()
     ws.serializeAttachment({ ...peer, acked: n } satisfies Peer)
     this.feed(ws)
   }
@@ -251,6 +289,12 @@ export class Board extends DurableObject<Env> {
 
   private board(): Stored | undefined {
     if (!this.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'board'").toArray().length) return
+    // Boards made before receipts existed have no evidence for absent members.
+    if (!this.checked) {
+      if (!this.sql.exec("SELECT 1 FROM pragma_table_info('members') WHERE name = 'acked'").toArray().length)
+        this.sql.exec('ALTER TABLE members ADD COLUMN acked INTEGER NOT NULL DEFAULT -1')
+      this.checked = true
+    }
     return this.sql.exec<Stored>('SELECT * FROM board').one()
   }
 

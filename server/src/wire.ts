@@ -7,10 +7,10 @@ export type Post = { n: number; id: string; author: string; box: string }
 
 export type ToServer = {
   /** A connection begins with one of these three. The member's ID follows from the secret. */
-  Create?: { secret: string; token: string }
-  Join?: { invite: string; secret: string }
+  Create?: { presence?: boolean; secret: string; token: string }
+  Join?: { invite: string; presence?: boolean; secret: string }
   /** `after` is the last post that this computer has. */
-  Hello?: { secret: string; after: number }
+  Hello?: { presence?: boolean; secret: string; after: number }
   Post?: { id: string; box: string }
   /** Everything up to this number has arrived, so more can come. */
   Ack?: { n: number }
@@ -30,6 +30,8 @@ export type FromServer =
   | { Posts: { posts: Post[] } }
   | { Accepted: { id: string; n: number } }
   | { Members: { members: string[] } }
+  /** Only on connections that asked for it. -1 means the server has no receipt history. */
+  | { Presence: { first: number; last: number; peers: { id: string; online: boolean; acked: number }[] } }
   | { Invited: { id: string } }
   | { Refused: { why: Refusal; id: string } }
 

@@ -16,7 +16,33 @@ priv struct Shown {
 priv struct ShownBoard { id: str, name: str, state: str, people: Vec<ShownPerson>, questions: Vec<str> }
 
 @derive(std.Json)
-priv struct ShownPerson { name: str, me: bool, seats: Vec<str> }
+priv struct ShownPerson { name: str, me: bool, seats: Vec<str>, status: str }
+
+/// Compare the last numbered message from here with each other computer's receipt.
+/// Profiles also have numbers. A receipt past a gap says nothing about pruned posts.
+fn Service.show_people(s: Service, b: Board, all: [Member]) -> Vec<ShownPerson> needs { sql.Db } fails { sql.Error } {
+    let latest = sql"SELECT coalesce(max(n), 0) FROM posts WHERE board = ${b.id} AND member = ${b.member} AND kind = 'message' AND n <= ${b.seen}".scalar<u64>()?
+    let line = s.lines.find({ l => l.board == b.id && l.ready })
+    let first = if line is .Some(l) { l.first } else { 0 }
+    let result: Vec<ShownPerson> = []
+    for m in all {
+        if !m.here { continue }
+        let me = m.id == b.member
+        let peer: Option<Peer> = if line is .Some(l) { l.peers.find({ p => p.id == m.id }) } else { .None }
+        let status = if me { "" } else { device_status(peer, first, latest) }
+        result.push(ShownPerson { name: m.name.clone(), me, seats: m.seats.clone(), status })
+    }
+    result
+}
+
+priv fn device_status(peer: Option<Peer>, first: u64, latest: u64) -> str {
+    let state = if peer is .Some(p) { if p.online { "online" } else { "offline" } } else { "presence unknown" }
+    if latest == 0 { return state }
+    let receipt = if peer is .Some(p) && p.acked >= 0 && latest >= first {
+        if p.acked.to_u64() >= latest { "delivered to device" } else { "awaiting device confirmation" }
+    } else { "delivery unknown" }
+    "$state · #$latest $receipt"
+}
 
 @derive(std.Json)
 priv struct ShownPost {
@@ -54,7 +80,7 @@ priv fn Service.show_board(s: Service, b: Board) -> ShownBoard needs { sql.Db } 
     // Nobody can answer there any more, and this computer does not hear who is there.
     if b.stage == "over" { return shown }
     for seat in seats(b.id)? { for q in open_questions(seat)? { shown.questions.push("${seat.name}: ${q.text}") } }
-    for m in people(b)? { if m.here { shown.people.push(ShownPerson { name: m.name.clone(), me: m.id == b.member, seats: m.seats.clone() }) } }
+    shown.people = s.show_people(b, people(b)?)?
     shown
 }
 

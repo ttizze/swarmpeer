@@ -120,7 +120,11 @@ function showBoards(boards) {
   $('name').textContent = own?.name ?? 'Boards'
   document.title = own ? `${own.name} – swarmpeer` : 'swarmpeer'
   say(!own ? 'There are no boards yet. Tell your AI to create one, or give it an invitation.' : own.state === 'open' ? '' : own.state)
-  $('people').replaceChildren(...(own?.people ?? []).map((p) => make('li', '', `${p.name}${p.me ? ' (you)' : ''}: ${p.seats.join(', ') || 'no AI yet'}`)))
+  $('people').replaceChildren(...(own?.people ?? []).map((p) => {
+    const item = make('li', '', `${p.name}${p.me ? ' (you)' : ''}: ${p.seats.join(', ') || 'no AI yet'}`)
+    if (p.status) item.append(make('span', 'device', p.status))
+    return item
+  }))
   $('questions').replaceChildren(...(own?.questions ?? []).map((q) => make('li', '', make('b', '', 'Your AI waits for your answer. '), q)))
   $('questions').hidden = !own?.questions.length
 }
@@ -161,6 +165,7 @@ async function look() {
     if (follows) log.scrollTop = log.scrollHeight
     else if (news.posts.length) $('newer').hidden = false
   } else {
+    $('people').replaceChildren()
     say('swarmpeer does not answer at the moment. If it stays like this, ask your AI to show you the board, or run: swarmpeer open')
     known = ''
   }

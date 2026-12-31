@@ -11,9 +11,9 @@ fn Service.connect(mut s: Service, at: u64, b: Board) needs { NetSys, std.sys.Cl
     let (secret, own) = (b.secret.clone(), s.settings())
     s.say(at, match b.stage {
         // Another server must not see the token.
-        "new" => .Create { secret, token: if own.server == b.server { own.token.clone() } else { "" } }
-        "joining" => .Join { invite: invite_id(b.invite), secret }
-        _ => .Hello { secret, after: b.seen }
+        "new" => .Create { secret, token: if own.server == b.server { own.token.clone() } else { "" }, presence: true }
+        "joining" => .Join { invite: invite_id(b.invite), secret, presence: true }
+        _ => .Hello { secret, after: b.seen, presence: true }
     })
 }
 
@@ -78,13 +78,22 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
             s.lines[at].due = NEVER
             let _ = sql"UPDATE boards SET stage = 'open' WHERE id = ${b.id}".exec()?
             if first > b.seen + 1 { let _ = sql"UPDATE boards SET lost = ${first - 1} WHERE id = ${b.id}".exec()? }
-            s.take_members(b, members)?
+            s.take_members(at, b, members)?
             // The others have to know this computer. What it said before may be too old for the server.
             let known = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND member = ${b.member} AND kind = 'profile' AND refused = '' AND (n = 0 OR n >= $first)".scalar<u64>()?
             if known == 0 { s.introduce(b)? }
             s.reached(b.id, .Opened, "The board \"${b.name}\" is open. `read` shows what is on it, and the user can watch it at ${s.control.page()}/${b.id}", false)
         }
-        .Members(members) => s.take_members(b, members)?
+        .Members(members) => s.take_members(at, b, members)?
+        .Presence { first, peers, .. } => {
+            if !s.lines[at].ready { return }
+            let all = people(b)?
+            if peers.len() != all.count({ m => m.here }) || peers.any({ p => !all.any({ m => m.here && m.id == p.id }) }) ||
+                !peers.any({ p => p.id == b.member && p.online }) { return s.distrust(at, "the server reports connections for the wrong members") }
+            s.lines[at].peers = peers.clone()
+            s.lines[at].first = first
+            return
+        }
         .Posts(posts) => {
             let n: u64 = 0
             for post in posts {
@@ -188,7 +197,8 @@ fn Service.introduce(s: Service, b: Board) needs { Here } fails { sql.Error } {
 }
 
 /// Who is on the board now. New ones say themselves who they are.
-fn Service.take_members(mut s: Service, b: Board, now: Vec<str>) needs { Here } fails { sql.Error } {
+fn Service.take_members(mut s: Service, at: u64, b: Board, now: Vec<str>) needs { Here } fails { sql.Error } {
+    s.lines[at].peers.clear()
     let before = people(b)?
     for id in now { let _ = sql"INSERT INTO members(board, id, here) VALUES(${b.id}, $id, 1) ON CONFLICT(board, id) DO UPDATE SET here = 1".exec()? }
     for m in before {

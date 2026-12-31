@@ -400,13 +400,18 @@ priv const PAGE_ROOM: u64 = 40000
 fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs { Here } fails { Denied, sql.Error } {
     let (seat, before) = (seat_of(b, caller, g.seat)?, g.before)
     let all = people(b)?
+    let devices = if b.stage == "over" { "" } else {
+        std.text.join(["${std.json.encode(m.name)} ${m.status}" for m in s.show_people(b, all)? if !m.me], "\n")
+    }
     if g.post is .Some(n) {
         let .Some(p) = post_numbered(b.id, n)? else { fail Denied { why: "there is no post $n here" } }
         if seat is .Some(own) { s.has_read(own, [p.clone()], caller)? }
-        return describe(b, all, p, WHOLE, wall_time())
+        let text = describe(b, all, p, WHOLE, wall_time())
+        return if devices == "" { text } else { "$text\n$devices" }
     }
     let notes: Vec<str> = []
     if b.stage == "over" { notes.push("The board is over. ${b.why}") } else if b.stage != "open" { notes.push("The board is not open yet.") }
+    if devices != "" { notes.push(devices) }
     if b.lost > 0 { notes.push("Some posts up to number ${b.lost} are missing here, because the server does not keep the oldest ones of a very large board.") }
     let (posts, what): (Vec<Post>, str) = match (before, seat) {
         (.Some(n), _) => (posts_before(b, n, PAGE + 1)?, "")
@@ -459,10 +464,9 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
     for b in boards()? {
         lines.push("${std.json.encode(b.name)}: ${s.state_of(b)}")
         if b.stage == "over" { continue }
-        for m in people(b)? {
-            if !m.here { continue }
+        for m in s.show_people(b, people(b)?)? {
             let known = if m.seats.is_empty() { "no AI yet" } else { std.text.join([std.json.encode("${m.name}/$name") for name in m.seats], ", ") }
-            lines.push("  ${std.json.encode(m.name)}${if m.id == b.member { " (you)" } else { "" }}: $known")
+            lines.push("  ${std.json.encode(m.name)}${if m.me { " (you)" } else { "" }}: $known${if m.me { "" } else { " · ${m.status}" }}")
         }
         for seat in seats(b.id)? {
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")

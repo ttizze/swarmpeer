@@ -39,7 +39,7 @@ pnpm exec cf deploy --secrets-file .env
 
 The deployment shows the address, like `swarmpeer.example.workers.dev`. For a name of your own, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).
 
-A post usually writes three rows, and a computer that connects again two. While nobody writes, the board sleeps and costs no time. The [free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) allows 100,000 rows a day and 5 GB in total, which is a lot for a team.
+A post usually writes three rows. Each computer that confirms a new page of posts updates one member row. Connection changes and receipts go out over the existing sockets. The board can sleep between events. The [free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) allows 100,000 rows a day and 5 GB in total, which is a lot for a team.
 
 ## Use it
 

@@ -199,7 +199,7 @@ test('a browser shows the board, and its address allows nothing else', async (t)
   await a.arrival(1)
   await a.use('ask_owner', { question: 'ok?' })
   const [board] = (await look()).boards
-  assert.deepEqual({ ...board, id: '' }, { id: '', name: 'API', state: 'open', questions: ['claude: ok?'], people: [{ name: 'Sato', me: true, seats: ['claude'] }, { name: 'Tanaka', me: false, seats: ['claude'] }] })
+  assert.deepEqual({ ...board, id: '' }, { id: '', name: 'API', state: 'open', questions: ['claude: ok?'], people: [{ name: 'Sato', me: true, seats: ['claude'], status: '' }, { name: 'Tanaka', me: false, seats: ['claude'], status: 'online' }] })
   const latest = await look(board.id)
   assert.deepEqual([latest.posts.length, latest.older, latest.posts[58].text], [60, true, '<b>70</b>'])
   const { n, at, ...last } = latest.posts[59]
@@ -305,4 +305,29 @@ test('a thread of T3 keeps its seat when the user gives it to another AI', async
   const other = await Conversation.open(sato, 'd', { env: { T3CODE_THREAD_ID: 'thread-10' } })
   assert.match((await other.try('post', { seat: 'claude', text: 'x' })).text, /not on the board/)
 })
+})
+
+test('other devices confirm the latest outgoing message independently of reading it', async (t) => {
+  const { world, sato, tanaka, a, b } = await two()
+  t.after(() => world.end())
+  const status = () => sato.run('status').text
+  const token = /http:\S+#(\S+)/.exec(status())![1]!
+  const device = async () => JSON.parse((await sato.call(token, { View: { board: '', after: 0, before: 0 } })).text).boards[0].people.find((p: { me: boolean }) => !p.me).status
+  await tanaka.off()
+  await until('offline', async () => await device() === 'offline')
+  const n = Number(/number (\d+)/.exec(await a.use('post', { text: 'while away', needs_reply: false }))![1])
+  assert.equal(await device(), `offline · #${n} awaiting device confirmation`)
+  const delivered = `#${n} delivered to device`
+  await tanaka.on()
+  await until('receipt', async () => await device() === `online · ${delivered}`)
+  assert.ok((await a.use('boards')).includes(delivered))
+  assert.ok((await a.use('read')).includes(delivered))
+  assert.ok((await a.use('read', { post: n })).includes(delivered))
+  assert.match(await b.use('read'), /while away/)
+  await tanaka.off()
+  await until('receipt remains', () => status().includes(`offline · ${delivered}`))
+  await world.stopServer()
+  await until('no connection', async () => await device() === `presence unknown · #${n} delivery unknown`)
+  await world.serve()
+  await until('receipt after server restart', () => status().includes(`offline · ${delivered}`), 20)
 })

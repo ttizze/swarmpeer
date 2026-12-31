@@ -32,7 +32,8 @@ nav .over { color: var(--quiet); }
 main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1rem; padding: 0.9rem 1.25rem; border-bottom: 1px solid var(--line); }
 #state, #people { color: var(--quiet); font-size: 0.875rem; }
-#people { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+#people { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; max-height: 30dvh; overflow-y: auto; }
+.device { display: block; font-size: 0.8125rem; font-weight: 550; color: var(--ink); }
 
 #log { padding: 1rem max(1.25rem, 50% - 26rem); overflow-y: auto; }
 #older { display: block; margin: 0 auto 1rem; }

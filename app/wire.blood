@@ -6,14 +6,17 @@ pub struct SealedPost { n: u64, id: str, author: str, box: str }
 
 @derive(std.Json, Eq, Show)
 pub enum ToServer {
-    Create { secret: str, token: str }
-    Join { invite: str, secret: str }
-    Hello { secret: str, after: u64 }
+    Create { secret: str, token: str, presence: bool }
+    Join { invite: str, secret: str, presence: bool }
+    Hello { secret: str, after: u64, presence: bool }
     Post { id: str, box: str }
     Ack { n: u64 }
     Invite { id: str, box: str }
     Remove { member: str }
 }
+
+@derive(std.Json, Eq, Show)
+pub struct Peer { id: str, online: bool, acked: i64 }
 
 @derive(std.Json, Eq, Show)
 pub enum FromServer {
@@ -22,6 +25,7 @@ pub enum FromServer {
     Posts { posts: Vec<SealedPost> }
     Accepted { id: str, n: u64 }
     Members { members: Vec<str> }
+    Presence { first: u64, last: u64, peers: Vec<Peer> }
     Invited { id: str }
     Refused { why: Refusal, id: str }
 }
@@ -45,6 +49,8 @@ pub fn FromServer.is_plausible(m: FromServer) -> bool {
         .Welcome { first, members } => first <= LARGEST && !members.any({ id => !valid_id(id) })
         .Posts(posts) => !posts.any({ p => p.n == 0 || p.n > LARGEST || !valid_id(p.id) || !valid_id(p.author) })
         .Accepted { n, .. } => n > 0 && n <= LARGEST
+        .Presence { first, last, peers } => last <= LARGEST && first > 0 && first <= last + 1 && peers.len() <= 20 &&
+            !peers.any({ p => !valid_id(p.id) || p.acked < -1 || (p.acked >= 0 && p.acked.to_u64() > last) || peers.count({ other => other.id == p.id }) != 1 })
         .Members(members) => !members.any({ id => !valid_id(id) })
         _ => true
     }
