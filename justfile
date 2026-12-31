@@ -1,6 +1,8 @@
 export CARGO_TARGET_DIR := justfile_directory() / "target/net"
 # Where people get the program, which is the official server too.
 address := `sed -n 's/^const HOMEPAGE: str = "\(.*\)"$/\1/p' app/profile.blood`
+# A quarter smaller than usual. What it takes is a little of the speed, which nobody notices here.
+small := "--opt z --lto full"
 
 # Everything that a change has to pass.
 [parallel]
@@ -23,7 +25,7 @@ check-all:
 build:
     cd net && cargo build --locked --release
     mkdir -p app/lib && cp target/net/release/libswarmpeer_net.a app/lib/
-    cd app && blood pkg fetch && blood --frozen build swarmpeer.main -o ../target/swarmpeer
+    cd app && blood pkg fetch && blood --frozen build swarmpeer.main {{small}} -o ../target/swarmpeer
 
 # A server on this computer, for trying things out.
 serve port="8787":
@@ -52,7 +54,7 @@ release-program name target library="libswarmpeer_net.a":
     mkdir -p target/{{name}}/lib target/public
     rsync -a --delete --exclude lib app/ target/{{name}}/
     cp target/net/{{target}}/release/libswarmpeer_net.a target/{{name}}/lib/{{library}}
-    cd target/{{name}} && blood pkg fetch && BLOOD_CPU=generic blood --frozen build swarmpeer.main --target {{ if name == "windows-x64" { name } else { target } }} -o ../public/swarmpeer-{{name}}
+    cd target/{{name}} && blood pkg fetch && BLOOD_CPU=generic blood --frozen build swarmpeer.main {{small}} --target {{ if name == "windows-x64" { name } else { target } }} -o ../public/swarmpeer-{{name}}
 
 # The tests with a Linux program of `just release`, in Docker. `cpu` is arm64 or x64.
 check-linux cpu:
