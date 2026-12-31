@@ -122,8 +122,8 @@ export class Person {
     this.agent('codex', `exec "${process.execPath}" "${root}e2e/codex.mjs" "$HOME" "$GOT"\n`)
     if (app !== undefined) writeFileSync(`${this.home}/open`, `${app}`)
   }
-  /** What the app has taken. Somebody may still be writing after the last line. */
-  codexGot(): { threadId: string; text: string }[] { return this.got('app').split('\n').slice(0, -1).map((l) => JSON.parse(l)) }
+  /** The messages that a stand-in was given, or `app` for what the app of Codex has taken. The last one may still be on its way. */
+  heard(name: string): any[] { return this.got(name).split('\n').slice(0, -1).filter(Boolean).map((l) => JSON.parse(l)) }
   got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
 
   /** What an agent finds out about its conversation in its shell. */

@@ -44,7 +44,7 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   })()
   const [, killed] = await Promise.all([writing, kill(world, [sato, tanaka], end)])
 
-  const got = () => sato.codexGot().map((one) => one.text)
+  const got = () => sato.heard('app').map((one) => one.text)
   await until('all of it', () => accepted.every((job) => got().some((text) => text.includes(`"${job}"`))), 20 + LENGTH / 1000)
   // Some may come twice. A command that was running at the end of a service may even come through after the next
   // attempt. So each time, the agent hears what to do then.

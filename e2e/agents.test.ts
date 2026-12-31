@@ -29,7 +29,6 @@ const startsItsTools = (program: string, app: string, env = '') => `seat=\${line
       done
       sleep 0.5`
 const opensAsClaude = (program: string) => startsItsTools(program, 'claude-code', 'CLAUDE_CODE_SESSION_ID=a CLAUDE_CODE_MESSAGING_SOCKET="$HOME/a.sock" CLAUDE_CODE_MESSAGING_TOKEN=x')
-const heard = (p: Person, agent: string) => p.got(agent).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
 
 async function withCopilot(able: string, more = '') {
   const world = await World.begin()
@@ -51,7 +50,7 @@ test('an agent goes on with its closed conversation, with the tools and without 
   await b.use('post', { text: 'work for you' })
   await until('the owner hears of it', () => sato.log().includes('Posts wait for your copilot. Tell it to look at the board'))
   await a.close()
-  const all = await until('the turn', () => heard(sato, 'copilot').some((m) => m.id === 77) && heard(sato, 'copilot'), 12)
+  const all = await until('the turn', () => sato.heard('copilot').some((m) => m.id === 77) && sato.heard('copilot'), 12)
   assert.deepEqual(all.map((m) => m.method ?? m.id), ['initialize', 'session/resume', 'session/prompt', 77])
   assert.equal(all[1].params.sessionId, 'saved')
   assert.equal(all[1].params.cwd.replace('/private', ''), sato.home)
@@ -65,7 +64,7 @@ test('an agent goes on with its closed conversation, with the tools and without 
   assert.match(await b.arrival(1), /from "Sato\/copilot"[^]*text: "done"/)
   rmSync(`${sato.home}/works`)
   await new Promise((r) => setTimeout(r, 500))
-  assert.equal(heard(sato, 'copilot').length, all.length, 'it has answered, so nobody asks for that')
+  assert.equal(sato.heard('copilot').length, all.length, 'it has answered, so nobody asks for that')
 })
 
 for (const [what, more] of [['ends', ''], ['dies', '[ -e "$HOME/asked" ] && exit 1; touch "$HOME/asked";']]) test(`an agent in the background that ends without an answer hears of that once, and if it ${what} then, its owner does`, async (t) => {
@@ -74,7 +73,7 @@ for (const [what, more] of [['ends', ''], ['dies', '[ -e "$HOME/asked" ] && exit
   await a.close()
   await b.use('post', { text: 'what?' })
   await until('the owner hears of it', () => sato.log().includes('Your copilot has not answered post 3, and somebody waits for that.'), 12)
-  const [first, second, ...others] = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+  const [first, second, ...others] = sato.heard('copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
   assert.match(first, /text: "what\?"\n\nYou work in the background here\. What you have started ends when you finish/)
   assert.match(second, /You have not answered post 3 on the board "API"/)
   assert.deepEqual(others, [])
@@ -87,7 +86,7 @@ test('an agent that cannot go on gets the latest posts in a new conversation', a
   await a.close()
   await b.use('post', { text: 'first', needs_reply: false })
   await b.use('post', { text: 'second' })
-  const all = await until('the turn', () => heard(sato, 'copilot').some((m) => m.id === 77) && heard(sato, 'copilot'), 12)
+  const all = await until('the turn', () => sato.heard('copilot').some((m) => m.id === 77) && sato.heard('copilot'), 12)
   assert.equal(all[1].method, 'session/new')
   assert.equal(all[2].params.sessionId, 'fresh')
   assert.match(all[2].params.prompt[0].text, /You are in a new conversation\. These were the latest posts:[^]*text: "first"/)
@@ -102,7 +101,7 @@ test('a conversation that the app has forgotten begins again, and what the agent
   await b.use('post', { text: 'something odd' })
   await until('the owner hears of both', () => ['goes on in a new conversation', 'refused to go on with what has arrived'].every((news) => sato.log().includes(`Your copilot ${news}`)), 12)
   await b.use('post', { text: 'the next one' })
-  const all = await until('the next one', () => heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').length === 2 && heard(sato, 'copilot'), 12)
+  const all = await until('the next one', () => sato.heard('copilot').filter((m) => m.method === 'session/prompt').length === 2 && sato.heard('copilot'), 12)
   assert.deepEqual(all.filter((m) => m.method === 'session/load').map((m) => m.params.sessionId), ['saved', 'fresh'], 'the seat belongs to the new one')
   assert.match(all.findLast((m) => m.method === 'session/prompt').params.prompt[0].text, /re \d+\.[^]*text: "the next one"/)
 })
@@ -116,7 +115,7 @@ test('a turn that was interrupted goes on, and the agent always hears that it ma
   await sato.off()
   await sato.on()
   const prompts = await until('the second turn', () => {
-    const all = heard(sato, 'copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
+    const all = sato.heard('copilot').filter((m) => m.method === 'session/prompt').map((m) => m.params.prompt[0].text)
     return all.length > 1 && all.slice(0, 2)
   }, 12)
   for (const prompt of prompts) assert.match(prompt, /If you have had one of these posts before[^]*text: "long work"/)
@@ -135,7 +134,7 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (login expired)'))
   await b.use('post', { text: 'two' })
   sato.codex(0)
-  const [got] = await until('both', () => sato.codexGot().length > 0 && sato.codexGot())
+  const [got] = await until('both', () => sato.heard('app').length > 0 && sato.heard('app'))
   assert.match(got!.text, /text: "one"[^]*text: "two"/)
   assert.equal(sato.log().split('did not reach your codex').length, 2, 'the owner hears of it once')
 })
@@ -149,7 +148,7 @@ test('Claude Code goes on with its closed conversation, although it is open ther
   await board(a, [tanaka, b])
   await a.close()
   await b.use('post', { text: 'work for you' })
-  const all = await until('the turn', () => heard(sato, 'npx').some((m) => m.id === 77) && heard(sato, 'npx'), 12)
+  const all = await until('the turn', () => sato.heard('npx').some((m) => m.id === 77) && sato.heard('npx'), 12)
   assert.deepEqual(all.slice(0, 4).map((m) => m.method ?? m.id), ['initialize', 'session/load', 'session/prompt', 77])
   assert.match(all[2].params.prompt[0].text, /text: "work for you"\n\nYou work in the background here/)
 })
@@ -173,7 +172,7 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   await b.use('post', { text: 'work for you' })
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (You have hit your usage limit.)'))
   rmSync(`${sato.home}/limit`)
-  const all = await until('it has worked, and has heard that it did not answer', () => heard(sato, 'codex').filter((m) => m.result).length === 2 && heard(sato, 'codex'), 15)
+  const all = await until('it has worked, and has heard that it did not answer', () => sato.heard('codex').filter((m) => m.result).length === 2 && sato.heard('codex'), 15)
   const opens = ['initialize', 'thread/queue/list', 'thread/resume', 'turn/start']
   assert.deepEqual(all.map((m) => m.method ?? m.result), [...opens, ...opens, { decision: 'accept' }, 'turn/start', { decision: 'accept' }])
   const [open, first, second] = [all[6].params, all[7].params, all[9].params]
@@ -198,7 +197,7 @@ test('Codex does what an app has left in its queue once that app is closed, and 
   // It stays there, also for a service that has just begun.
   await sato.off()
   await sato.on()
-  await until('Codex is asked for the conversation', () => heard(sato, 'codex').filter((m) => m.method === 'thread/resume').length === 2)
+  await until('Codex is asked for the conversation', () => sato.heard('codex').filter((m) => m.method === 'thread/resume').length === 2)
   assert.equal(queue().length, 2)
   rmSync(`${sato.home}/open`)
   await a.close()
@@ -224,7 +223,7 @@ for (const away of ['', ' while the service is away']) test(`a conversation that
   rmSync(`${sato.home}/open`)
   await Promise.all([a.close(), claude.close()])
   if (away) await sato.on()
-  const texts = () => [heard(sato, 'npx').find((m) => m.method === 'session/prompt')?.params.prompt[0].text, heard(sato, 'codex').find((m) => m.method === 'turn/start')?.params.input[0].text]
+  const texts = () => [sato.heard('npx').find((m) => m.method === 'session/prompt')?.params.prompt[0].text, sato.heard('codex').find((m) => m.method === 'turn/start')?.params.input[0].text]
   for (const text of await until('both go on', () => texts().every(Boolean) && texts(), 15)) assert.match(text, /If you have had one of these posts before[^]*text: "work for both"\n\nYou work in the background here/)
 })
 
@@ -246,7 +245,7 @@ test('a conversation of the Antigravity app gets posts through the program that 
   assert.match(await until('the app has it', () => sato.got('language_server').includes('for the app') && sato.got('language_server')), /^the app\nagentapi\nsend-message\nchat-1\n--\n\[swarmpeer\]/)
   await a.close()
   app.kill()
-  const all = await until('the turn', () => heard(sato, 'agy').some((m) => m.method === 'session/prompt') && heard(sato, 'agy'), 15)
+  const all = await until('the turn', () => sato.heard('agy').some((m) => m.method === 'session/prompt') && sato.heard('agy'), 15)
   assert.equal(readFileSync(`${sato.home}/agy.args`, 'utf8'), 'acp --app-data-dir antigravity\n')
   assert.deepEqual([all[1].method, all[1].params.sessionId], ['session/resume', 'chat-1'])
   assert.match(all[2].params.prompt[0].text, /text: "for the app"\n\nYou work in the background here/)
