@@ -125,8 +125,12 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
         }
         "sit" => {
             let b = pick_board(g.board, false)?
+            // The user may have given a thread of T3 to another AI, which says with this who it is.
+            if (try s.identify(g.conversation, caller)) is .Ok(who) && seats(b.id)?.find({ seat => is_seat_of(seat, who.known) }) is .Some(seat) {
+                let _ = sql"UPDATE seats SET also = ${known_with(seat, who.known)} WHERE id = ${seat.id}".exec()?
+                return .Some("This conversation is on the board \"${b.name}\" already, as ${seat.name}. Its permission stays as it is.")
+            }
             let who = s.newcomer(g, caller)?
-            for seat in seats(b.id)? { if is_seat_of(seat, who.identity.known) { fail Denied { why: "this conversation is on the board already, as ${seat.name}" } } }
             let name = s.take_seat(b.id, who)?
             s.introduce(b)?
             .Some("This conversation is on the board \"${b.name}\" now, as $name.")
@@ -245,18 +249,17 @@ fn Service.identify(s: Service, given: Option<str>, caller: Caller) -> Identity 
 /// Returns the name of the seat. A conversation gets the one back that it had, and no other one ever gets that.
 fn Service.take_seat(mut s: Service, board: str, who: Newcomer) -> str needs { Here } fails { sql.Error } {
     let known = who.identity.known
-    let also = std.json.encode(known)
     let (agent, session) = if known.is_empty() { ("", "") } else { (known[0].agent.clone(), known[0].id.clone()) }
     let all = all_seats(board)?
     if all.find({ seat => is_seat_of(seat, known) }) is .Some(old) {
         s.forget_trouble(old)
-        let _ = sql"UPDATE seats SET gone = 0, agent = $agent, session = $session, also = $also, folder = ${who.identity.folder}, home = ${who.identity.home}, path = ${who.path}, permission = ${who.permission} WHERE id = ${old.id}".exec()?
+        let _ = sql"UPDATE seats SET gone = 0, agent = $agent, session = $session, also = ${known_with(old, known)}, folder = ${who.identity.folder}, home = ${who.identity.home}, path = ${who.path}, permission = ${who.permission} WHERE id = ${old.id}".exec()?
         return old.name.clone()
     }
     // In T3, the agent has a name of its own.
     let name = free_name(if known.is_empty() { "ai" } else { known[known.len() - 1].agent.clone() }, [seat.name.clone() for seat in all])
     add_seat(Seat {
-        id: random_id(), board: board.clone(), name: name.clone(), agent, session, also, folder: who.identity.folder.clone(), home: who.identity.home.clone(), path: who.path.clone(), permission: who.permission.clone(), read: 0, day: 0, turns: 0, most: TURNS, gone: false,
+        id: random_id(), board: board.clone(), name: name.clone(), agent, session, also: std.json.encode(known), folder: who.identity.folder.clone(), home: who.identity.home.clone(), path: who.path.clone(), permission: who.permission.clone(), read: 0, day: 0, turns: 0, most: TURNS, gone: false,
     })?
     name
 }
@@ -317,8 +320,15 @@ priv fn pick_board(given: Option<str>, ended: bool) -> Board needs { sql.Db } fa
     possible.find({ b => b.name == name }) ?? fail Denied { why: "there is no board called ${std.json.encode(name)}. $others" }
 }
 
-/// The IDs of the conversation that has a seat.
+/// The IDs of the conversation that has a seat. A thread of T3 has more than one AI over time.
 fn Seat.known(s: Seat) -> Vec<Conversation> { std.json.decode(s.also) catch { _ => [] } }
+
+/// The same with some more, as they are saved.
+priv fn known_with(seat: Seat, more: [Conversation]) -> str {
+    let all = seat.known()
+    for c in more { if !all.contains(c) { all.push(c.clone()) } }
+    std.json.encode(all)
+}
 
 fn is_seat_of(seat: Seat, known: [Conversation]) -> bool {
     let own = seat.known()
@@ -327,22 +337,26 @@ fn is_seat_of(seat: Seat, known: [Conversation]) -> bool {
 
 /// The seat of the conversation that uses a tool.
 priv fn seat_of(b: Board, caller: Caller, given: Option<str>) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
-    for seat in seats(b.id)? { if is_seat_of(seat, caller.identity.known) || caller.seat == seat.id { return .Some(seat.clone()) } }
+    let all = seats(b.id)?
+    if all.find({ seat => is_seat_of(seat, caller.identity.known) || caller.seat == seat.id }) is .Some(own) { return .Some(own.clone()) }
     let name = given ?? return .None
-    possible_seats(b, caller)?.find({ seat => seat.name == name })
+    all.find({ seat => seat.name == name && (may_belong(seat, caller) || may_have_got(seat, caller)) })
 }
 
 /// Many apps do not tell which conversation uses a tool. Then these may be its seat, but it may as well be another
 /// conversation of the same app. So the agent has to say it, or one would take away what waits for the other.
 priv fn possible_seats(b: Board, caller: Caller) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
-    if !caller.identity.known.is_empty() || caller.seat != "" { return [] }
-    [seat.clone() for seat in seats(b.id)? if may_belong(seat, caller.app)]
+    [seat.clone() for seat in seats(b.id)? if may_belong(seat, caller)]
 }
 
-priv fn may_belong(seat: Seat, app: str) -> bool {
+priv fn may_belong(seat: Seat, caller: Caller) -> bool {
+    if !caller.identity.known.is_empty() || caller.seat != "" { return false }
     let own = seat.known()
-    own.is_empty() || own.any({ c => may_run(app, c.agent) })
+    own.is_empty() || own.any({ c => may_run(caller.app, c.agent) })
 }
+
+/// The user can give a thread of T3 to another AI. That one knows the name of the seat from the posts that arrive there.
+priv fn may_have_got(seat: Seat, caller: Caller) -> bool { seat.agent == T3 && !caller.complete && caller.seat == "" }
 
 priv fn own_seat(b: Board, caller: Caller, given: Option<str>) -> Seat needs { sql.Db } fails { Denied, sql.Error } {
     if seat_of(b, caller, given)? is .Some(seat) { return seat.clone() }

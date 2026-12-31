@@ -99,7 +99,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       }
       // Whoever is not on a board wants to get there.
       if (/no board called|not on the board/.test(text)) missing = board
-      else if (/^The board|^This conversation is on|on the board already/.test(text)) missing = ''
+      else if (/^The board|^This conversation is on/.test(text)) missing = ''
       const outcome = `${tool}: ${text.replace(/".*?"|\d+/g, '…').slice(0, 60).replace(/\n[^]*/, '')}`
       outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1)
       await pause(Math.random() * 60)
@@ -111,7 +111,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   for (const board of boards) for (const { c } of all) {
     const { failed, text } = await c.try('sit', { board, permission: 'x' })
     if (text.startsWith('there is no board called')) assert.match(await c.use('join', { code: codeIn(await host.c.use('invite', { board })), permission: 'x' }), /^The board/)
-    else assert.ok(!failed || text.startsWith('this conversation is on the board already'), text)
+    else assert.ok(!failed, text)
     await c.use('set_permission', { board, turns_per_day: 1_000_000 })
   }
   // Everybody reaches everybody.

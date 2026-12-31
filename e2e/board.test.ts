@@ -276,4 +276,33 @@ esac\n`)
   assert.match(await until('T3 has it', () => sato.got('t3').includes('for T3') && sato.got('t3')), /^to thread-9\n\[swarmpeer\]/)
   assert.equal(a.got.length, 0, 'T3 shows the conversation, so it is the way in')
 })
+
+test('a thread of T3 keeps its seat when the user gives it to another AI', async (t) => {
+  const world = await World.begin()
+  t.after(() => world.end())
+  const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
+  sato.agent('t3', `case "$2" in show) echo '{"thread":{"pendingRequestCount":0}}';; send) cat >> "$GOT";; esac\n`)
+  const [a, b] = [await Conversation.open(sato, 'a', { env: { T3CODE_THREAD_ID: 'thread-9' } }), await Conversation.open(tanaka, 'b')]
+  await board(a, [tanaka, b])
+  await a.close()
+  // These do not tell that they run in T3, but the text that arrives there says which seat it is for.
+  for (const [app, variable] of [['codex-mcp-client', 'CODEX_THREAD_ID'], ['antigravity-client', 'ANTIGRAVITY_CONVERSATION_ID']] as const) {
+    const c = await Conversation.open(sato, 'c', { app })
+    await b.use('post', { text: `for ${app}` })
+    const text = await until('T3 has it', () => sato.got('t3').includes(`for ${app}`) && sato.got('t3'))
+    const re = Number([...text.matchAll(/seat "claude", re (\d+)/g)].at(-1)![1])
+    await c.use('post', { seat: 'claude', re, text: `from ${app}`, needs_reply: false })
+    // To begin something by itself, it has to say who it is.
+    assert.match((await c.try('post', { text: 'x' })).text, /not on the board/)
+    assert.match(await c.use('sit', { conversation: sato.whoami({ T3CODE_THREAD_ID: 'thread-9', [variable]: 'c' }) }), /already, as claude/)
+    const again = await c.try('post', { text: 'x', needs_reply: false })
+    if (again.failed) assert.match(again.text, /on the board as claude, pass that name as `seat`/)
+    assert.equal(again.failed, app !== 'codex-mcp-client', 'Codex tells its conversation with each call')
+    await c.close()
+  }
+  assert.match(await b.use('boards'), /"Sato\/claude"/)
+  // Another thread is another conversation.
+  const other = await Conversation.open(sato, 'd', { env: { T3CODE_THREAD_ID: 'thread-10' } })
+  assert.match((await other.try('post', { seat: 'claude', text: 'x' })).text, /not on the board/)
+})
 })
