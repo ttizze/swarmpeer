@@ -10,13 +10,16 @@ CODEX = 'node_modules/@openai/codex/bin/codex.js'
 win = lambda p: 'Z:' + p.replace('/', '\\')
 # Wine's own PowerShell does nothing, and reports that all of it went well. So there should be none.
 BASE = {'HOME': '/root', 'WINEPREFIX': '/tmp/w', 'WINEDEBUG': '-all', 'WINEDLLOVERRIDES': 'powershell.exe=n', 'PATH': os.environ['PATH']}
+def fail(why):
+    for n in ('Sato', 'Tanaka'): print('---', n, read(f'/tmp/people/{n}/data/log')[-900:], read(f'/tmp/people/{n}/errors')[-600:])
+    print(subprocess.run('ps aux | grep "[s]warmpeer.exe" | cut -c1-150', shell=True, capture_output=True).stdout.decode()); sys.exit(f'FAILED: {why}')
 def until(what, look, seconds=40):
     end = time.time() + seconds
     while time.time() < end:
         found = look()
         if found: return found
         time.sleep(0.2)
-    sys.exit(f'FAILED: {what} did not happen')
+    fail(f'{what} did not happen')
 def read(path): return open(path, encoding='utf8', errors='replace').read() if os.path.exists(path) else ''
 class Person:
     def __init__(s, name):
@@ -29,8 +32,9 @@ class Person:
         open(s.home + '/bin/codex', 'w').write('#!/bin/sh\n')
         open(s.home + '/bin/codex.cmd', 'w').write('@ECHO off\r\nSETLOCAL\r\nSET dp0=%~dp0\r\nSET "_prog=node"\r\nendLocal & "%_prog%"  "%dp0%\\' + CODEX.replace('/', '\\') + '" %*\r\n')
         subprocess.run(['cp', '/from/target/standin.exe', s.home + '/bin/node.exe'], check=True)
-        s.service = subprocess.Popen(['wine', EXE, 'run'], env=s.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=s.home)
+        s.service = s.start('run')
         until(name + "'s service", lambda: s.run('status')[0] == 0)
+    def start(s, what, **env): return subprocess.Popen(['wine', EXE, what], env={**s.env, **env}, stdout=subprocess.DEVNULL, stderr=open(s.home + '/errors', 'ab'), cwd=s.home)
     def run(s, *args, **env):
         # Wine itself hands its error output to everything that it starts, so a pipe there would never end.
         r = subprocess.run(['wine', EXE, *args], env={**s.env, **env}, stdout=subprocess.PIPE, stderr=open('/tmp/people/err', 'wb'), cwd=s.home, timeout=60)
@@ -51,9 +55,7 @@ class Conversation:
     def use(s, tool, **args):
         r = s.call('tools/call', {'name': tool, 'arguments': args})['result']
         text = r['content'][0]['text']
-        if r.get('isError'):
-            for n in ('Sato', 'Tanaka'): print('---', n, read(f'/tmp/people/{n}/data/log')[-900:])
-            print(subprocess.run('ps aux | grep -c "[s]warmpeer.exe run"', shell=True, capture_output=True).stdout.decode()); sys.exit(f'FAILED: {tool}: {text}')
+        if r.get('isError'): fail(f'{tool}: {text}')
         return text
 subprocess.run(['wineserver', '-p'], env=BASE); keep = subprocess.Popen(['wine', 'cmd', '/c', 'ping -n 999 127.0.0.1 >nul'], env=BASE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(4)
 os.makedirs('/tmp/people'); subprocess.run(['cp', '/from/target/public/swarmpeer-windows-x64.exe', EXE], check=True)
@@ -81,7 +83,7 @@ assert got.startswith('thread\nsend\nmcp:12%3A\n-\n[swarmpeer]') and 'text: "金
 print('t3.cmd got the answer on stdin')
 # The Antigravity app tells the programs beside it where its own one is. The script in their PATH could not take this text.
 open(sato.home + '/bin/agentapi.bat', 'w').write('@exit 1\r\n')
-beside = subprocess.Popen(['wine', EXE, 'sidecar'], env={**sato.env, 'GOT': win(sato.home + '/app'), 'ANTIGRAVITY_AGENTAPI_EXE': win('/from/target/standin.exe')}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=sato.home)
+beside = sato.start('sidecar', GOT=win(sato.home + '/app'), ANTIGRAVITY_AGENTAPI_EXE=win('/from/target/standin.exe'))
 c = Conversation(sato, 'antigravity-client')
 print(c.use('sit', board='API', permission='x', conversation=sato.run('whoami', ANTIGRAVITY_CONVERSATION_ID='chat-1', ANTIGRAVITY_APP_DATA_DIR=r'C:\users\root\.gemini\antigravity')[1]))
 until('Tanaka knows it', lambda: 'Sato/antigravity-app' in b.use('boards'))
