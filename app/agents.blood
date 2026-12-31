@@ -319,8 +319,12 @@ pub fn pending_requests(shown: str) -> Option<u64> {
 
 pub fn send_to_thread(t3: str, seat: Seat, text: str) -> Program { program_for(seat, [t3.clone(), "thread", "send", seat.session.clone(), "-"], .Some(text.clone()), 60) }
 
+/// `agentapi` only starts the app's own program with the same words. On Windows it is a script, which takes no text with
+/// several lines, so the app tells the programs beside it where its own one is.
 pub fn send_to_antigravity(env: Vec<Variable>, seat: Seat, text: str) -> Program {
-    Program { env: env.clone(), ..program_for(seat, ["agentapi", "send-message", seat.session.clone(), "--", text.clone()], .Some(""), 60) }
+    let command: Vec<str> = if env.find({ v => v.name == "ANTIGRAVITY_AGENTAPI_EXE" }) is .Some(Variable { value: .Some(own), .. }) { [own.clone()] } else { [] }
+    for word in ["agentapi", "send-message", seat.session.clone(), "--", text.clone()] { command.push(word.clone()) }
+    Program { env: env.clone(), ..program_for(seat, command, .Some(""), 60) }
 }
 
 /// For half a day, because an agent may have a lot to do. Its own settings may start swarmpeer too, which has to know that no

@@ -79,6 +79,16 @@ print(a.use('post', text='金曜です', seat='codex', re=int(re.search(r're (\d
 got = until('T3 has it', lambda: '=====' in read(tanaka.home + '/got') and read(tanaka.home + '/got'))
 assert got.startswith('thread\nsend\nmcp:12%3A\n-\n[swarmpeer]') and 'text: "金曜です"' in got, got
 print('t3.cmd got the answer on stdin')
+# The Antigravity app tells the programs beside it where its own one is. The script in their PATH could not take this text.
+open(sato.home + '/bin/agentapi.bat', 'w').write('@exit 1\r\n')
+beside = subprocess.Popen(['wine', EXE, 'sidecar'], env={**sato.env, 'GOT': win(sato.home + '/app'), 'ANTIGRAVITY_AGENTAPI_EXE': win('/from/target/standin.exe')}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=sato.home)
+c = Conversation(sato, 'antigravity-client')
+print(c.use('sit', board='API', permission='x', conversation=sato.run('whoami', ANTIGRAVITY_CONVERSATION_ID='chat-1', ANTIGRAVITY_APP_DATA_DIR=r'C:\users\root\.gemini\antigravity')[1]))
+until('Tanaka knows it', lambda: 'Sato/antigravity-app' in b.use('boards'))
+b.use('post', text='1行目\n"2" %PATH%', seat='t3', to=['Sato/antigravity-app'])
+got = until('the app has it', lambda: '=====' in read(sato.home + '/app') and read(sato.home + '/app'))
+assert got.startswith('agentapi\nsend-message\nchat-1\n--\n[swarmpeer]') and 'text: "1行目\\n\\"2\\" %PATH%"' in got, got
+print('the Antigravity app got it, with all of its lines')
 # Installation. There is no PowerShell here, so the other way starts the service.
 sato.service.kill(); subprocess.run(['pkill', '-f', 'swarmpeer.exe'])
 time.sleep(1)

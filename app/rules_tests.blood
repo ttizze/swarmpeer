@@ -89,6 +89,14 @@ test "an app that does not tell its conversations may have the seat's one open" 
     assert may_have_open(beside, app) && !may_have_open(beside, seat(ANTIGRAVITY, "1", "/a"))
 }
 
+test "a text goes to the Antigravity app through its own program, if the app tells where that is" {
+    let (app, text) = (seat(ANTIGRAVITY_APP, "1", "/a"), "[swarmpeer]\nx")
+    let told = send_to_antigravity([Variable { name: "ANTIGRAVITY_AGENTAPI_EXE", value: .Some("/the app/server") }], app, text)
+    assert told.path == "/the app/server" && told.args == ["agentapi", "send-message", "1", "--", text.clone()]
+    let old = send_to_antigravity([], app, text)
+    assert old.path == "agentapi" && old.args == ["send-message", "1", "--", text]
+}
+
 test "a program is looked for where its conversation finds it, and then where its app was opened last" {
     assert with_starter("/bin", "/an app/codex") == "/bin:/an app" && with_starter("/bin", "/a:b/codex") == "/bin"
     assert with_starter("", "/a/codex") == "/a" && with_starter("/bin", "") == "/bin"

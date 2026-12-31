@@ -232,9 +232,9 @@ test('a conversation of the Antigravity app gets posts through the program that 
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('agentapi', 'printf "%s\\n" "$ANTIGRAVITY_LS_ADDRESS" "$@" >> "$GOT"\n')
+  sato.agent('language_server', 'printf "%s\\n" "$ANTIGRAVITY_LS_ADDRESS" "$@" >> "$GOT"\n')
   sato.agent('agy', `echo "$*" > "$HOME/agy.args"\n${speaksAcp('{"sessionCapabilities":{"resume":{}}}', '', startsItsTools(sato.program, 'antigravity-client'))}`)
-  const app = sato.start(['sidecar'], { ANTIGRAVITY_LS_ADDRESS: 'the app' })
+  const app = sato.start(['sidecar'], { ANTIGRAVITY_LS_ADDRESS: 'the app', ANTIGRAVITY_AGENTAPI_EXE: `${sato.home}/bin/language_server` })
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'antigravity-client' }), await Conversation.open(tanaka, 'b')]
   // T3 Code and others give the CLI a folder of their own.
   assert.match(sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1', ANTIGRAVITY_APP_DATA_DIR: '/x/antigravity-acp' }), /^antigravity:chat-1 in /)
@@ -243,7 +243,7 @@ test('a conversation of the Antigravity app gets posts through the program that 
   await a.use('create_board', { name: 'API', permission: 'x', conversation })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for the app' })
-  assert.match(await until('the app has it', () => sato.got('agentapi').includes('for the app') && sato.got('agentapi')), /^the app\nsend-message\nchat-1\n--\n\[swarmpeer\]/)
+  assert.match(await until('the app has it', () => sato.got('language_server').includes('for the app') && sato.got('language_server')), /^the app\nagentapi\nsend-message\nchat-1\n--\n\[swarmpeer\]/)
   await a.close()
   app.kill()
   const all = await until('the turn', () => heard(sato, 'agy').some((m) => m.method === 'session/prompt') && heard(sato, 'agy'), 15)
