@@ -180,7 +180,10 @@ priv fn Client.method_for_new(c: Client) -> str { if c.protocol == .Codex { "thr
 
 /// Open the conversation, or a new one.
 priv fn Client.open(mut c: Client, method: str) -> str {
-    if method == c.method_for_new() { c.is_new = true }
+    if method == c.method_for_new() {
+        c.is_new = true
+        c.has_left = false
+    }
     let (session, folder) = (std.json.encode(c.session), std.json.encode(c.folder))
     c.request(method, match method {
         "thread/resume" => "{\"threadId\":$session,\"excludeTurns\":true,\"config\":${c.tools}}"

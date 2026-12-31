@@ -134,6 +134,20 @@ test "a Codex that has no queue yet goes on with a closed conversation all the s
     assert at(open, ["method"]) == "\"thread/resume\"" && answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"saved\"}}") == .Open
 }
 
+test "a new Codex conversation starts without the old queue if resume fails to find it" {
+    for queue in [["old"].to_vec(), []] {
+        let c = client(.Codex)
+        let _ = answers_with(mut c, "\"result\":{}")
+        let resume = say(shows(mut c, queue))?
+        assert at(resume, ["method"]) == "\"thread/resume\"" && at(resume, ["params", "threadId"]) == "\"saved\""
+        let start = say(answers_with(mut c, "\"error\":{\"code\":-32603,\"message\":\"no rollout found for thread id saved\"}"))?
+        assert at(start, ["method"]) == "\"thread/start\""
+        assert answers_with(mut c, "\"result\":{\"thread\":{\"id\":\"fresh\"}}") == .Open
+        let post = std.json.Value.parse(c.tell("post", "1"))?
+        assert at(post, ["method"]) == "\"turn/start\"" && at(post, ["params", "threadId"]) == "\"fresh\""
+    }
+}
+
 test "a new conversation begins if the app does not have the old one any more, and only then" {
     for (protocol, gone, method, result) in [
         (Protocol.Acp, "\"error\":{\"code\":-32002,\"message\":\"Resource not found: saved\"}", "\"session/new\"", "{\"sessionId\":\"fresh\"}"),
