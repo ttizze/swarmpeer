@@ -74,12 +74,17 @@ pub fn ask(p: Profile, call: Call) -> Reply needs { NetSys, std.sys.Fs } fails {
     std.json.decode(said) catch { _ => fail Denied { why: "the swarmpeer service has another version. Restart it with: swarmpeer install" } }
 }
 
-/// Codex tells its thread with every call. Its MCP server is shared among threads.
-priv fn with_codex_thread(caller: Caller, line: [u8]) -> Caller {
+/// T3 sets the outer thread for this stdio server. Only a Codex call with its own
+/// thread ID identifies a conversation. Never use the environment alone.
+priv fn with_codex_thread(caller: Caller, line: [u8]) -> Caller needs { std.sys.Env } {
+    if caller.app != "codex-mcp-client" { return caller.clone() }
     let m = std.json.Value.parse_bytes(line) catch { _ => return caller.clone() }
     let .Some(thread) = value_at(m, ["params", "_meta", "x-codex-turn-metadata", "thread_id"]) else { return caller.clone() }
+    let .Some(id) = thread.as_str() else { return caller.clone() }
+    let known = conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [Conversation { agent: CODEX, id }], .None)
+    if !known.all({ c => valid_conversation(c) }) { return caller.clone() }
     let all = caller.clone()
-    if thread.as_str() is .Some(id) { all.identity.known = [Conversation { agent: CODEX, id }] }
+    all.identity.known = known
     all
 }
 

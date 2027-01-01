@@ -58,7 +58,7 @@ const CODEX: str = "codex"
 const ANTIGRAVITY: str = "antigravity"
 const ANTIGRAVITY_APP: str = "antigravity-app"
 
-priv const T3_THREAD: str = "T3CODE_THREAD_ID"
+const T3_THREAD: str = "T3CODE_THREAD_ID"
 /// Everything that Claude Code starts gets this, even other agents.
 priv const CLAUDE_SESSION: str = "CLAUDE_CODE_SESSION_ID"
 priv const CLAUDE_SOCKET: str = "CLAUDE_CODE_MESSAGING_SOCKET"
@@ -189,15 +189,14 @@ priv fn decoded(path: str) -> str fails { Denied } {
 priv const NOT_PRINTED: str = "`conversation` has to be exactly what the command printed. If this app cannot run it, pass \"unknown\". Then posts may not reach this conversation by themselves, and wait until you `read` them"
 
 /// IDs become arguments of programs, so they must not look like options.
-priv fn valid_conversation(c: Conversation) -> bool {
+fn valid_conversation(c: Conversation) -> bool {
     if !agents().any({ a => a.name == c.agent }) { return false }
     if c.id.is_empty() || c.id.len() > 256 || c.id.starts_with("-") { return false }
     for letter in c.id.chars() { if letter <= 32 || letter >= 127 { return false } }
     true
 }
 
-/// Who started an MCP server. Only Claude Code starts one for each conversation. The others share theirs, so
-/// what the environment says may belong to another one.
+/// Only Claude Code identifies its conversation at startup. Codex identifies it on each call.
 pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys.FsSys } {
     let (session, socket) = (std.sys.Env.var_non_empty(CLAUDE_SESSION), variable(CLAUDE_SOCKET))
     let complete = app == "claude-code" && session is .Some(_)

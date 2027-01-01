@@ -385,7 +385,7 @@ test "a conversation of Codex is known by its calls if its agent has not found i
         let codex = Caller { app: "codex-mcp-client", identity: Identity { known: [Conversation { agent: CODEX, id: "1" }], folder: "/tmp" } }
         assert s.identify(.Some("unknown"), codex)? == codex.identity
         assert s.identify(.Some("unknown in /"), codex)? == Identity { folder: "/", ..codex.identity.clone() }
-        assert s.identify(.Some("t3:thread codex:1 in /"), codex)?.known.len() == 2
+        assert (try s.identify(.Some("t3:thread codex:1 in /"), codex)) is .Err(_)
         assert s.identify(.Some("unknown"), Caller { app: "some-app" })? == Identity {}
         // It has to try before it hears that there is another way.
         for (given, hint, way_out) in [(Option<str>.None, "whoami", false), (.Some("no such command"), "exactly what the command printed", true)] {

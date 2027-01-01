@@ -142,7 +142,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
         "sit" => {
             let b = pick_board(g.board, false)?
             // The user may have given a thread of T3 to another AI, which says with this who it is.
-            if (try s.identify(g.conversation, caller)) is .Ok(who) && seats(b.id)?.find({ seat => is_seat_of(seat, who.known) }) is .Some(seat) {
+            if (try s.identify(g.conversation, caller)) is .Ok(who) && registered_seat(all_seats(b.id)?, who.known)? is .Some(seat) && !seat.gone {
                 let _ = existing_policy(seat.id, g.policy, b.is_admin())?
                 let _ = sql"UPDATE seats SET also = ${known_with(seat, who.known)} WHERE id = ${seat.id}".exec()?
                 return .Some("This conversation is on the board \"${b.name}\" already, as ${seat.name}. Its original permission text stays as it is.")
@@ -162,7 +162,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
                 })
             } else { Action.Remove(needed(g.name, "name")?) }
             let seat = own_seat(b, caller, .None)?
-            if caller.seat == "" && !caller.identity.known.contains(Conversation { agent: seat.agent.clone(), id: seat.session.clone() }) {
+            if caller.seat == "" && !original_identity(seat, caller.identity.known) {
                 fail Denied { why: "management requires the original seat identity" }
             }
             s.manage(call, b, action, .Delegated(seat.id.clone()))?
@@ -248,7 +248,7 @@ fn Service.newcomer(mut s: Service, board: str, g: Given, caller: Caller, admin:
     if (try s.learn_owner(g.owner)) is .Err(Denied { why }) { missing.push(why.clone()) }
     if !missing.is_empty() { fail Denied { why: std.text.join(missing, "\n\n") } }
     let all = all_seats(board)?
-    let policy = if all.find({ seat => is_seat_of(seat, identity.known) }) is .Some(old) {
+    let policy = if registered_seat(all, identity.known)? is .Some(old) {
         existing_policy(old.id, g.policy, admin)?
     } else {
         let requested = g.policy ?? DEFAULT_SEAT
@@ -262,12 +262,14 @@ fn Service.identify(s: Service, given: Option<str>, caller: Caller) -> Identity 
     if caller.complete { return caller.identity.clone() }
     let .Some(line) = given else { fail Denied { why: whoami_hint(s.own_path) } }
     let identity = Identity.read(line)?
-    // Codex tells its conversation with each call. The command only knows more in T3.
+    // A command may supply paths, but cannot add or replace a Codex identity.
     if identity.known.is_empty() { identity.known = caller.identity.known.clone() }
     if identity.known.len() > 2 || (identity.known.len() == 2 && (identity.known[0].agent != T3 || identity.known[1].agent == T3)) {
         fail Denied { why: "invalid conversation aliases" }
     }
-    if !caller.identity.known.is_empty() && !caller.identity.known.all({ c => identity.known.contains(c) }) { fail Denied { why: "conversation does not match this client" } }
+    if identity.known != caller.identity.known && (!caller.identity.known.is_empty() || identity.known.any({ c => c.agent == CODEX })) {
+        fail Denied { why: "conversation does not match this client" }
+    }
     if identity.folder == "" { identity.folder = caller.identity.folder.clone() }
     for place in [identity.folder.clone(), identity.home.clone()] {
         if place != "" && !(std.sys.Fs.exists(place) ?? false) { fail Denied { why: "there is no folder $place. Pass exactly what the command printed as `conversation`" } }
@@ -299,8 +301,10 @@ fn Service.is_active(mut s: Service, caller: Caller, has_opened: bool) needs { H
     // The service has started this one itself, with what it knows already.
     if caller.seat != "" { return }
     for b in boards()? {
-        for seat in seats(b.id)? {
-            let is_own = is_seat_of(seat, caller.identity.known)
+        let all = seats(b.id)?
+        let own = calling_seat(all, caller.identity.known)
+        for seat in all {
+            let is_own = own is .Some(found) && found.id == seat.id
             if is_own && caller.path != "" { let _ = sql"UPDATE seats SET path = ${caller.path} WHERE id = ${seat.id}".exec()? }
             if is_own || (has_opened && is_app_of(caller.app, seat.agent)) { s.rests.retain({ r => r.seat != seat.id || r.failures == 0 }) }
         }
@@ -352,6 +356,37 @@ priv fn pick_board(given: Option<str>, ended: bool) -> Board needs { sql.Db } fa
 /// The IDs of the conversation that has a seat. A thread of T3 has more than one AI over time.
 fn Seat.known(s: Seat) -> Vec<Conversation> { std.json.decode(s.also) catch { _ => [] } }
 
+/// Registration writes the original pair first. Later sit calls append aliases for delivery.
+priv fn t3_codex(ids: [Conversation]) -> bool { ids.len >= 2 && ids[0].agent == T3 && ids[1].agent == CODEX }
+
+priv fn matches_binding(original: [Conversation], known: [Conversation]) -> bool {
+    !t3_codex(original) || (known.len == 2 && known[0] == original[0] && known[1] == original[1])
+}
+
+/// Neither sit nor restoration may join two seats or replace one half of a pair.
+priv fn registered_seat(all: [Seat], known: [Conversation]) -> Option<Seat> fails { Denied } {
+    let found: Option<Seat> = .None
+    for seat in all {
+        if !is_seat_of(seat, known) { continue }
+        if found is .Some(_) || !matches_binding(seat.known(), known) { fail Denied { why: "requires the original seat identity" } }
+        found = .Some(seat.clone())
+    }
+    found
+}
+
+priv fn original_identity(seat: Seat, known: [Conversation]) -> bool {
+    if !known.any({ c => c.agent == seat.agent && c.id == seat.session }) { return false }
+    // A Codex alias added to another agent's T3 seat only receives posts.
+    seat.agent != T3 || !t3_codex(known) || t3_codex(seat.known())
+}
+
+/// A shared outer thread alone must not give a different Codex conversation this seat.
+priv fn calling_seat(all: [Seat], known: [Conversation]) -> Option<Seat> {
+    let .Some(seat) = registered_seat(all, known) catch { _ => return .None } else { return .None }
+    if t3_codex(known) && !seat.known().contains(known[1]) { return .None }
+    .Some(seat.clone())
+}
+
 /// The same with some more, as they are saved.
 priv fn known_with(seat: Seat, more: [Conversation]) -> str {
     let all = seat.known()
@@ -368,11 +403,7 @@ fn is_seat_of(seat: Seat, known: [Conversation]) -> bool {
 priv fn seat_of(b: Board, caller: Caller, given: Option<str>) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
     let all = seats(b.id)?
     if caller.seat != "" { return all.find({ seat => seat.id == caller.seat }) }
-    if !caller.identity.known.is_empty() {
-        let matches = [seat.clone() for seat in all if is_seat_of(seat, caller.identity.known)]
-        if matches.len() == 1 { return .Some(matches[0].clone()) }
-        return .None
-    }
+    if !caller.identity.known.is_empty() { return calling_seat(all, caller.identity.known) }
     if all.len() != 1 { return .None }
     let name = given ?? return .None
     all.find({ seat => seat.name == name && (may_belong(seat, caller) || may_have_got(seat, caller)) })

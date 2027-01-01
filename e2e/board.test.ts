@@ -288,9 +288,9 @@ test('a thread of T3 keeps its seat when the user gives it to another AI', async
   const [a, b] = [await Conversation.open(sato, 'a', { env: { T3CODE_THREAD_ID: 'thread-9' } }), await Conversation.open(tanaka, 'b')]
   await board(a, [tanaka, b])
   await a.close()
-  // These do not tell that they run in T3, but the text that arrives there says which seat it is for.
+  // T3 supplies its thread to Codex stdio. The new agent still has to register its own ID.
   for (const [app, variable] of [['codex-mcp-client', 'CODEX_THREAD_ID'], ['antigravity-client', 'ANTIGRAVITY_CONVERSATION_ID']] as const) {
-    const c = await Conversation.open(sato, 'c', { app })
+    const c = await Conversation.open(sato, 'c', { app, env: app === 'codex-mcp-client' ? { T3CODE_THREAD_ID: 'thread-9' } : {} })
     await b.use('post', { text: `for ${app}` })
     const text = await until('T3 has it', () => sato.got('t3').includes(`for ${app}`) && sato.got('t3'))
     const re = Number([...text.matchAll(/seat "claude", re (\d+)/g)].at(-1)![1])
@@ -299,6 +299,7 @@ test('a thread of T3 keeps its seat when the user gives it to another AI', async
     // To begin something by itself, it has to say who it is.
     assert.match((await c.try('post', { text: 'x' })).text, /not on the board/)
     assert.match(await c.use('sit', { conversation: sato.whoami({ T3CODE_THREAD_ID: 'thread-9', [variable]: 'c' }) }), /already, as claude/)
+    if (app === 'codex-mcp-client') assert.match((await c.try('invite')).text, /original seat identity/)
     const again = await c.try('post', { text: 'x', needs_reply: false })
     if (again.failed) assert.match(again.text, /on the board as claude, pass that name as `seat`/)
     assert.equal(again.failed, app !== 'codex-mcp-client', 'Codex tells its conversation with each call')

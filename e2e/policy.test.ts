@@ -437,3 +437,47 @@ test('the creator can delegate and withdraw management on an existing seat', { s
   await a.use('remove_member', { name: 'Tanaka' })
   await until('removed', async () => (await b.use('boards')).includes('over:'))
 })
+
+test('T3 Codex management requires the original pair on each board, including after restoration', async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  const app = 'codex-mcp-client'
+  const env = { T3CODE_THREAD_ID: 'thread-9' }
+  const owner = await Conversation.open(p, 'first', { app })
+  const a = await Conversation.open(p, 'second', { app, env })
+  const conversation = p.whoami({ ...env, CODEX_THREAD_ID: 'second' })
+  const board = 'API'
+  const invite = { board, max_uses: 5 }
+  const sit = { board, conversation, permission: 'review' }
+  for (const name of [board, '設計']) {
+    await owner.use('create_board', { name, permission: 'work', conversation: 'unknown', policy: { can_invite: false } })
+    assert.match(await a.use('sit', { ...sit, board: name, policy: { can_invite: name === board } }), /as codex2/)
+  }
+  const issue = async () => assert.ok((await a.use('invite', invite)).includes('Uses: 5.'))
+  await issue()
+  await denied(a, 'invite', { ...invite, board: '設計' }, /seat policy/)
+  await denied(owner, 'invite', { ...invite, seat: 'codex2' }, /seat policy/)
+  const other = await Conversation.open(p, 'third', { app, env })
+  const wrong = await Conversation.open(p, 'second', { app, env: { T3CODE_THREAD_ID: 'other' } })
+  const mixed = await Conversation.open(p, 'first', { app, env })
+  const bare = await Conversation.open(p, 'second', { app })
+  const fake = await Conversation.open(p, 'second', { app: 'other-client', env })
+  for (const client of [other, wrong, mixed, bare, fake]) {
+    await denied(client, 'invite', { ...invite, seat: 'codex2', conversation }, /original seat|not on|missing seat/)
+    await denied(client, 'sit', sit, /identity|does not match/)
+  }
+  const forged = await fake.call('tools/call', { name: 'invite', arguments: invite, _meta: { 'x-codex-turn-metadata': { thread_id: 'second' } } })
+  assert.equal(forged.result.isError, true)
+  await denied(mixed, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
+  await denied(other, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
+  await denied(a, 'remove_member', { board, name: 'Nobody' }, /seat policy/)
+  await a.use('leave', { board })
+  await denied(bare, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
+  await denied(other, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
+  assert.match(await a.use('sit', { ...sit, conversation: 'unknown' }), /as codex2/)
+  await p.off()
+  await p.on()
+  await issue()
+  await denied(a, 'invite', { ...invite, board: '設計' }, /seat policy/)
+})
