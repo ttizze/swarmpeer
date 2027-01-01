@@ -115,7 +115,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
             let title = needed(g.name, "name")?
             if !valid_name(title) { fail Denied { why: "the name of a board is one line of up to 100 bytes, without quotes and slashes" } }
             let (id, secret) = (random_id(), random_key())
-            let who = s.newcomer(id, g, caller)?
+            let who = s.newcomer(id, g, caller, false)?
             if boards()?.any({ b => b.stage != "over" && b.name == title }) { fail Denied { why: "there is a board with this name already" } }
             let own = s.settings()
             add_board(Board { id: id.clone(), server: checked_server(own.server)?, name: name_for(title)?, title, key: random_key(), member: member_id(secret), secret, invite: "", stage: "new", member_can_invite: g.member_can_invite ?? false, why: "", leaves: false, seen: 0, lost: 0 }, own.name)?
@@ -124,7 +124,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
         }
         "join" => {
             let code = Code.read(needed(g.code, "code")?)?
-            let who = s.newcomer(code.board, g, caller)?
+            let who = s.newcomer(code.board, g, caller, false)?
             if board(code.board)? is .Some(b) {
                 if b.stage != "over" { fail Denied { why: "this computer is on the board \"${b.name}\" already. Another conversation can take part with the tool `sit`" } }
                 // The secret of this computer is only for the server that it was made for.
@@ -143,11 +143,11 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
             let b = pick_board(g.board, false)?
             // The user may have given a thread of T3 to another AI, which says with this who it is.
             if (try s.identify(g.conversation, caller)) is .Ok(who) && seats(b.id)?.find({ seat => is_seat_of(seat, who.known) }) is .Some(seat) {
-                let _ = existing_policy(seat.id, g.policy)?
+                let _ = existing_policy(seat.id, g.policy, b.is_admin())?
                 let _ = sql"UPDATE seats SET also = ${known_with(seat, who.known)} WHERE id = ${seat.id}".exec()?
                 return .Some("This conversation is on the board \"${b.name}\" already, as ${seat.name}. Its original permission text stays as it is.")
             }
-            let who = s.newcomer(b.id, g, caller)?
+            let who = s.newcomer(b.id, g, caller, b.is_admin())?
             let name = s.take_seat(b.id, who)?
             s.introduce(b)?
             .Some("This conversation is on the board \"${b.name}\" now, as $name.")
@@ -206,7 +206,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
         "set_permission" => {
             let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
-            let policy = existing_policy(seat.id, g.policy)?
+            let policy = existing_policy(seat.id, g.policy, b.is_admin())?
             if g.permission is .Some(words) && words != seat.permission { fail Denied { why: "permission cannot be replaced" } }
             let most = g.turns_per_day ?? seat.most
             if most > seat.most { fail Denied { why: "cannot raise turns_per_day" } }
@@ -241,7 +241,7 @@ fn Service.wait(mut s: Service, call: u64, board: str, delegate: str, move goal:
 priv struct Newcomer { policy: Policy = DEFAULT_SEAT, most: u64 = TURNS, permission: str, identity: Identity, path: str }
 
 /// The agent hears of everything that is missing at once.
-fn Service.newcomer(mut s: Service, board: str, g: Given, caller: Caller) -> Newcomer needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Denied, sql.Error } {
+fn Service.newcomer(mut s: Service, board: str, g: Given, caller: Caller, admin: bool) -> Newcomer needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Denied, sql.Error } {
     let missing: Vec<str> = []
     let permission = checked_permission(g.permission) catch { Denied { why } => { missing.push(why); "" } }
     let identity = s.identify(g.conversation, caller) catch { Denied { why } => { missing.push(why); Identity {} } }
@@ -249,7 +249,7 @@ fn Service.newcomer(mut s: Service, board: str, g: Given, caller: Caller) -> New
     if !missing.is_empty() { fail Denied { why: std.text.join(missing, "\n\n") } }
     let all = all_seats(board)?
     let policy = if all.find({ seat => is_seat_of(seat, identity.known) }) is .Some(old) {
-        existing_policy(old.id, g.policy)?
+        existing_policy(old.id, g.policy, admin)?
     } else {
         let requested = g.policy ?? DEFAULT_SEAT
         requested.check()?
@@ -504,10 +504,11 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
             let known = if m.seats.is_empty() { "no AI yet" } else { std.text.join([std.json.encode("${m.name}/$name") for name in m.seats], ", ") }
             lines.push("  ${std.json.encode(m.name)}${if m.me { " (you)" } else { "" }}: $known${if m.me { "" } else { " · ${m.status}" }}")
         }
-        lines.push("  Board role: ${if b.is_admin() { "Admin" } else { "Member" }}. member_can_invite: ${b.member_can_invite}")
+        let admin = b.is_admin()
+        lines.push("  Board role: ${if admin { "Admin" } else { "Member" }}. member_can_invite: ${b.member_can_invite}")
         for seat in seats(b.id)? {
             let policy = policy_for(seat.id)?
-            lines.push("  ${seat.name}: ${policy_status(seat.id, policy, seat.most)?}")
+            lines.push("  ${seat.name}: ${policy_status(seat.id, policy, seat.most, admin)?}")
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
             let waiting = count_waiting(seat)?
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }

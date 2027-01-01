@@ -49,6 +49,15 @@ pub fn open_store() needs { sql.Db } fails { sql.Error } {
             DROP TABLE policies;
             COMMIT;")?
     }
+    // Old Admin seats stored false for both omission and refusal. Only reset those once.
+    if sql"PRAGMA user_version".scalar<u64>()? == 0 {
+        sql.exec_script("BEGIN;
+            UPDATE seat_policies SET rules = json_remove(rules, '$.can_invite')
+            WHERE seat IN (SELECT s.id FROM seats s JOIN boards b ON b.id = s.board WHERE b.creator <> '' AND b.creator = b.member)
+              AND json_valid(rules) AND json_type(rules, '$.can_invite') = 'false';
+            PRAGMA user_version = 1;
+            COMMIT;")?
+    }
     // Approvals do not outlive the service. Drop old transcript markers and obsolete client options.
     sql.exec_script("DROP TABLE IF EXISTS deliveries;
         UPDATE seat_policies SET manual = 0 WHERE manual <> 0;

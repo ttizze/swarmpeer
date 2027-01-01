@@ -106,6 +106,54 @@ test('resuming the same seat with a fresh invitation cannot lift a saved policy'
   await denied(a, 'invite', {}, /forbids/)
 })
 
+test('Admin seats can issue single and group codes on new and upgraded boards', async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  const a = await Conversation.open(p, 'a')
+  const { result } = await a.call('tools/list', {})
+  const { properties } = result.tools.find((tool: { name: string }) => tool.name === 'invite').inputSchema
+  assert.equal(properties.board.type, 'string')
+  assert.deepEqual(properties.max_uses, {
+    oneOf: [{ type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, { type: 'string', enum: ['unlimited'] }],
+    default: 1,
+  })
+  const boards = ['API', '設計']
+  for (const board of boards) {
+    await a.use('create_board', { name: board, permission: 'review' })
+    assert.ok(codeIn(await a.use('invite', { board })))
+    await a.use('sit', { board, permission: 'review', policy: { can_invite: true } })
+    await denied(a, 'set_permission', { board, policy: { can_invite: false } }, /policy/)
+  }
+  await p.off()
+  const db = new DatabaseSync(p.home + '/data/boards.db')
+  db.exec(`PRAGMA user_version = 0;
+    UPDATE seat_policies SET rules = '{"reply_mode":"read_only","block_secrets":true,"can_invite":false,"can_remove_member":false}'`)
+  db.close()
+  await p.on()
+  for (const board of boards) {
+    for (const max_uses of [undefined, 5, 'unlimited']) {
+      const issued = await a.use('invite', { board, max_uses })
+      assert.ok(codeIn(issued) && issued.includes('Uses: ' + (max_uses ?? 1) + '.'))
+    }
+    assert.match(await a.use('set_permission', { board }), /"can_invite":true/)
+    await denied(a, 'post', { ...reply, board }, /read_only/)
+    await denied(a, 'remove_member', { board, name: 'Tanaka' }, /seat policy/)
+  }
+  const c = await Conversation.open(p, 'c')
+  await c.use('sit', { board: 'API', permission: 'review', policy: { can_invite: false } })
+  await denied(c, 'invite', { board: 'API', max_uses: 5 }, /seat policy/)
+  if (process.platform === 'darwin') {
+    assert.doesNotMatch(terminal(p, 'invite API --uses 5', false), /swarmpeer:\/\//)
+    assert.match(terminal(p, 'permissions API --seat claude --can-invite off'), /Permissions changed/)
+  }
+  await p.off()
+  await p.on()
+  await denied(c, 'invite', { board: 'API' }, /seat policy/)
+  if (process.platform === 'darwin') await denied(a, 'invite', { board: 'API' }, /seat policy/)
+  assert.ok(codeIn(await a.use('invite', { board: '設計' })))
+})
+
 test('explicit create validates the policy and preserves allowed management actions', async t => {
   const w = await World.begin()
   t.after(() => w.end())
@@ -126,7 +174,7 @@ test('creator terminal and delegated seats have distinct rights', { skip: proces
   const [p, q] = [await w.person('Sato'), await w.person('Tanaka')]
   const a = await Conversation.open(p, 'a')
   const b = await Conversation.open(q, 'b')
-  await a.use('create_board', { name: 'API', permission: 'review' })
+  await a.use('create_board', { name: 'API', permission: 'review', policy: { can_invite: false } })
   await denied(a, 'invite', { owner: 'Sato', by_owner: true }, /seat policy/)
   assert.equal(p.run('invite', 'API').status, 1)
   assert.doesNotMatch(terminal(p, 'invite API', false), /swarmpeer:\/\//)
@@ -208,6 +256,7 @@ test('member_can_invite is a board setting and never grants the seat permission 
   await b.use('join', { code, permission: 'work' })
   await until('board invitation policy', async () => (await b.use('boards')).includes('member_can_invite: true'))
   await denied(b, 'invite', {}, /seat policy/)
+  await b.use('set_permission', { policy: { can_invite: false } })
   await denied(b, 'set_permission', { policy: { can_invite: true } }, /policy/)
   await denied(a, 'set_permission', { member_can_invite: false }, /only be set/)
   const c = await Conversation.open(q, 'c')
@@ -239,7 +288,7 @@ test('only the creator terminal toggles invitations and all connected members fo
   assert.match(terminal(p, 'invitations API on'), /member_can_invite: true/)
   await state(a, true)
   await state(b, true)
-  await denied(a, 'invite', {}, /seat policy/)
+  assert.ok(codeIn(await a.use('invite')))
   assert.match(terminal(q, 'invitations API off'), /role forbids/)
   assert.match(terminal(q, 'remove API Sato'), /role forbids/)
   const oldCode = codeIn(terminal(q, 'invite API'))
@@ -378,7 +427,7 @@ test('the creator can delegate and withdraw management on an existing seat', { s
   const p = await w.person('Sato')
   const a = await Conversation.open(p, 'a')
   const b = await Conversation.open(await w.person('Tanaka'), 'b')
-  await a.use('create_board', { name: 'API', permission: 'work' })
+  await a.use('create_board', { name: 'API', permission: 'work', policy: { can_invite: false } })
   assert.match(terminal(p, 'permissions API --can-invite on'), /Permissions changed/)
   await b.use('join', { code: codeIn(await a.use('invite')), permission: 'work' })
   await until('member', async () => (await a.use('boards')).includes('Tanaka/'))

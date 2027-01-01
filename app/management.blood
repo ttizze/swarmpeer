@@ -19,6 +19,7 @@ enum Authority { Delegated { seat: str }, Terminal { nonce: str } }
 
 /// Resolve again on confirmation, including the ID behind a displayed name.
 fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority: Authority) -> Option<str> needs { Here } fails { Denied, sql.Error } {
+    let admin = b.is_admin()
     let name: Option<str> = match action {
         .Approve(seat) => .Some(seat.clone())
         .Permissions { seat, .. } => .Some(seat.clone())
@@ -32,10 +33,10 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
         let revision = sql"SELECT nonce FROM seat_policies WHERE seat = $id".scalar<str>()?
         if action is .Permissions { changes, .. } {
             let current = policy_for(id)?
-            let (next, most, diff) = changes.apply(current, seat.most)?
+            let (next, most, diff) = changes.apply(current, seat.most, admin)?
             let lock = next.reply_mode == "ask_first" && (current.reply_mode != "ask_first" || locked(id)?)
             let summary = "Seat ${std.json.encode(seat.name)}
-Current: ${policy_status(id, current, seat.most)?}
+Current: ${policy_status(id, current, seat.most, admin)?}
 Proposed changes:
   $diff
 ${if lock { "Approval will be required for the next post." } else { "Any unused approval expires." }} Apply changes"
@@ -47,7 +48,7 @@ ${if lock { "Approval will be required for the next post." } else { "Any unused 
             let _ = sql"UPDATE seats SET most = $most WHERE id = $id".exec()?
             // A request already sent to the board cannot be recalled.
             let revoked = [w.call for w in s.waiters if w.delegate == id && w.request is .Some(_) &&
-                (try next.check_delegation(w.goal is .Invited(_))) is .Err(_)]
+                (try next.check_delegation(w.goal is .Invited(_), admin)) is .Err(_)]
             s.waiters.retain({ w => !revoked.contains(w.call) })
             for pending in revoked { s.answer(pending, "Seat permission revoked.", true) }
             return .Some("Permissions changed.")
@@ -58,7 +59,6 @@ ${if lock { "Approval will be required for the next post." } else { "Any unused 
         return .Some("One post allowed.")
     }
     let target = {
-        let admin = b.is_admin()
         if !admin && !(action is .Invite(_) && b.stage == "open" && b.member_can_invite) {
             fail Denied { why: "board role forbids this operation. Only the creator can change settings or remove others. Member invitations must be enabled by the creator." }
         }
@@ -80,7 +80,7 @@ ${if lock { "Approval will be required for the next post." } else { "Any unused 
         }
         if authority is .Delegated(id) {
             if !(action is .Invite(_) || action is .Remove(_)) { fail Denied { why: "board settings require the creator in a terminal" } }
-            policy_for(id)?.check_delegation(action is .Invite(_))?
+            policy_for(id)?.check_delegation(action is .Invite(_), admin)?
         }
         if action is .Remove(who) {
             let .Some(m) = people(b)?.find({ m => m.here && m.name == who && m.id != b.member }) else { fail Denied { why: "nobody else on the board is called \"$who\"" } }
@@ -120,8 +120,8 @@ $code", .Some(request))
     }
 }
 
-priv fn Policy.check_delegation(p: Policy, invitation: bool) fails { Denied } {
-    if invitation && !p.can_invite { fail Denied { why: "seat policy forbids invitations" } }
+priv fn Policy.check_delegation(p: Policy, invitation: bool, admin: bool) fails { Denied } {
+    if invitation && !p.allows_invites(admin) { fail Denied { why: "seat policy forbids invitations" } }
     if !invitation && !p.can_remove_member { fail Denied { why: "seat policy forbids removing members" } }
 }
 
@@ -151,11 +151,11 @@ pub struct Changes {
     max_wakes: Option<u64>
 }
 
-priv fn Changes.apply(c: Changes, current: Policy, limit: u64) -> (Policy, u64, str) fails { Denied } {
+priv fn Changes.apply(c: Changes, current: Policy, limit: u64, admin: bool) -> (Policy, u64, str) fails { Denied } {
     let next = Policy {
         reply_mode: (c.reply_mode ?? current.reply_mode).clone(),
         block_secrets: c.block_secrets ?? current.block_secrets,
-        can_invite: c.can_invite ?? current.can_invite,
+        can_invite: if c.can_invite is .Some(_) { c.can_invite } else { current.can_invite },
         can_remove_member: c.can_remove ?? current.can_remove_member,
     }
     next.check()?
@@ -164,7 +164,8 @@ priv fn Changes.apply(c: Changes, current: Policy, limit: u64) -> (Policy, u64, 
     let diff: Vec<str> = []
     if current.reply_mode != next.reply_mode { diff.push("reply_mode: ${current.reply_mode} -> ${next.reply_mode}") }
     if current.block_secrets != next.block_secrets { diff.push("block_secrets: ${current.block_secrets} -> ${next.block_secrets}") }
-    if current.can_invite != next.can_invite { diff.push("can_invite: ${current.can_invite} -> ${next.can_invite}") }
+    let (before, after) = (current.allows_invites(admin), next.allows_invites(admin))
+    if before != after { diff.push("can_invite: $before -> $after") }
     if current.can_remove_member != next.can_remove_member { diff.push("can_remove_member: ${current.can_remove_member} -> ${next.can_remove_member}") }
     if limit != most { diff.push("Max wakes per day: ${limit} -> $most") }
     if diff.is_empty() { fail Denied { why: "no permission changes" } }

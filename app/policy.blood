@@ -1,4 +1,4 @@
-/// Board permissions belong to one seat. Board membership never delegates management by itself.
+/// Board permissions belong to one seat. Only invitation rights default to the board role.
 namespace swarmpeer
 
 @std.Json(deny_unknown_fields)
@@ -6,7 +6,7 @@ namespace swarmpeer
 pub struct Policy {
     reply_mode: str = "auto"
     block_secrets: bool = true
-    can_invite: bool = false
+    can_invite: Option<bool> = .None
     can_remove_member: bool = false
 }
 
@@ -18,23 +18,29 @@ fn Policy.check(p: Policy) fails { Denied } {
 
 fn policy_for(id: str) -> Policy needs { sql.Db } fails { sql.Error } {
     let stored = sql"SELECT rules FROM seat_policies WHERE seat = $id".scalar<str>()?
-    let closed = Policy { reply_mode: "read_only" }
+    let closed = Policy { reply_mode: "read_only", can_invite: .Some(false) }
     let p: Policy = std.json.decode(stored) catch { _ => return closed }
     if (try p.check()) is .Err(_) { return closed }
     p
 }
 
-fn existing_policy(id: str, requested: Option<Policy>) -> Policy needs { sql.Db } fails { sql.Error, Denied } {
-    let p = policy_for(id)?
-    if requested is .Some(other) && other != p { fail Denied { why: "cannot replace this seat's policy" } }
+fn existing_policy(id: str, requested: Option<Policy>, admin: bool) -> Policy needs { sql.Db } fails { sql.Error, Denied } {
+    let p = policy_for(id)?.effective(admin)
+    if requested is .Some(other) && other.effective(admin) != p { fail Denied { why: "cannot replace this seat's policy" } }
     p
 }
 
-fn policy_status(id: str, p: Policy, most: u64) -> str needs { sql.Db } fails { sql.Error } {
+fn Policy.allows_invites(p: Policy, admin: bool) -> bool { p.can_invite ?? admin }
+
+fn Policy.effective(p: Policy, admin: bool) -> Policy {
+    Policy { can_invite: .Some(p.allows_invites(admin)), ..p.clone() }
+}
+
+fn policy_status(id: str, p: Policy, most: u64, admin: bool) -> str needs { sql.Db } fails { sql.Error } {
     let state = if p.reply_mode == "ask_first" && locked(id)? {
         if approved(id)? { "one post allowed" } else { "locked until swarmpeer approve" }
     } else { p.reply_mode.clone() }
-    "Replies: $state. Policy: ${std.json.encode(p)}. Max wakes per day: $most"
+    "Replies: $state. Policy: ${std.json.encode(p.effective(admin))}. Max wakes per day: $most"
 }
 
 priv fn lower_ascii(text: str) -> str {

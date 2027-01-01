@@ -194,7 +194,7 @@ export class Conversation {
     return c
   }
 
-  private call(method: string, params: object): Promise<any> {
+  call(method: string, params: object): Promise<any> {
     const id = ++this.last
     if (this.app === 'claude-code') {
       const mcp = 'io.modelcontextprotocol'
