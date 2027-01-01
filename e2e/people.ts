@@ -117,6 +117,12 @@ export class Person {
     writeFileSync(path, `#!/bin/sh\nGOT="${this.home}/${name}.got"\n${script}`)
     chmodSync(path, 0o755)
   }
+  t3() {
+    this.agent('t3', `case "$2" in
+show) echo "{\\"thread\\":{\\"pendingRequestCount\\":$(cat "$HOME/pending" 2>/dev/null || echo 0)}}" ; echo looked >> "$HOME/looked";;
+send) { echo "to $3"; cat; } >> "$GOT";;
+esac\n`)
+  }
   /** Codex. If an app has the conversation open, that one is `busy`, or takes a text after so many milliseconds. */
   codex(app?: 'busy' | number) {
     this.agent('codex', `exec "${process.execPath}" "${root}e2e/codex.mjs" "$HOME" "$GOT"\n`)

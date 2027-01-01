@@ -261,10 +261,7 @@ test('a thread of T3 that waits for an answer is left alone', async (t) => {
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('t3', `case "$2" in
-show) echo "{\\"thread\\":{\\"pendingRequestCount\\":$(cat "$HOME/pending")}}" ; echo looked >> "$HOME/looked";;
-send) { echo "to $3"; cat; } >> "$GOT";;
-esac\n`)
+  sato.t3()
   const { writeFileSync, existsSync } = await import('node:fs')
   writeFileSync(`${sato.home}/pending`, '1')
   const [a, b] = [await Conversation.open(sato, 'a', { env: { T3CODE_THREAD_ID: 'thread-9' } }), await Conversation.open(tanaka, 'b')]
@@ -284,7 +281,7 @@ test('a thread of T3 keeps its seat when the user gives it to another AI', async
   const world = await World.begin()
   t.after(() => world.end())
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
-  sato.agent('t3', `case "$2" in show) echo '{"thread":{"pendingRequestCount":0}}';; send) cat >> "$GOT";; esac\n`)
+  sato.t3()
   const [a, b] = [await Conversation.open(sato, 'a', { env: { T3CODE_THREAD_ID: 'thread-9' } }), await Conversation.open(tanaka, 'b')]
   await board(a, [tanaka, b])
   await a.close()

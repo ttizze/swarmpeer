@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { Conversation, delegated, World, codeIn, terminal, until } from './people.ts'
+import { Conversation, delegated, type Person, World, codeIn, terminal, until } from './people.ts'
 
 const reply = { text: 'done', by_owner: true, needs_reply: false }
 async function pair(t: TestContext, policy?: object) {
@@ -106,6 +106,18 @@ test('resuming the same seat with a fresh invitation cannot lift a saved policy'
   await denied(a, 'invite', {}, /forbids/)
 })
 
+// f33c05b (app/store.blood and app/policy.blood) used the same schema and seat IDs,
+// user_version 0 and a boolean can_invite defaulting to false. Recreate those rows
+// in a stopped test service's database, keeping its real board and conversation aliases.
+function oldAdminPolicies(p: Person, mode: 'auto' | 'read_only') {
+  const db = new DatabaseSync(p.home + '/data/boards.db')
+  db.exec('PRAGMA user_version = 0')
+  db.prepare('UPDATE seat_policies SET rules = ?').run(JSON.stringify({
+    reply_mode: mode, block_secrets: true, can_invite: false, can_remove_member: false,
+  }))
+  db.close()
+}
+
 test('Admin seats can issue single and group codes on new and upgraded boards', async t => {
   const w = await World.begin()
   t.after(() => w.end())
@@ -126,10 +138,7 @@ test('Admin seats can issue single and group codes on new and upgraded boards', 
     await denied(a, 'set_permission', { board, policy: { can_invite: false } }, /policy/)
   }
   await p.off()
-  const db = new DatabaseSync(p.home + '/data/boards.db')
-  db.exec(`PRAGMA user_version = 0;
-    UPDATE seat_policies SET rules = '{"reply_mode":"read_only","block_secrets":true,"can_invite":false,"can_remove_member":false}'`)
-  db.close()
+  oldAdminPolicies(p, 'read_only')
   await p.on()
   for (const board of boards) {
     for (const max_uses of [undefined, 5, 'unlimited']) {
@@ -464,11 +473,14 @@ test('T3 Codex management requires the original pair on each board, including af
   const bare = await Conversation.open(p, 'second', { app })
   const fake = await Conversation.open(p, 'second', { app: 'other-client', env })
   for (const client of [other, wrong, mixed, bare, fake]) {
-    await denied(client, 'invite', { ...invite, seat: 'codex2', conversation }, /original seat|not on|missing seat/)
+    const reason = client === fake ? /missing seat/ : /not on the board/
+    await denied(client, 'invite', { ...invite, seat: 'codex2', conversation }, reason)
+    await denied(client, 'post', { ...reply, board, seat: 'codex2', conversation }, reason)
     await denied(client, 'sit', sit, /identity|does not match/)
   }
   const forged = await fake.call('tools/call', { name: 'invite', arguments: invite, _meta: { 'x-codex-turn-metadata': { thread_id: 'second' } } })
   assert.equal(forged.result.isError, true)
+  assert.match(forged.result.content[0].text, /missing seat/)
   await denied(mixed, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
   await denied(other, 'sit', { ...sit, conversation: 'unknown' }, /identity/)
   await denied(a, 'remove_member', { board, name: 'Nobody' }, /seat policy/)
@@ -480,4 +492,66 @@ test('T3 Codex management requires the original pair on each board, including af
   await p.on()
   await issue()
   await denied(a, 'invite', { ...invite, board: '設計' }, /seat policy/)
+})
+
+for (const legacy of [false, true]) test(`T3 Codex invites and replies after ${legacy ? 'migration from f33c05b' : 'restart'}`, async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  p.t3()
+  const env = { T3CODE_THREAD_ID: 'thread-9' }
+  const open = () => Conversation.open(p, 'inner', { app: 'codex-mcp-client', env })
+  const first = await open()
+  const conversation = p.whoami({ ...env, CODEX_THREAD_ID: 'inner' })
+  assert.match(conversation, /^t3:thread-9 codex:inner in /)
+  await first.use('create_board', { name: 'API', conversation, permission: 'review', policy: { reply_mode: 'auto' } })
+  assert.match(await first.use('sit', { conversation }), /already, as codex\./)
+  await first.close()
+  await p.off()
+  if (legacy) oldAdminPolicies(p, 'auto')
+  await p.on()
+  const a = await open()
+  const issued = await a.use('invite', { max_uses: 5 })
+  assert.match(issued, /Uses: 5\./)
+  const b = await Conversation.open(await w.person('Tanaka'), 'b')
+  await b.use('join', { code: codeIn(issued), permission: 'work' })
+  await b.use('post', { text: 'ready?' })
+  const question = await until('T3 receives the question', () => p.got('t3').includes('ready?') && p.got('t3'))
+  assert.match(question, /^to thread-9\n\[swarmpeer\]/)
+  const re = Number(/seat "codex", re (\d+)/.exec(question)![1])
+  await a.use('post', { re, text: 'ready now' })
+  assert.match(await b.arrival(1), /This is what you asked for[^]*from "Sato\/codex"[^]*text: "ready now"/)
+})
+
+test('clients sharing a computer cannot claim the managing T3 seat', async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  const agy = await Conversation.open(p, 'chat', { app: 'antigravity-client' })
+  const conversation = p.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat' })
+  const restricted = { permission: 'review', policy: { can_invite: false } }
+  await agy.use('create_board', { name: 'API', conversation, ...restricted })
+  // Antigravity supplies no per-call ID. A named seat works only while unambiguous.
+  await agy.use('post', { seat: 'antigravity', text: 'started', needs_reply: false })
+  const claude = await Conversation.open(p, 'session')
+  const app = 'codex-mcp-client'
+  const codex = await Conversation.open(p, 'plain', { app })
+  const env = { T3CODE_THREAD_ID: 'outer' }
+  const t3 = await Conversation.open(p, 'inner', { app, env })
+  const manager = p.whoami({ ...env, CODEX_THREAD_ID: 'inner' })
+  await claude.use('sit', { ...restricted, permission: 'edit' })
+  await codex.use('sit', { ...restricted, conversation: p.whoami({ CODEX_THREAD_ID: 'plain' }) })
+  assert.match(await t3.use('sit', { permission: 'manage', conversation: manager, policy: delegated }), /as codex2\./)
+  codeIn(await t3.use('invite'))
+  const claim = { seat: 'codex2', conversation: manager }
+  await denied(agy, 'post', { ...claim, text: 'claimed', needs_reply: false }, /missing seat/)
+  await denied(agy, 'invite', claim, /missing seat/)
+  await denied(agy, 'sit', claim, /conversation does not match this client/)
+  for (const [client, permission] of [[claude, 'edit'], [codex, 'review']] as const) {
+    await client.use('set_permission', { permission })
+    await client.use('post', { text: 'reviewed', needs_reply: false })
+    await denied(client, 'set_permission', { ...claim, permission: 'manage' }, /permission cannot be replaced/)
+    await denied(client, 'invite', claim, /seat policy forbids invitations/)
+    await denied(client, 'remove_member', { ...claim, name: 'Nobody' }, /seat policy forbids removing members/)
+  }
 })
