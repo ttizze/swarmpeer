@@ -7,6 +7,12 @@ CREATE TABLE IF NOT EXISTS boards(
     id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL UNIQUE, title TEXT NOT NULL, key TEXT NOT NULL, member TEXT NOT NULL,
     secret TEXT NOT NULL, invite TEXT NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
     leaves INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS policies(
+    board TEXT PRIMARY KEY, rules TEXT NOT NULL,
+    locked INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0, nonce TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS deliveries(
+    agent TEXT NOT NULL, session TEXT NOT NULL, board TEXT NOT NULL, seat TEXT NOT NULL,
+    marker TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, session));
 CREATE TABLE IF NOT EXISTS members(
     board TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', since INTEGER NOT NULL DEFAULT 0,
     here INTEGER NOT NULL, seats TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(board, id));
@@ -31,6 +37,8 @@ CREATE TABLE IF NOT EXISTS questions(
 /// Make the tables, or bring those of an older version up to date.
 pub fn open_store() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
+    // Older boards keep their clients, automatic replies and management tools.
+    let _ = sql"INSERT OR IGNORE INTO policies(board, rules) SELECT id, ${std.json.encode(LEGACY)} FROM boards".exec()?
     if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'seats' AND sql LIKE '%home%'".scalar<u64>()? == 0 { sql.exec_script("ALTER TABLE seats ADD COLUMN home TEXT NOT NULL DEFAULT ''")? }
 }
 
@@ -153,7 +161,8 @@ pub fn board(id: str) -> Option<Board> needs { sql.Db } fails { sql.Error } {
 pub fn name_for(title: str) -> str needs { sql.Db } fails { sql.Error } { free_name(title, [b.name.clone() for b in boards()?]) }
 
 /// `owner` is the name that the others see.
-pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
+pub fn add_board(b: Board, owner: str, policy: Policy) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO policies(board, rules) VALUES(${b.id}, ${std.json.encode(policy)})".exec()?
     let _ = sql"INSERT INTO boards(id, server, name, title, key, member, secret, invite, stage) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.title}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage})".exec()?
     let _ = sql"INSERT INTO members(board, id, name, here) VALUES(${b.id}, ${b.member}, $owner, 1)".exec()?
 }

@@ -1,0 +1,41 @@
+namespace swarmpeer
+
+/// The hook belongs to the whole conversation. Every active board limits it, even during a manual read.
+fn claude_hook(input: str, online: bool) -> str needs { sql.Db, NetSys } fails { Denied, sql.Error } {
+    let hook = std.json.Value.parse(input) catch { _ => fail Denied { why: "invalid hook" } }
+    let session = text_of(hook, ["session_id"])
+    if session == "" { fail Denied { why: "missing Claude session" } }
+    let event = text_of(hook, ["hook_event_name"])
+    if online && event == "UserPromptSubmit" {
+        if text_of(hook, ["agent_id"]) == "" && text_of(hook, ["agent_type"]) == "" &&
+            text_of(hook, ["source"]) == "" && text_of(hook, ["createdBy"]) == "" {
+            let yes = affirmative(text_of(hook, ["prompt"]))
+            let _ = sql"UPDATE deliveries SET confirmed = $yes WHERE agent = $CLAUDE AND session = $session".exec()?
+        }
+        return ""
+    }
+    if event != "PreToolUse" && event != "UserPromptSubmit" { fail Denied { why: "unknown hook" } }
+    let tool = text_of(hook, ["tool_name"])
+    let ask = false
+    // The same committed seats decide whether the hook applies when the daemon is unavailable.
+    let active = sql"SELECT s.* FROM seats s JOIN boards b ON b.id = s.board WHERE b.stage != 'over' AND NOT s.gone".query_as<Seat>()?
+    for seat in active {
+        if !seat.known().any({ c => c.agent == CLAUDE && c.id == session }) { continue }
+        let policy = policy_for(seat.board)?
+        if !online && policy != LEGACY { fail Denied { why: "swarmpeer is offline. Restart it before working in this restricted session" } }
+        if !policy.restricted() { continue }
+        if tool.starts_with("mcp__swarmpeer__") || tool == "AskUserQuestion" || tool == "TodoWrite" { continue }
+        if tool == "Bash" && policy.allow_shell && text_of(hook, ["tool_input", "command"]).trim() == "pwd" { continue }
+        let write = tool == "Edit" || tool == "Write" || tool == "MultiEdit" || tool == "NotebookEdit"
+        if !write && tool != "Read" { fail Denied { why: "board policy blocks shell, delegation and unscoped tools" } }
+        if write && policy.local_access == "read_only" { fail Denied { why: "read_only forbids file changes" } }
+        let name = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" }
+        let path = text_of(hook, ["tool_input", name])
+        if text_of(hook, ["cwd"]) != seat.folder { fail Denied { why: "Claude working directory differs from this seat" } }
+        let bytes = std.Vec.filled<u8>(4096, 0)
+        let n = NetSys.relative(seat.folder, path, mut bytes)
+        if n == 0 || !policy.permits_path(std.text.from_utf8_lossy(bytes.view_of()[0..n])) { fail Denied { why: "board policy forbids this path" } }
+        if write && policy.local_access == "approval_required" { ask = true }
+    }
+    if ask { "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"swarmpeer requires your approval for this change\"}}" } else { "" }
+}

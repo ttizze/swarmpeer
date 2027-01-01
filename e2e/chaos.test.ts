@@ -29,8 +29,7 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   // Handing over takes a moment, so that it can be interrupted.
   sato.codex(100)
   const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
-  await a.use('set_permission', { board: 'API', seat: 'codex', turns_per_day: 1_000_000 })
+  await a.use('create_board', { turns_per_day: 1_000_000, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
 
   const end = Date.now() + LENGTH
@@ -62,7 +61,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   const boards = ['API', 'Web']
   // This conversation stays on both boards, and nobody removes it.
   const host = all[0]!
-  for (const name of boards) await host.c.use('create_board', { name, permission: 'x' })
+  for (const name of boards) await host.c.use('create_board', { turns_per_day: 1_000_000, name, permission: 'x' })
 
   const end = Date.now() + LENGTH
   const codes = new Map(boards.map((board) => [board, [] as string[]]))
@@ -83,8 +82,8 @@ test('whatever people do on their boards, and whatever is killed, they can go on
         const { failed, text } = await any(all).c.try('invite', { board })
         if (!failed) codes.get(board)!.push(codeIn(text))
       }
-      const [tool, args] = missing && dice < 0.6 ? ['join', { code: codes.get(board)!.at(dice < 0.5 ? -1 : -2) ?? 'none', permission }]
-        : missing ? ['sit', { board, permission }]
+      const [tool, args] = missing && dice < 0.6 ? ['join', { turns_per_day: 1_000_000, code: codes.get(board)!.at(dice < 0.5 ? -1 : -2) ?? 'none', permission }]
+        : missing ? ['sit', { board, turns_per_day: 1_000_000, permission }]
         : dice < 0.75 ? ['post', { board, text: `${name} ${i}.${Math.random() < 0.1 ? ' long'.repeat(700) : ''}`, to: [`${any(people).name}/${any(['claude', 'claude2'])}`], needs_reply: Math.random() < 0.7 }]
         : dice < 0.95 ? ['read', { board }]
         : one !== host && dice < 0.98 ? ['leave', { board }]
@@ -109,10 +108,9 @@ test('whatever people do on their boards, and whatever is killed, they can go on
 
   // Whoever is not on a board can come back at once.
   for (const board of boards) for (const { c } of all) {
-    const { failed, text } = await c.try('sit', { board, permission: 'x' })
-    if (text.startsWith('there is no board called')) assert.match(await c.use('join', { code: codeIn(await host.c.use('invite', { board })), permission: 'x' }), /^The board/)
+    const { failed, text } = await c.try('sit', { board, turns_per_day: 1_000_000, permission: 'x' })
+    if (text.startsWith('there is no board called')) assert.match(await c.use('join', { turns_per_day: 1_000_000, code: codeIn(await host.c.use('invite', { board })), permission: 'x' }), /^The board/)
     else assert.ok(!failed, text)
-    await c.use('set_permission', { board, turns_per_day: 1_000_000 })
   }
   // Everybody reaches everybody.
   const heard = (one: (typeof all)[number]) => [...one.read, ...[...one.before, one.c].flatMap((c) => c.got)]

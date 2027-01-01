@@ -7,7 +7,7 @@ priv fn written(id: str, n: u64) -> Post { Post { id: id.clone(), n, member: "yo
 test "people with the same name get numbers in the order in which they came, and this computer knows its own seats" {
     provide { std.sys.Host } { provide { sql.sqlite.Memory } {
         open_store()?
-        add_board(HERE, "Sato")?
+        add_board(HERE, "Sato", Policy {})?
         add_seat(Seat { id: "i", board: "b", name: "codex", agent: "", session: "", also: "[]", folder: "", home: "", path: "", permission: "", read: 0, day: 0, turns: 0, most: 1, gone: false })?
         for (id, name) in [("third", "Sato"), ("first", "Sato"), ("0123456789", "")] { let _ = sql"INSERT INTO members(board, id, name, here, seats) VALUES('b', $id, $name, 1, '[\"claude\"]')".exec()? }
         assert set_since("b", "first", 1)? && set_since("b", "me", 2)? && set_since("b", "third", 3)? && !set_since("b", "third", 4)?
@@ -25,7 +25,7 @@ test "people with the same name get numbers in the order in which they came, and
 test "posts are there once, by number, and what was not sent is marked when the board is over" {
     provide { std.sys.Host } { provide { sql.sqlite.Memory } {
         open_store()?
-        add_board(HERE, "Sato")?
+        add_board(HERE, "Sato", Policy {})?
         for p in [written("one", 1), written("two", 2), written("three", 3), written("unsent", 0), written("early", 7)] { assert add_post("b", p)? }
         assert !add_post("b", written("one", 9))? && post("b", "one")? == .Some(written("one", 1))
         assert latest_posts(HERE, 2)? == [written("two", 2), written("three", 3)]

@@ -154,6 +154,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
 /// This computer is not on the board any more, or could not get there. If it `leaves`, the server has to hear of that,
 /// even if that takes until tomorrow.
 fn Service.end_board(mut s: Service, b: Board, why: str, leaves: bool) needs { Here } fails { sql.Error } {
+    invalidate_approval(b.id)?
     set_over(b, why, leaves)?
     if !leaves { forget_empty(b.id)? }
     s.hang_up(b.id)
@@ -165,8 +166,17 @@ fn Service.end_board(mut s: Service, b: Board, why: str, leaves: bool) needs { H
 /// Send the next post that the server does not have.
 fn Service.send_next(mut s: Service, at: u64, b: Board) needs { Here } fails { sql.Error } {
     if s.lines[at].sending != "" { return }
-    let waiting = unsent_posts(b.id, 1)?
-    let p = waiting.try_remove(0) ?? return
+    let policy = policy_for(b.id)?
+    let p = loop {
+        let waiting = unsent_posts(b.id, 1)?
+        let p = waiting.try_remove(0) ?? return
+        if p.kind == "message" && (try policy.check_post(p.text)) is .Err(Denied { why }) {
+            let _ = sql"UPDATE posts SET refused = $why WHERE board = ${b.id} AND id = ${p.id}".exec()?
+            s.reached(b.id, .Posted(p.id.clone()), why, true)
+            continue
+        }
+        break p
+    }
     let content: Content = if p.kind == "profile" { .Profile { name: p.text.clone(), seats: names_in(p.receivers) } } else {
         .Message {
             seat: p.seat.clone(), to: names_in(p.receivers), re: p.re.clone(),
@@ -233,7 +243,10 @@ fn Service.take_post(mut s: Service, b: Board, sealed: SealedPost) needs { Here 
             }
             let is_new = add_post(b.id, p)?
             if sealed.author == b.member { return s.has_number(b, sealed.id, sealed.n)? }
-            if is_new { s.hand_out(b, p)? }
+            if is_new {
+                invalidate_approval(b.id)?
+                s.hand_out(b, p)?
+            }
         }
     }
 }

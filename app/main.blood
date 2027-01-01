@@ -26,6 +26,13 @@ priv enum Args {
     Open
     /// Show the boards here.
     Status
+    /// Allow one reply on a board when the conversation has no usable user signal.
+    Approve {
+        @cli.Command(positional: true)
+        board: str
+    }
+    /// Called by Claude Code at UserPromptSubmit and PreToolUse.
+    Hook
     /// Choose the server for new boards.
     Server {
         /// Like wss://boards.example.com
@@ -74,6 +81,36 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
         .Whoami => ()
         .Sidecar => stay_beside(p, Caller.of_sidecar())
         .Status => return show(ask(p, .Status)?)
+        .Hook => {
+            let input = std.sys.Stdio.read_all_bytes(1048576) catch { _ => return 2 }
+            let text = std.text.from_utf8_lossy(input.view_of())
+            let result = ask(p, .Hook(text.clone())) catch { _ => {
+                let database = p.file("boards.db")
+                if !(std.sys.Fs.exists(database) ?? false) { return 2 }
+                try {
+                    provide { sql.sqlite.Open(database, busy_ms: 500) } {
+                        let _ = claude_hook(text, false)?
+                    }
+                } catch { _ => {
+                    std.sys.Stdio.eprintln("swarmpeer is unavailable and cannot clear this session for work.")
+                    return 2
+                } }
+                return 0
+            } }
+            if result.failed { std.sys.Stdio.eprintln(result.text); return 2 }
+            if result.text != "" { return show(result) }
+        }
+        .Approve(board) => {
+            if NetSys.interactive() == 0 { fail Denied { why: "approval requires an interactive terminal" } }
+            let result = ask(p, .Approve { board: board.clone(), nonce: "" })?
+            if result.failed { return show(result) }
+            let code = result.text[..8]
+            std.sys.Stdio.write_out("Allow one post on ${std.json.encode(board)}? Type $code to confirm: ") catch { _ => return 1 }
+            let lines = std.io.StdinLineReader.new(.{ max_line_bytes: 64 })
+            let .Some(line) = lines.next_line_bytes() catch { _ => .None } else { return 1 }
+            if std.text.from_utf8_lossy(line.view_of()).trim() != code { return 1 }
+            return show(ask(p, .Approve { board: board.clone(), nonce: result.text.clone() })?)
+        }
         .Open => return open_page(p)?
         .Server { address, token } => {
             let settings = p.settings()?

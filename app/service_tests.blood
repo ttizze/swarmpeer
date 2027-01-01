@@ -5,7 +5,7 @@ priv fn board_that(stage: str) -> Board { Board { id: "b", server: "wss://one", 
 /// A service that has a connection to the server of the board, without anything around it.
 priv fn service_with(b: Board) -> Service needs { sql.Db } fails { sql.Error } {
     open_store()?
-    add_board(b, "Sato")?
+    add_board(b, "Sato", LEGACY)?
     Service { net: 0, profile: Profile { home: "/nowhere" }, control: Control { port: 1, token: "", view: "" }, own_path: "", started: 0, last: 100, lines: [Line { board: "b", id: 1 }] }
 }
 priv fn hears(mut s: Service, m: FromServer) needs { Here } fails { sql.Error } { s.heard(0, std.json.encode(m))? }
@@ -199,7 +199,7 @@ test "two boards never have the same name here, also if one of them is over" {
         hears(mut s, .Posts([handed_out(1, TANAKA, saying("one"))]))?
         let _ = s.take_seat("b", someone("1"))?
         let other = Board { id: BOARD_ID, name: "a board that has not opened yet", key: "", invite: invite.clone(), ..board_that("joining") }
-        add_board(other, "Sato")?
+        add_board(other, "Sato", LEGACY)?
         let _ = s.take_seat(BOARD_ID, someone("1"))?
         s.lines.push(Line { board: BOARD_ID, id: 2 })
         s.heard(1, std.json.encode(FromServer.Joined(seal_opening(invite, BOARD_ID, Opening { key: key(8), name: "API" }))))?
@@ -473,7 +473,7 @@ test "a conversation that sits down in another way while its app gets ready has 
 test "another board does not get in between once the app of a conversation is ready" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
-        add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")?
+        add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato", LEGACY)?
         for b in ["b", "c"] { let _ = s.take_seat(b, known_as("codex:1"))? }
         assert add_post("c", Post { id: POST, n: 1, member: TANAKA, kind: "message", seat: "claude", receivers: "[\"$ME/codex\"]", re: "", answers: 0, text: "work", wants_reply: true, by_owner: false, at: 5, refused: "" })?
         set_handover(seats("c")?[0], POST, "waiting")?
@@ -848,7 +848,7 @@ test "an agent in the background also has to answer what it reads there by itsel
 
 /// Work for a seat on a second board, which it has by these IDs.
 priv fn work_on_another_board(mut s: Service, ids: str) needs { Here } fails { sql.Error } {
-    if board("c")? is .None { add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")? }
+    if board("c")? is .None { add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato", LEGACY)? }
     let name = s.take_seat("c", known_as(ids))?
     let p = Post { id: random_id(), n: 1, member: TANAKA, kind: "message", seat: "claude", receivers: "[\"$ME/$name\"]", re: "", answers: 0, text: "other work", wants_reply: true, by_owner: false, at: 5, refused: "" }
     assert add_post("c", p)?
@@ -922,7 +922,7 @@ test "the owner hears of each limit that is reached" {
         let _ = s.take_seat("b", someone("1"))?
         s.open.push(OpenOne { call: 1, caller: Caller { entrance: .Socket { path: "/s", token: "t" }, ..claude("1") } })
         for n in 1u64..4 {
-            uses(mut s, "set_permission", "{\"turns_per_day\":$n}", claude("1"))?
+            let _ = sql"UPDATE seats SET most = $n".exec()?
             for post in [2 * n - 1, 2 * n] { hears(mut s, work(post, "work"))? }
             s.effects.clear()
             // Both go there at once, and then there is no turn left.
@@ -972,7 +972,7 @@ test "what a tool wants from one board happens there or nowhere" {
     for (name, given) in [("invite", "{\"board\":\"API\"}"), ("remove_member", "{\"board\":\"API\",\"name\":\"Tanaka\"}")] {
         provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
             let s = service_with(board_that("open"))?
-            add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato")?
+            add_board(Board { id: "c", name: "Other", ..board_that("open") }, "Sato", LEGACY)?
             s.lines.push(Line { board: "c", id: 2, ready: true })
             for id in ["b", "c"] { let _ = sql"INSERT INTO members(board, id, name, here) VALUES($id, $TANAKA, 'Tanaka', 1)".exec()? }
             let _ = s.take_seat("b", someone("1"))?
@@ -1147,5 +1147,14 @@ test "only a live connection and a matching membership can report delivery" {
         assert !s.lines[0].ready
         assert !FromServer.Presence { first: 1, last: 1, peers: [other.clone()] }.is_plausible()
         assert !FromServer.Presence { first: 1, last: 2, peers: [me.clone(), me.clone()] }.is_plausible()
+    }
+}
+
+test "a legacy queued secret is refused at the wire even on an auto board" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        assert add_post("b", Post { id: POST, n: 0, text: "password=demo", ..message(ME, CLAUDE, true) })?
+        s.send_next(0, stored()?)?
+        assert says(s).is_empty() && unsent_posts("b", 1)?.is_empty()
     }
 }

@@ -10,6 +10,8 @@ pub enum Call {
     /// The page in a browser wants the boards, and posts of one of them after or before a number.
     View { board: str, after: u64, before: u64 }
     Status
+    Hook { input: str }
+    Approve { board: str, nonce: str }
     /// The service has to end, because another one takes its place or it was uninstalled.
     Stop
 }
@@ -26,6 +28,7 @@ priv struct Given {
     name: Option<str>
     owner: Option<str>
     permission: Option<str>
+    policy: Option<Policy>
     code: Option<str>
     text: Option<str>
     to: Option<Vec<str>>
@@ -72,6 +75,8 @@ fn Service.called(mut s: Service, call: u64, text: str) needs { Here } fails { s
                 for n in [after, before] { check_number(n)? }
                 .Some(s.view(id, after, before)?)
             }
+            .Hook(input) => .Some(claude_hook(input, true)?)
+            .Approve { board: name, nonce } => .Some(manual_approval(pick_board(.Some(name.clone()), false)?.id, nonce)?)
             .Status => .Some(s.describe_boards()?)
             .Stop => {
                 s.ends = true
@@ -98,16 +103,18 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
         "create_board" => {
             let title = needed(g.name, "name")?
             if !valid_name(title) { fail Denied { why: "the name of a board is one line of up to 100 bytes, without quotes and slashes" } }
+            let (id, secret) = (random_id(), random_key())
+            let policy = participation(id, g.policy)?
             let who = s.newcomer(g, caller)?
             if boards()?.any({ b => b.stage != "over" && b.name == title }) { fail Denied { why: "there is a board with this name already" } }
             let own = s.settings()
-            let (id, secret) = (random_id(), random_key())
-            add_board(Board { id: id.clone(), server: checked_server(own.server)?, name: name_for(title)?, title, key: random_key(), member: member_id(secret), secret, invite: "", stage: "new", why: "", leaves: false, seen: 0, lost: 0 }, own.name)?
+            add_board(Board { id: id.clone(), server: checked_server(own.server)?, name: name_for(title)?, title, key: random_key(), member: member_id(secret), secret, invite: "", stage: "new", why: "", leaves: false, seen: 0, lost: 0 }, own.name, policy)?
             let _ = s.take_seat(id, who)?
             s.wait(call, id, .Opened, "", .None)
         }
         "join" => {
             let code = Code.read(needed(g.code, "code")?)?
+            let policy = participation(code.board, g.policy)?
             let who = s.newcomer(g, caller)?
             if board(code.board)? is .Some(b) {
                 if b.stage != "over" { fail Denied { why: "this computer is on the board \"${b.name}\" already. Another conversation can take part with the tool `sit`" } }
@@ -118,7 +125,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
                 for seat in seats(b.id)? { if !is_seat_of(seat, who.identity.known) { s.dismiss(seat)? } }
             } else {
                 let secret = random_key()
-                add_board(Board { id: code.board.clone(), server: code.server.clone(), name: name_for("a board that has not opened yet")?, key: "", member: member_id(secret), secret, invite: code.secret.clone(), stage: "joining", why: "", leaves: false, seen: 0, lost: 0 }, s.settings().name)?
+                add_board(Board { id: code.board.clone(), server: code.server.clone(), name: name_for("a board that has not opened yet")?, key: "", member: member_id(secret), secret, invite: code.secret.clone(), stage: "joining", why: "", leaves: false, seen: 0, lost: 0 }, s.settings().name, policy)?
             }
             let _ = s.take_seat(code.board, who)?
             s.wait(call, code.board, .Opened, "", .None)
@@ -127,16 +134,19 @@ fn Service.tool(mut s: Service, call: u64, name: str, g: Given, caller: Caller) 
             let b = pick_board(g.board, false)?
             // The user may have given a thread of T3 to another AI, which says with this who it is.
             if (try s.identify(g.conversation, caller)) is .Ok(who) && seats(b.id)?.find({ seat => is_seat_of(seat, who.known) }) is .Some(seat) {
+                restrict_seat(b.id, g.policy)?
                 let _ = sql"UPDATE seats SET also = ${known_with(seat, who.known)} WHERE id = ${seat.id}".exec()?
-                return .Some("This conversation is on the board \"${b.name}\" already, as ${seat.name}. Its permission stays as it is.")
+                return .Some("This conversation is on the board \"${b.name}\" already, as ${seat.name}. Its original permission text stays as it is.")
             }
             let who = s.newcomer(g, caller)?
+            restrict_seat(b.id, g.policy)?
             let name = s.take_seat(b.id, who)?
             s.introduce(b)?
             .Some("This conversation is on the board \"${b.name}\" now, as $name.")
         }
         "invite" => {
             let b = pick_board(g.board, false)?
+            if !policy_for(b.id)?.can_invite { fail Denied { why: "policy forbids invitations" } }
             if b.key == "" { fail Denied { why: "this board has not opened yet. `boards` shows when it has" } }
             let secret = random_key()
             let id = invite_id(secret)
@@ -164,6 +174,11 @@ $code", .Some(.Invite { id, box }))
             } else { .None }
             let wants_reply = g.needs_reply ?? answered is .None
             let to = receivers(people(b)?, b.member, seat.name, g.to ?? [], answered, wants_reply)?
+            let policy = policy_for(b.id)?
+            policy.check_post(text)?
+            if policy.reply_mode == "ask_first" {
+                authorize_reply(seat, caller.seat == seat.id || is_seat_of(seat, caller.identity.known))?
+            }
             if g.answers is .Some(n) && !close_question(seat, n)? { fail Denied { why: "the user has no open question $n from this conversation. `boards` shows the open ones" } }
             if answered is .Some(p) { set_handover(seat, p.id, "handed")? }
             let id = random_id()
@@ -179,22 +194,23 @@ $code", .Some(.Invite { id, box }))
             let asked = needed(g.question, "question")?
             let n = add_question(seat, asked)?
             s.notify(b.name, "Your ${seat.name} needs your answer: $asked")
-            .Some("Noted as question $n, and the user has a notification. Go on with everything else. When the user answers here, post it with answers $n, and ask whether the permission should cover this from now on.")
+            .Some("Noted as question $n, and the user has a notification. Go on with everything else. When the user answers here, post it with answers $n, subject to the board policy.")
         }
         "set_permission" => {
             let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
-            if g.permission is .None && g.turns_per_day is .None { return .Some("The permission of ${seat.name} for \"${b.name}\": ${seat.permission}\nTurns a day because of posts: at most ${seat.most}") }
-            let permission = if g.permission is .Some(_) { checked_permission(g.permission)? } else { seat.permission.clone() }
+            let policy = participation(b.id, g.policy)?
+            if g.permission is .Some(words) && words != seat.permission { fail Denied { why: "permission cannot be replaced" } }
             let most = g.turns_per_day ?? seat.most
-            let _ = sql"UPDATE seats SET permission = $permission, most = $most WHERE id = ${seat.id}".exec()?
-            s.told.retain({ t => !t.ends_with(seat.id) })
-            s.notify(b.name, "The permission of your ${seat.name} is now: $permission")
+            if most > seat.most { fail Denied { why: "cannot raise turns_per_day" } }
+            if most == seat.most { return .Some("The permission of ${seat.name} for \"${b.name}\": ${seat.permission}\nTurns a day because of posts: at most ${seat.most}\n${std.json.encode(policy)}") }
+            let _ = sql"UPDATE seats SET most = $most WHERE id = ${seat.id}".exec()?
             .Some("Changed.")
         }
         "leave" => {
             let b = pick_board(g.board, false)?
             let seat = own_seat(b, caller, g.seat)?
+            invalidate_approval(b.id)?
             s.dismiss(seat)?
             if !seats(b.id)?.is_empty() {
                 s.introduce(b)?
@@ -205,6 +221,7 @@ $code", .Some(.Invite { id, box }))
         }
         "remove_member" => {
             let b = pick_board(g.board, false)?
+            if !policy_for(b.id)?.can_remove_member { fail Denied { why: "policy forbids removing members" } }
             let who = needed(g.name, "name")?
             let .Some(m) = people(b)?.find({ m => m.here && m.name == who && m.id != b.member }) else { fail Denied { why: "nobody else on the board is called \"$who\"" } }
             s.wait(call, b.id, .Removed(m.id.clone()), "\"$who\" gets nothing any more. What they have already stays with them.", .Some(.Remove(m.id)))
@@ -221,7 +238,7 @@ fn Service.wait(mut s: Service, call: u64, board: str, move goal: Goal, answer: 
 }
 
 /// What a conversation has to tell before it can take part in a board.
-priv struct Newcomer { permission: str, identity: Identity, path: str }
+priv struct Newcomer { most: u64 = TURNS, permission: str, identity: Identity, path: str }
 
 /// The agent hears of everything that is missing at once.
 fn Service.newcomer(mut s: Service, g: Given, caller: Caller) -> Newcomer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Denied } {
@@ -230,7 +247,7 @@ fn Service.newcomer(mut s: Service, g: Given, caller: Caller) -> Newcomer needs 
     let identity = s.identify(g.conversation, caller) catch { Denied { why } => { missing.push(why); Identity {} } }
     if (try s.learn_owner(g.owner)) is .Err(Denied { why }) { missing.push(why.clone()) }
     if !missing.is_empty() { fail Denied { why: std.text.join(missing, "\n\n") } }
-    Newcomer { permission, identity, path: caller.path.clone() }
+    Newcomer { most: g.turns_per_day ?? TURNS, permission, identity, path: caller.path.clone() }
 }
 
 fn Service.identify(s: Service, given: Option<str>, caller: Caller) -> Identity needs { std.sys.Fs } fails { Denied } {
@@ -253,13 +270,13 @@ fn Service.take_seat(mut s: Service, board: str, who: Newcomer) -> str needs { H
     let all = all_seats(board)?
     if all.find({ seat => is_seat_of(seat, known) }) is .Some(old) {
         s.forget_trouble(old)
-        let _ = sql"UPDATE seats SET gone = 0, agent = $agent, session = $session, also = ${known_with(old, known)}, folder = ${who.identity.folder}, home = ${who.identity.home}, path = ${who.path}, permission = ${who.permission} WHERE id = ${old.id}".exec()?
+        let _ = sql"UPDATE seats SET gone = 0, agent = $agent, session = $session, also = ${known_with(old, known)}, folder = ${who.identity.folder}, home = ${who.identity.home}, path = ${who.path} WHERE id = ${old.id}".exec()?
         return old.name.clone()
     }
     // In T3, the agent has a name of its own.
     let name = free_name(if known.is_empty() { "ai" } else { known[known.len() - 1].agent.clone() }, [seat.name.clone() for seat in all])
     add_seat(Seat {
-        id: random_id(), board: board.clone(), name: name.clone(), agent, session, also: std.json.encode(known), folder: who.identity.folder.clone(), home: who.identity.home.clone(), path: who.path.clone(), permission: who.permission.clone(), read: 0, day: 0, turns: 0, most: TURNS, gone: false,
+        id: random_id(), board: board.clone(), name: name.clone(), agent, session, also: std.json.encode(known), folder: who.identity.folder.clone(), home: who.identity.home.clone(), path: who.path.clone(), permission: who.permission.clone(), read: 0, day: 0, turns: 0, most: who.most, gone: false,
     })?
     name
 }
@@ -399,6 +416,7 @@ priv const PAGE_ROOM: u64 = 40000
 /// the latest ones.
 fn Service.read(mut s: Service, b: Board, caller: Caller, g: Given) -> str needs { Here } fails { Denied, sql.Error } {
     let (seat, before) = (seat_of(b, caller, g.seat)?, g.before)
+    if policy_for(b.id)?.restricted() && seat is .None { fail Denied { why: "sit in this conversation before reading a restricted board" } }
     let all = people(b)?
     let devices = if b.stage == "over" { "" } else {
         std.text.join(["${std.json.encode(m.name)} ${m.status}" for m in s.show_people(b, all)? if !m.me], "\n")
@@ -468,7 +486,9 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
             let known = if m.seats.is_empty() { "no AI yet" } else { std.text.join([std.json.encode("${m.name}/$name") for name in m.seats], ", ") }
             lines.push("  ${std.json.encode(m.name)}${if m.me { " (you)" } else { "" }}: $known${if m.me { "" } else { " · ${m.status}" }}")
         }
+        let policy = policy_for(b.id)?
         for seat in seats(b.id)? {
+            if policy != LEGACY { lines.push("  ${policy_status(b.id, seat.agent, policy)?}") }
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
             let waiting = count_waiting(seat)?
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }

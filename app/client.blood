@@ -3,7 +3,10 @@
 /// through a program that somebody else runs.
 namespace swarmpeer
 
+priv const REVIEW: str = ",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\""
+
 pub struct Client {
+    priv restricted: bool = false
     priv protocol: Protocol
     priv session: str
     priv folder: str
@@ -83,7 +86,7 @@ pub fn Client.hear(mut c: Client, line: str) -> Heard {
     // Some agents also put out other things.
     let m = std.json.Value.parse(line) catch { _ => return .Say { lines: [] } }
     let id = if m.get_view("id") is .Some(id) && !id.is_null() { id.encode() } else { return c.hear_news(m) }
-    if m.get_view("method") is .Some(_) { return .Say { lines: [reaction(id, m)] } }
+    if m.get_view("method") is .Some(_) { return .Say { lines: [reaction(id, m, c.restricted)] } }
     if id != "${c.last}" { return .Say { lines: [] } }
     if m.get_view("error") is .Some(error) && !error.is_null() { return c.hear_error(m) }
     match c.method {
@@ -169,7 +172,10 @@ priv fn Client.hear_news(mut c: Client, m: std.json.Value) -> Heard {
 pub fn Client.tell(mut c: Client, text: str, id: str) -> str {
     let (session, parts) = (std.json.encode(c.session), "[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]")
     if c.protocol == .Acp { return c.request("session/prompt", "{\"sessionId\":$session,\"prompt\":$parts}") }
-    if c.place == .Here { return c.request("turn/start", "{\"threadId\":$session,\"input\":$parts}") }
+    if c.place == .Here {
+        let guard = if c.restricted { ",\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false}$REVIEW" } else { "" }
+        return c.request("turn/start", "{\"threadId\":$session,\"input\":$parts$guard}")
+    }
     c.request("thread/queue/add", "{\"threadId\":$session,\"input\":$parts,\"clientUserMessageId\":${std.json.encode("swarmpeer $id")}}")
 }
 
@@ -185,17 +191,27 @@ priv fn Client.open(mut c: Client, method: str) -> str {
         c.has_left = false
     }
     let (session, folder) = (std.json.encode(c.session), std.json.encode(c.folder))
+    let guard = if c.restricted { ",\"sandbox\":\"read-only\"$REVIEW" } else { "" }
     c.request(method, match method {
-        "thread/resume" => "{\"threadId\":$session,\"excludeTurns\":true,\"config\":${c.tools}}"
-        "thread/start" => "{\"cwd\":$folder,\"config\":${c.tools}}"
+        "thread/resume" => "{\"threadId\":$session,\"excludeTurns\":true,\"config\":${c.tools}$guard}"
+        "thread/start" => "{\"cwd\":$folder,\"config\":${c.tools}$guard}"
         "session/new" => "{\"cwd\":$folder,\"mcpServers\":${c.tools}}"
         _ => "{\"sessionId\":$session,\"cwd\":$folder,\"mcpServers\":${c.tools}}"
     })
 }
 
-/// Answer what the agent asks. It may do whatever it wants to: the owner has let everybody on the board ask for
-/// work here. But nothing is allowed for good, because that would stay in the owner's settings.
-priv fn reaction(id: str, m: std.json.Value) -> str {
+/// Decline escalation on restricted turns. Never persist approvals in the user's settings.
+priv fn reaction(id: str, m: std.json.Value, restricted: bool) -> str {
+    if restricted {
+        let denied = match text_of(m, ["method"]) {
+            "mcpServer/elicitation/request" => if text_of(m, ["params", "serverName"]) == NAME { "" } else { "{\"action\":\"decline\",\"content\":null,\"_meta\":null}" }
+            "session/request_permission" => "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => "{\"decision\":\"decline\"}"
+            "item/permissions/requestApproval" => "{\"permissions\":{},\"scope\":\"turn\"}"
+            _ => ""
+        }
+        if denied != "" { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$denied}" }
+    }
     let result = match text_of(m, ["method"]) {
         "session/request_permission" => "{\"outcome\":${permission(m)}}"
         "item/commandExecution/requestApproval" => "{\"decision\":\"accept\"}"

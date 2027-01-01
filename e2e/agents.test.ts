@@ -257,14 +257,14 @@ test('a seat has a limit for each day, a permission, and questions for its owner
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(tanaka, 'b')]
   await board(a, [tanaka, b])
-  await a.use('set_permission', { turns_per_day: 1, permission: 'only the weather' })
+  await a.use('set_permission', { turns_per_day: 1 })
   await b.use('post', { text: 'one' })
-  assert.match(await a.arrival(1), /this board: "only the weather"/)
+  assert.match(await a.arrival(1), /this board: "what Sato allows"/)
   await b.use('post', { text: 'two' })
   await until('the owner hears of the limit', () => sato.log().includes('Your claude has had 1 turns today'))
   assert.equal(a.got.length, 1)
-  await a.use('set_permission', { turns_per_day: 5 })
-  assert.match(await a.arrival(2), /text: "two"/)
+  assert.match((await a.try('set_permission', { turns_per_day: 5 })).text, /cannot raise/)
+  assert.match(await a.use('read'), /text: "two"/)
   // Each question stays until it is answered.
   const ask = async (question: string) => Number(/question (\d+)/.exec(await a.use('ask_owner', { question }))![1])
   const [cost, date] = [await ask('What does it cost?'), await ask('When?')]

@@ -215,7 +215,13 @@ priv fn give_tools(user: str, own_path: str, wanted: bool, without_rules: Vec<st
     let all: Vec<App> = []
     let (claude, state) = if std.sys.Env.var_non_empty(CLAUDE_HOME) is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
     if is_there(claude) {
-        all.push(App.with_rules("Claude Code", try for_claude(state, own_path, wanted), "$claude/settings.json", ["mcp__${NAME}__$tool" for tool in UNASKED], wanted, without_rules.contains("Claude Code")))
+        let path = "$claude/settings.json"
+        let tools = try for_claude(state, own_path, wanted)
+        let app = App.with_rules("Claude Code", tools, path, ["mcp__${NAME}__$tool" for tool in UNASKED], wanted, without_rules.contains("Claude Code"))
+        if tools is .Ok(is_new) && (is_new || !wanted || ((read_file(path) ?? .None) ?? "").contains("mcp__swarmpeer__")) {
+            let _ = app.also("Claude Code board hooks", try claude_hooks(path, own_path, wanted))
+        }
+        all.push(app)
     }
     let codex = std.sys.Env.var_non_empty(CODEX_HOME) ?? "$user/.codex"
     if is_there(codex) { all.push(App { name: "Codex", tools: try for_codex("$codex/config.toml", own_path, wanted) }) }
@@ -357,4 +363,19 @@ priv fn with_value(v: std.json.Value, at: [str], value: str) -> str fails { Deni
         if text != "" { parts.push("${std.json.encode(at[0])}:$text") }
     }
     if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// Preserve unrelated hook groups and remove only our own exact command on uninstall.
+priv fn claude_hooks(path: str, own: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
+    let command = if std.os.target() is .Windows { "\"$own\" hook" } else { "'${own.replace("'", "'\\''")}' hook" }
+    let group = "{\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(command)}}]}"
+    for event in ["PreToolUse", "UserPromptSubmit"] {
+        change_json(path, ["hooks", event.clone()], { before =>
+            let items: Vec<std.json.Value> = if before == "" { [] } else { std.json.decode(before) catch { _ => return .None } }
+            let groups = [item.encode() for item in items]
+            if wanted && !groups.contains(group) { groups.push(group.clone()) }
+            if !wanted { groups.retain({ item => item != group }) }
+            .Some(if groups.is_empty() { "" } else { "[${std.text.join(groups, ",")}]" })
+        })?
+    }
 }

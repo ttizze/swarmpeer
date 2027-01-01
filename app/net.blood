@@ -3,6 +3,9 @@
 namespace swarmpeer
 
 shareable extern service NetSys {
+    fn relative(root: [u8], path: [u8], mut out: [u8]) -> u64 = "sp_relative"
+    fn rollout(home: [u8], session: [u8], mut out: [u8]) -> u64 = "sp_rollout"
+    fn interactive() -> u64 = "sp_interactive"
     fn seal(key: [u8], context: [u8], what: [u8], mut out: [u8]) -> u64 = "sp_seal"
     fn open(key: [u8], context: [u8], sealed: [u8], mut out: [u8]) -> u64 = "sp_open"
     fn derive(secret: [u8], label: [u8], mut out: [u8]) -> u64 = "sp_derive"

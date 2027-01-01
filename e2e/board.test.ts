@@ -122,11 +122,11 @@ test('another conversation does not get the work of the one before', async (t) =
   // The one before can come back, under its own name, and gets what is for it.
   assert.equal(a.got.length, 0)
   await a.use('sit', { permission: 'x' })
-  await a.use('set_permission', { turns_per_day: 9 })
+  assert.match((await a.try('set_permission', { turns_per_day: 9 })).text, /cannot raise/)
   await until('Tanaka hears of it', async () => (await b.use('boards')).includes('"Sato/claude"'))
   await b.use('post', { text: 'for the old one again', to: ['Sato/claude'] })
-  const all = await until('all of it', () => a.got.join('\n').includes('for the old one again') && a.got.join('\n'))
-  assert.match(all, /You are "Sato\/claude"[^]*work that has arrived[^]*work that has not[^]*an answer for the old one[^]*for the old one again/)
+  await until('the old seat can read again', async () => (await a.use('read', { before: 99 })).includes('for the old one again'))
+  assert.equal(a.got.length, 0)
 })
 
 test('any text of 64 KB arrives', async (t) => {

@@ -5,6 +5,7 @@
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
 mod keys;
+mod local;
 mod lines;
 mod relay;
 mod starter;
@@ -44,6 +45,8 @@ macro_rules! functions {
 }
 
 functions! {
+    sp_relative(root r, path p) => local::relative(root, path);
+    sp_rollout(home h, session s) => local::rollout(home, session);
     sp_seal(key key_length, context context_length, what what_length) => keys::seal(key, context, what);
     sp_open(key key_length, context context_length, sealed sealed_length) => keys::open(key, context, sealed);
     sp_derive(secret secret_length, label label_length) => keys::derive(secret, label);
@@ -138,4 +141,10 @@ pub unsafe extern "C" fn sp_take_answer(out: *mut u8, room: usize) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sp_tell(handle: u64, id: u64, path: *const u8, path_length: usize, what: *const u8, what_length: usize) {
     unsafe { lines(handle).tell(id, text(path, path_length), text(what, what_length)) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sp_interactive() -> u64 {
+    use std::io::IsTerminal;
+    u64::from(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
 }

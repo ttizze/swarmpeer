@@ -34,7 +34,7 @@ fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Turn>) needs { He
         let seat = Seat { path: places_for(seat, open), ..seat.clone() }
         if way is .Background { protocol: .Codex, .. } && !is_ready {
             // Only Codex itself knows whether some app has one of its conversations open. To ask for that is no turn.
-            if is_unsure(seat)? || s.may_have_turn(b, seat) { let _ = s.gets_ready(seat, way) }
+            if is_unsure(seat)? || s.may_have_turn(b, seat) { let _ = s.gets_ready(seat, way, policy_for(b.id)?.restricted()) }
             continue
         }
         settle(seat, !(way is .Background { .. }) || (is_ready && ready is .Some(r) && r.step is .Talking(c) && !c.is_in_background()))?
@@ -45,7 +45,7 @@ fn Service.begin_turns(mut s: Service, now: u64, ready: Option<Turn>) needs { He
             continue
         }
         if !s.may_have_turn(b, seat) { continue }
-        if !is_ready && s.gets_ready(seat, way) { continue }
+        if !is_ready && s.gets_ready(seat, way, policy_for(b.id)?.restricted()) { continue }
         count_turn(seat)?
         let unread = count_unread(b, seat, posts[posts.len() - 1].n)?
         let (text, count) = prompt(b, people(b)?, seat, posts, unread, wall_time())
@@ -62,7 +62,7 @@ fn Service.may_have_turn(mut s: Service, b: Board, seat: Seat) -> bool needs { s
     let day = wall_time() / DAY
     let turns = if seat.day == day { seat.turns } else { 0 }
     if turns < seat.most { return true }
-    s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had $turns turns today because of posts, and its limit is ${seat.most}. The others wait until tomorrow. You can tell it to raise the limit.")
+    s.notify_once("limit $day ${seat.id}", b.name, "Your ${seat.name} has had $turns turns today because of posts, and its limit is ${seat.most}. The others wait until tomorrow.")
     false
 }
 priv fn count_turn(seat: Seat) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -74,22 +74,24 @@ priv fn uncount_turn(seat: Seat) needs { sql.Db } fails { sql.Error } { let _ = 
 
 /// Some apps have to do something before they can take a text, and that can take long. What a seat gets is only decided
 /// after it, because until then its owner may change what it may do. Returns whether this one begins with that.
-fn Service.gets_ready(mut s: Service, seat: Seat, way: Way) -> bool needs { std.sys.Env, std.sys.Fs } {
+fn Service.gets_ready(mut s: Service, seat: Seat, way: Way, restricted: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
     if way is .T3 {
-        let id = s.start(look_at_thread(t3(), seat))
+        let id = s.start(look_at_thread(t3(), seat, 1, 60))
         s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Looking })
         return true
     }
     let .Background { program, protocol } = way else { return false }
     let id = s.start(start_agent(program, seat))
     let client = Client.new(protocol, seat.session, seat.folder, tools_for(protocol, s.own_path, s.profile.home, seat))
+    client.restricted = restricted
     s.effects.push(.Send { id, text: client.greet() })
     s.turns.push(Turn { id, seat: seat.clone(), posts: [], step: .Talking(client) })
     true
 }
 
 /// A conversation gets a text, from an app that is `ready` if it had to get ready.
-fn Service.give(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, text: str, way: Way, ready: Option<Turn>) needs { Here } fails { sql.Error } {
+fn Service.give(mut s: Service, b: Board, seat: Seat, posts: Vec<Post>, original: str, way: Way, ready: Option<Turn>) needs { Here } fails { sql.Error } {
+    let text = delivery_text(seat, original)?
     let id = s.number()
     let step: Step = .Giving
     let place = ""
@@ -184,6 +186,7 @@ fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Erro
 
 /// Something went wrong. Try again after a pause.
 fn Service.failed(mut s: Service, seat: Seat, why: str) needs { Here } fails { sql.Error } {
+    let _ = sql"DELETE FROM deliveries WHERE seat = ${seat.id}".exec()?
     let _ = move_handovers(seat, "handing", "waiting")?
     // It may have read and answered by itself what was there.
     if !waiting_seats()?.any({ w => w.id == seat.id }) { return }
@@ -200,6 +203,8 @@ fn Service.turn_said(mut s: Service, at: u64, line: str) -> Option<Turn> needs {
     if t.step is .Looking && t.said.len() < LONGEST_OUTPUT { t.said.push(line) }
     if t.step is .Talking(client) {
         let going = client.clone()
+        // An explicit sit can tighten policy while an app is starting.
+        if !going.restricted { going.restricted = policy_for(t.seat.board)?.restricted() }
         let heard = going.hear(line)
         let is_elsewhere = !going.is_in_background()
         t.step = .Talking(going)
@@ -268,7 +273,7 @@ fn Service.has_more_for(mut s: Service, mut t: Turn, session: str, refused: bool
     let going = client.clone()
     count_turn(t.seat)?
     for p in open { set_handover(t.seat, p.id, "handing")? }
-    s.effects.push(.Send { id: t.id, text: going.tell(reminder(b, t.seat, open), random_id()) })
+    s.effects.push(.Send { id: t.id, text: going.tell(delivery_text(t.seat, reminder(b, t.seat, open))?, random_id()) })
     t.step = .Talking(going)
     t.reminded = true
     true

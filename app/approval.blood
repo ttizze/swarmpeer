@@ -1,0 +1,125 @@
+/// Approval belongs to one delivery in one conversation. Neither MCP metadata nor post flags grant it.
+namespace swarmpeer
+
+fn locked(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT locked FROM policies WHERE board = $id".scalar<u64>()? != 0
+}
+
+fn invalidate_approval(id: str) needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    if policy_for(id)?.reply_mode != "ask_first" { return }
+    let _ = sql"UPDATE policies SET locked = 1, manual = 0, nonce = ${random_id()} WHERE board = $id".exec()?
+    let _ = sql"DELETE FROM deliveries WHERE board = $id".exec()?
+}
+
+/// Include a fresh marker in the actual input. No old or unrelated transcript can match it.
+fn delivery_text(seat: Seat, text: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    // A later delivery in this chat supersedes the previous question, even across boards.
+    let _ = sql"DELETE FROM deliveries WHERE agent = ${seat.agent} AND session = ${seat.session}".exec()?
+    let policy = policy_for(seat.board)?
+    if policy.reply_mode == "read_only" { return "$text\nThis board forbids posting." }
+    if policy.reply_mode != "ask_first" { return text.clone() }
+    let marker = random_id()
+    let _ = sql"UPDATE policies SET locked = 1, manual = 0, nonce = $marker WHERE board = ${seat.board}".exec()?
+    let _ = sql"INSERT INTO deliveries(agent, session, board, seat, marker) VALUES(${seat.agent}, ${seat.session}, ${seat.board}, ${seat.id}, $marker)".exec()?
+    "$text\n[swarmpeer delivery $marker] Posting is locked. Show your proposed reply and ask your user to answer いいよ or yes here. Never run the owner's approval command yourself."
+}
+
+priv fn affirmative(text: str) -> bool {
+    match lower_ascii(text.trim()) {
+        "yes" | "ok" | "okay" | "approve" | "send" | "いいよ" | "いいよ。" | "はい" | "送って" | "送ってください" | "承認" => true
+        _ => false
+    }
+}
+
+/// T3's CLI reports programmatic sends as messages too. Role alone is insufficient.
+priv fn t3_approved(session: str, marker: str, shown: str) -> bool {
+    let v = std.json.Value.parse(shown) catch { _ => return false }
+    if text_of(v, ["thread", "threadId"]) != session { return false }
+    let messages = value_at(v, ["messages"]) ?? return false
+    let seen = false
+    let yes = false
+    for i in 0..messages.len() {
+        let m = messages.at_view(i) ?? continue
+        if text_of(m, ["role"]) != "user" { continue }
+        let text = text_of(m, ["text"])
+        if text.contains("[swarmpeer delivery ") {
+            seen = text.contains("[swarmpeer delivery $marker]")
+            yes = false
+            continue
+        }
+        let source = text_of(m, ["creationSource"])
+        if seen && text_of(m, ["createdBy"]) == "user" && (source == "web" || source == "mobile") &&
+            text_of(m, ["senderThreadId"]) == "" && text_of(m, ["runId"]) != "" { yes = affirmative(text) }
+    }
+    yes
+}
+
+priv fn codex_approved(session: str, marker: str, records: str) -> bool {
+    let meta = false
+    let seen = false
+    let yes = false
+    for line in records.split("\n") {
+        if line == "" { continue }
+        let row = std.json.Value.parse(line) catch { _ => return false }
+        let kind = text_of(row, ["type"])
+        let payload = value_at(row, ["payload"]) ?? continue
+        if kind == "session_meta" {
+            let source = text_of(payload, ["source"])
+            if meta || text_of(payload, ["id"]) != session || (source != "cli" && source != "vscode" && source != "appServer" && source != "app_server") { return false }
+            meta = true
+            continue
+        }
+        if !meta || kind != "event_msg" { continue }
+        let event = text_of(payload, ["type"])
+        let text = ""
+        if event == "item_completed" && text_of(payload, ["item", "type"]) == "UserMessage" {
+            if text_of(payload, ["thread_id"]) != session { return false }
+            let parts = value_at(payload, ["item", "content"]) ?? continue
+            let part = parts.at_view(0) ?? continue
+            if parts.len() != 1 || text_of(part, ["type"]) != "text" { continue }
+            text = text_of(part, ["text"])
+        } else if event == "user_message" {
+            text = text_of(payload, ["message"])
+        } else { continue }
+        if text.contains("[swarmpeer delivery ") {
+            seen = text.contains("[swarmpeer delivery $marker]")
+            yes = false
+        } else if seen {
+            yes = text_of(payload, ["source"]) == "" && text_of(payload, ["item", "clientId"]) == "" &&
+                text_of(payload, ["item", "client_id"]) == "" && affirmative(text)
+        }
+    }
+    yes
+}
+
+fn authorize_reply(seat: Seat, identified: bool) needs { Here } fails { Denied, sql.Error } {
+    let id = seat.board
+    if !locked(id)? { return }
+    let yes = sql"SELECT manual FROM policies WHERE board = $id".scalar<u64>()? != 0
+    let marker = sql"SELECT coalesce(max(marker), '') FROM deliveries WHERE board = $id AND seat = ${seat.id} AND agent = ${seat.agent} AND session = ${seat.session}".scalar<str>()?
+    if !yes && identified && marker != "" {
+        match seat.agent {
+            "claude" => yes = sql"SELECT confirmed FROM deliveries WHERE marker = $marker".scalar<u64>()? != 0
+            "t3" => {
+                let program = look_at_thread(t3(), seat, 40, 4)
+                yes = t3_approved(seat.session, marker, run_program(program) ?? "")
+            }
+            "codex" => {
+                let home = if seat.home != "" { seat.home.clone() } else { std.sys.Env.var_non_empty(CODEX_HOME) ?? "${std.sys.home_dir() ?? ""}/.codex" }
+                let bytes = std.Vec.filled<u8>(1048576, 0)
+                let n = NetSys.rollout(home, seat.session, mut bytes)
+                if n > 0 { yes = codex_approved(seat.session, marker, std.text.from_utf8_lossy(bytes.view_of()[0..n])) }
+            }
+            _ => ()
+        }
+    }
+    if !yes { fail Denied { why: "ask_first is locked. Ask the user to say いいよ or yes in the conversation that received the post. If unavailable, the user can run swarmpeer approve with the board name." } }
+    invalidate_approval(id)?
+}
+
+fn manual_approval(id: str, nonce: str) -> str needs { sql.Db } fails { Denied, sql.Error } {
+    if !locked(id)? { fail Denied { why: "no pending approval" } }
+    if nonce == "" { return sql"SELECT nonce FROM policies WHERE board = $id".scalar<str>()? }
+    if sql"UPDATE policies SET manual = 1 WHERE board = $id AND nonce = $nonce AND manual = 0".exec()? != 1 { fail Denied { why: "approval expired or already given" } }
+    "One post allowed."
+}
