@@ -179,6 +179,7 @@ fn Service.pause(mut s: Service, seat: Seat, until: u64, failures: u64) {
 
 /// Take a seat away. What its agent is doing for the board ends, and nothing of it reaches whoever sits there next.
 fn Service.dismiss(mut s: Service, seat: Seat) needs { sql.Db } fails { sql.Error } {
+    if s.confirmation is .Some(c) && c.board == seat.board && c.action is .Permissions { .. } { s.confirmation = .None }
     // An agent that has nothing of the board yet may be doing something for its user.
     let own = [t.clone() for t in s.turns if t.seat.id == seat.id && !(t.step is .Talking(_) && t.posts.is_empty())]
     s.turns.retain({ t => !own.any({ o => o.id == t.id }) })

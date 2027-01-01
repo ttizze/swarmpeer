@@ -32,6 +32,22 @@ priv enum Args {
         board: str
         seat: Option<str>
     }
+    /// Change a local seat's permissions after interactive confirmation.
+    Permissions {
+        @cli.Command(positional: true)
+        board: str
+        seat: Option<str>
+        /// auto, ask_first or read_only
+        reply_mode: Option<str>
+        /// on or off
+        block_secrets: Option<str>
+        /// on or off
+        can_invite: Option<str>
+        /// on or off
+        can_remove: Option<str>
+        /// Daily automatic turns, including those already used.
+        max_wakes: Option<u64>
+    }
     /// Let members issue new invitations (on or off). Only the board creator may change this.
     Invitations {
         @cli.Command(positional: true)
@@ -114,9 +130,12 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
         .Sidecar => stay_beside(p, Caller.of_sidecar())
         .Status => return show(ask(p, .Status)?)
         .Approve { board, seat } => return confirm_in_terminal(p, board, .Approve((seat ?? "").clone()))?
+        .Permissions { board, seat, reply_mode, block_secrets, can_invite, can_remove, max_wakes } => {
+            let changes = Changes { reply_mode: reply_mode.clone(), block_secrets: switch_value(block_secrets)?, can_invite: switch_value(can_invite)?, can_remove: switch_value(can_remove)?, max_wakes }
+            return confirm_in_terminal(p, board, .Permissions { seat: (seat ?? "").clone(), changes })?
+        }
         .Invitations { board, state } => {
-            if state != "on" && state != "off" { fail Denied { why: "use invitations BOARD on or off" } }
-            return confirm_in_terminal(p, board, .MemberInvites(state == "on"))?
+            return confirm_in_terminal(p, board, .MemberInvites(on_off(state)?))?
         }
         .Invite { board, uses } => return confirm_in_terminal(p, board, .Invite((uses ?? "1").clone()))?
         .Invites(board) => return confirm_in_terminal(p, board, .Invites)?
@@ -155,23 +174,37 @@ priv fn show(reply: Reply) -> u8 needs { std.sys.Stdio } {
     0
 }
 
+priv fn switch_value(value: Option<str>) -> Option<bool> fails { Denied } {
+    let .Some(v) = value else { return .None }
+    .Some(on_off(v)?)
+}
+
+priv fn on_off(v: str) -> bool fails { Denied } {
+    if v != "on" && v != "off" { fail Denied { why: "expected on or off" } }
+    v == "on"
+}
+
 priv fn confirm_in_terminal(p: Profile, board: str, action: Action) -> u8 needs { NetSys, std.sys.Fs, std.sys.Stdio } fails { Denied } {
     if NetSys.interactive() == 0 { fail Denied { why: "approval requires an interactive terminal" } }
     let result = ask(p, .Confirm { board: board.clone(), action: action.clone(), nonce: "" })?
     if result.failed { return show(result) }
-    if !valid_id(result.text) { return 1 }
-    let code = result.text[..8]
+    let prompt = if action is .Permissions { .. } {
+        std.json.decode<Preview>(result.text) catch { _ => return 1 }
+    } else { Preview { nonce: result.text.clone(), summary: "" } }
+    if !valid_id(prompt.nonce) { return 1 }
+    let code = prompt.nonce[..8]
     let what = match action {
         .MemberInvites(enabled) => if enabled { "Allow all members to issue invitations" } else { "Stop new member invitations and keep existing codes valid" }
         .Invite(uses) => "Grant access to existing posts with a 24-hour invitation (uses: $uses)"
         .Invites => "List active invitations"
         .RevokeInvite(id) => "Revoke invitation $id"
         .Remove(member) => "Remove ${std.json.encode(member)}"
+        .Permissions { .. } => prompt.summary.clone()
         .Approve(seat) => if seat == "" { "Allow one post" } else { "Allow one post by ${std.json.encode(seat)}" }
     }
     std.sys.Stdio.write_out("$what on ${std.json.encode(board)}? Type $code to confirm: ") catch { _ => return 1 }
     let lines = std.io.StdinLineReader.new(.{ max_line_bytes: 64 })
     let .Some(line) = lines.next_line_bytes() catch { _ => .None } else { return 1 }
     if std.text.from_utf8_lossy(line.view_of()).trim() != code { return 1 }
-    show(ask(p, .Confirm { board: board.clone(), action: action.clone(), nonce: result.text.clone() })?)
+    show(ask(p, .Confirm { board: board.clone(), action: action.clone(), nonce: prompt.nonce.clone() })?)
 }

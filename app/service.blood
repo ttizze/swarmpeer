@@ -55,6 +55,7 @@ priv enum Step {
 
 /// A tool that waits for the server of a board.
 priv struct Waiter {
+    delegate: str
     call: u64
     board: str
     until: u64

@@ -8,23 +8,56 @@ pub enum Action {
     MemberInvites { enabled: bool }
     Remove { member: str }
     Approve { seat: str }
+    Permissions { seat: str, changes: Changes }
 }
 
 priv struct Confirmation { board: str, action: Action, target: str, nonce: str, until: u64 }
 
 fn Board.is_admin(b: Board) -> bool { b.creator != "" && b.creator == b.member && b.stage == "open" }
 
-enum Authority { Delegated { policy: Policy }, Terminal { nonce: str } }
+enum Authority { Delegated { seat: str }, Terminal { nonce: str } }
 
 /// Resolve again on confirmation, including the ID behind a displayed name.
 fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority: Authority) -> Option<str> needs { Here } fails { Denied, sql.Error } {
-    let (target, seat_id) = if action is .Approve(name) {
-        if authority is .Delegated(_) { fail Denied { why: "approval requires an interactive terminal" } }
+    let name: Option<str> = match action {
+        .Approve(seat) => .Some(seat.clone())
+        .Permissions { seat, .. } => .Some(seat.clone())
+        _ => .None
+    }
+    if name is .Some(name) {
+        let .Terminal(nonce) = authority else { fail Denied { why: "requires an interactive terminal" } }
         let all = seats(b.id)?
         let .Some(seat) = all.find({ seat => seat.name == name || (name == "" && all.len() == 1) }) else { fail Denied { why: "specify --seat with the intended seat name" } }
-        if !locked(seat.id)? { fail Denied { why: "no pending approval" } }
-        (sql"SELECT nonce FROM seat_policies WHERE seat = ${seat.id}".scalar<str>()?, seat.id.clone())
-    } else {
+        let id = seat.id
+        let revision = sql"SELECT nonce FROM seat_policies WHERE seat = $id".scalar<str>()?
+        if action is .Permissions { changes, .. } {
+            let current = policy_for(id)?
+            let (next, most, diff) = changes.apply(current, seat.most)?
+            let lock = next.reply_mode == "ask_first" && (current.reply_mode != "ask_first" || locked(id)?)
+            let summary = "Seat ${std.json.encode(seat.name)}
+Current: ${policy_status(id, current, seat.most)?}
+Proposed changes:
+  $diff
+${if lock { "Approval will be required for the next post." } else { "Any unused approval expires." }} Apply changes"
+            let target = "$id/$revision/$summary"
+            if s.confirm(b.id, action, target, nonce)? is .Some(code) {
+                return .Some(std.json.encode(Preview { nonce: code.clone(), summary }))
+            }
+            let _ = sql"UPDATE seat_policies SET rules = ${std.json.encode(next)}, locked = ${if lock { 1u64 } else { 0 }}, manual = 0, nonce = ${random_id()} WHERE seat = $id".exec()?
+            let _ = sql"UPDATE seats SET most = $most WHERE id = $id".exec()?
+            // A request already sent to the board cannot be recalled.
+            let revoked = [w.call for w in s.waiters if w.delegate == id && w.request is .Some(_) &&
+                (try next.check_delegation(w.goal is .Invited(_))) is .Err(_)]
+            s.waiters.retain({ w => !revoked.contains(w.call) })
+            for pending in revoked { s.answer(pending, "Seat permission revoked.", true) }
+            return .Some("Permissions changed.")
+        }
+        if !locked(id)? { fail Denied { why: "no pending approval" } }
+        if s.confirm(b.id, action, "$id/$revision", nonce)? is .Some(code) { return .Some(code.clone()) }
+        if sql"UPDATE seat_policies SET manual = 1 WHERE nonce = $revision AND locked = 1 AND manual = 0 AND seat = $id".exec()? != 1 { fail Denied { why: "approval expired or already given" } }
+        return .Some("One post allowed.")
+    }
+    let target = {
         let admin = b.is_admin()
         if !admin && !(action is .Invite(_) && b.stage == "open" && b.member_can_invite) {
             fail Denied { why: "board role forbids this operation. Only the creator can change settings or remove others. Member invitations must be enabled by the creator." }
@@ -45,45 +78,31 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
                 fail Denied { why: "this requires a connected server that supports group invitations" }
             }
         }
-        if authority is .Delegated(policy) {
-            if action is .MemberInvites(_) || controls_codes { fail Denied { why: "board settings require the creator in a terminal" } }
-            if action is .Invite(_) && !policy.can_invite { fail Denied { why: "seat policy forbids invitations" } }
-            if action is .Remove(_) && !policy.can_remove_member { fail Denied { why: "seat policy forbids removing members" } }
+        if authority is .Delegated(id) {
+            if !(action is .Invite(_) || action is .Remove(_)) { fail Denied { why: "board settings require the creator in a terminal" } }
+            policy_for(id)?.check_delegation(action is .Invite(_))?
         }
         if action is .Remove(who) {
             let .Some(m) = people(b)?.find({ m => m.here && m.name == who && m.id != b.member }) else { fail Denied { why: "nobody else on the board is called \"$who\"" } }
-            (m.id.clone(), "")
-        } else { ("", "") }
+            m.id.clone()
+        } else { "" }
     }
-    if authority is .Terminal(nonce) {
-        if nonce == "" {
-            let code = random_id()
-            s.confirmation = .Some(Confirmation { board: b.id.clone(), action: action.clone(), target: target.clone(), nonce: code.clone(), until: moment() + MINUTE })
-            return .Some(code)
-        }
-        let pending = s.confirmation.clone()
-        s.confirmation = .None
-        if !(pending is .Some(c) && c.board == b.id && c.action == action && c.target == target && c.nonce == nonce && c.until > moment()) {
-            fail Denied { why: "expired or mismatched confirmation" }
-        }
-    }
+    if authority is .Terminal(nonce) && s.confirm(b.id, action, target, nonce)? is .Some(code) { return .Some(code.clone()) }
+    let delegate = if authority is .Delegated(id) { id.clone() } else { "" }
     match action {
-        .Approve(_) => {
-            if sql"UPDATE seat_policies SET manual = 1 WHERE nonce = $target AND locked = 1 AND manual = 0 AND seat = $seat_id".exec()? != 1 { fail Denied { why: "approval expired or already given" } }
-            .Some("One post allowed.")
-        }
+        .Approve(_) | .Permissions { .. } => fail Denied { why: "requires a seat" }
         .MemberInvites(enabled) => {
             let id = random_id()
-            s.wait(call, b.id, .MemberInvites { id: id.clone(), enabled }, "member_can_invite: $enabled", .Some(.MemberInvites { id, enabled }))
+            s.wait(call, b.id, delegate, .MemberInvites { id: id.clone(), enabled }, "member_can_invite: $enabled", .Some(.MemberInvites { id, enabled }))
         }
-        .Remove(who) => s.wait(call, b.id, .Removed(target.clone()), "\"$who\" gets nothing any more. What they have already stays with them.", .Some(.Remove(target)))
+        .Remove(who) => s.wait(call, b.id, delegate, .Removed(target.clone()), "\"$who\" gets nothing any more. What they have already stays with them.", .Some(.Remove(target)))
         .Invites => {
             let id = random_id()
-            s.wait(call, b.id, .Listed(id.clone()), "", .Some(.Invites(id)))
+            s.wait(call, b.id, delegate, .Listed(id.clone()), "", .Some(.Invites(id)))
         }
         .RevokeInvite(invite) => {
             let id = random_id()
-            s.wait(call, b.id, .Revoked(id.clone()), "Invitation is inactive.", .Some(.RevokeInvite { id, invite: invite.clone() }))
+            s.wait(call, b.id, delegate, .Revoked(id.clone()), "Invitation is inactive.", .Some(.RevokeInvite { id, invite: invite.clone() }))
         }
         .Invite(uses) => {
             if b.key == "" { fail Denied { why: "this board has not opened yet. `boards` shows when it has" } }
@@ -92,11 +111,62 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
             let code = Code { server: b.server.clone(), board: b.id.clone(), secret: secret.clone() }.write()
             let box = seal_opening(secret, b.id, Opening { key: b.key.clone(), name: b.title.clone() })
             let request = if uses == "1" { ToServer.Invite { id: id.clone(), box } } else { ToServer.GroupInvite { id: id.clone(), box, uses: uses.clone() } }
-            s.wait(call, b.id, .Invited(id.clone()), "Invitation ID: $id. Uses: $uses. Expires 24 hours after issue.
+            s.wait(call, b.id, delegate, .Invited(id.clone()), "Invitation ID: $id. Uses: $uses. Expires 24 hours after issue.
 Give the code to the user in a code block. Share it privately only with intended recipients. Each installs swarmpeer from $HOMEPAGE and tells their AI to join with it.
 Tell the user: whoever redeems the code is on the board at once. They can read everything on it, also what was posted before, and ask your AI for work, which it does as far as your permission allows.
 
 $code", .Some(request))
         }
     }
+}
+
+priv fn Policy.check_delegation(p: Policy, invitation: bool) fails { Denied } {
+    if invitation && !p.can_invite { fail Denied { why: "seat policy forbids invitations" } }
+    if !invitation && !p.can_remove_member { fail Denied { why: "seat policy forbids removing members" } }
+}
+
+priv fn Service.confirm(mut s: Service, board: str, action: Action, target: str, nonce: str) -> Option<str> needs { std.sys.Random, std.sys.Clock } fails { Denied } {
+    if nonce == "" {
+        let code = random_id()
+        s.confirmation = .Some(Confirmation { board: board.clone(), action: action.clone(), target: target.clone(), nonce: code.clone(), until: moment() + MINUTE })
+        return .Some(code)
+    }
+    let pending = s.confirmation.clone()
+    s.confirmation = .None
+    if !(pending is .Some(c) && c.board == board && c.action == action && c.target == target && c.nonce == nonce && c.until > moment()) {
+        fail Denied { why: "expired or mismatched confirmation" }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct Preview { nonce: str, summary: str }
+
+@derive(std.Json, Eq)
+pub struct Changes {
+    reply_mode: Option<str>
+    block_secrets: Option<bool>
+    can_invite: Option<bool>
+    can_remove: Option<bool>
+    max_wakes: Option<u64>
+}
+
+priv fn Changes.apply(c: Changes, current: Policy, limit: u64) -> (Policy, u64, str) fails { Denied } {
+    let next = Policy {
+        reply_mode: (c.reply_mode ?? current.reply_mode).clone(),
+        block_secrets: c.block_secrets ?? current.block_secrets,
+        can_invite: c.can_invite ?? current.can_invite,
+        can_remove_member: c.can_remove ?? current.can_remove_member,
+    }
+    next.check()?
+    let most = c.max_wakes ?? limit
+    check_number(most)?
+    let diff: Vec<str> = []
+    if current.reply_mode != next.reply_mode { diff.push("reply_mode: ${current.reply_mode} -> ${next.reply_mode}") }
+    if current.block_secrets != next.block_secrets { diff.push("block_secrets: ${current.block_secrets} -> ${next.block_secrets}") }
+    if current.can_invite != next.can_invite { diff.push("can_invite: ${current.can_invite} -> ${next.can_invite}") }
+    if current.can_remove_member != next.can_remove_member { diff.push("can_remove_member: ${current.can_remove_member} -> ${next.can_remove_member}") }
+    if limit != most { diff.push("Max wakes per day: ${limit} -> $most") }
+    if diff.is_empty() { fail Denied { why: "no permission changes" } }
+    (next, most, std.text.join(diff, "\n  "))
 }

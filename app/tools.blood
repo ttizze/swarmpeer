@@ -120,7 +120,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
             let own = s.settings()
             add_board(Board { id: id.clone(), server: checked_server(own.server)?, name: name_for(title)?, title, key: random_key(), member: member_id(secret), secret, invite: "", stage: "new", member_can_invite: g.member_can_invite ?? false, why: "", leaves: false, seen: 0, lost: 0 }, own.name)?
             let _ = s.take_seat(id, who)?
-            s.wait(call, id, .Opened, "", .None)
+            s.wait(call, id, "", .Opened, "", .None)
         }
         "join" => {
             let code = Code.read(needed(g.code, "code")?)?
@@ -137,7 +137,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
                 add_board(Board { id: code.board.clone(), server: code.server.clone(), name: name_for("a board that has not opened yet")?, key: "", member: member_id(secret), secret, invite: code.secret.clone(), stage: "joining", why: "", leaves: false, seen: 0, lost: 0 }, s.settings().name)?
             }
             let _ = s.take_seat(code.board, who)?
-            s.wait(call, code.board, .Opened, "", .None)
+            s.wait(call, code.board, "", .Opened, "", .None)
         }
         "sit" => {
             let b = pick_board(g.board, false)?
@@ -165,7 +165,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
             if caller.seat == "" && !caller.identity.known.contains(Conversation { agent: seat.agent.clone(), id: seat.session.clone() }) {
                 fail Denied { why: "management requires the original seat identity" }
             }
-            s.manage(call, b, action, .Delegated(policy_for(seat.id)?))?
+            s.manage(call, b, action, .Delegated(seat.id.clone()))?
         }
         "boards" => .Some(s.describe_boards()?)
         "read" => {
@@ -193,7 +193,7 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
                 id: id.clone(), n: 0, member: b.member.clone(), kind: "message", seat: seat.name.clone(), receivers: std.json.encode(to),
                 re: if answered is .Some(p) { p.id.clone() } else { "" }, answers: g.re ?? 0, text, wants_reply, by_owner: (g.by_owner ?? false) || g.answers is .Some(_), at: wall_time(), refused: "",
             })?
-            s.wait(call, b.id, .Posted(id), "", .None)
+            s.wait(call, b.id, "", .Posted(id), "", .None)
         }
         "ask_owner" => {
             let b = pick_board(g.board, false)?
@@ -232,8 +232,8 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
 
 /// Let a tool wait until the server of a board has done something, which may need a `request`. It hears `answer` then, unless
 /// there is something else to say.
-fn Service.wait(mut s: Service, call: u64, board: str, move goal: Goal, answer: str, move request: Option<ToServer>) -> Option<str> needs { std.sys.Clock } {
-    s.waiters.push(Waiter { call, board: board.clone(), until: moment() + PATIENCE, goal, answer: answer.clone(), request })
+fn Service.wait(mut s: Service, call: u64, board: str, delegate: str, move goal: Goal, answer: str, move request: Option<ToServer>) -> Option<str> needs { std.sys.Clock } {
+    s.waiters.push(Waiter { call, delegate: delegate.clone(), board: board.clone(), until: moment() + PATIENCE, goal, answer: answer.clone(), request })
     .None
 }
 
@@ -507,7 +507,7 @@ fn Service.describe_boards(s: Service) -> str needs { Here } fails { sql.Error }
         lines.push("  Board role: ${if b.is_admin() { "Admin" } else { "Member" }}. member_can_invite: ${b.member_can_invite}")
         for seat in seats(b.id)? {
             let policy = policy_for(seat.id)?
-            lines.push("  ${seat.name}: ${policy_status(seat.id, policy)?}")
+            lines.push("  ${seat.name}: ${policy_status(seat.id, policy, seat.most)?}")
             lines.push("  Your ${seat.name} may do this: ${seat.permission}")
             let waiting = count_waiting(seat)?
             if waiting > 0 { lines.push("  $waiting posts wait for your ${seat.name}.") }

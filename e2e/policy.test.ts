@@ -187,6 +187,11 @@ test('previous board policy is split without copying a pending grant', async t =
   assert.equal(migrated.prepare("SELECT count(DISTINCT nonce) n FROM seat_policies WHERE locked AND NOT manual AND nonce != 'old'").get()!.n, 2)
   for (const row of migrated.prepare('SELECT rules FROM seat_policies').all()) assert.deepEqual(JSON.parse(String(row.rules)), { reply_mode: 'ask_first' })
   migrated.close()
+  if (process.platform === 'darwin') {
+    assert.match(terminal(p, 'permissions API --seat claude --reply-mode auto'), /Permissions changed/)
+    await a.use('post', { ...reply, to: ['Tanaka'] })
+    await denied(c, 'post', { ...reply, to: ['Tanaka'] })
+  }
 })
 
 test('member_can_invite is a board setting and never grants the seat permission by itself', async t => {
@@ -289,4 +294,97 @@ test('group invitations require explicit uses and the creator controls active co
   const active = terminal(p, 'invites API')
   assert.match(active, /remaining: unlimited/)
   assert.match(active, /remaining: 5/)
+})
+
+test('only a terminal can raise seat permissions, and only after confirmation', async t => {
+  const { p, a } = await pair(t, { reply_mode: 'read_only' })
+  assert.match(p.run('permissions', 'API', '--reply-mode', 'auto').text, /interactive terminal/)
+  for (const policy of [{ reply_mode: 'auto' }, { reply_mode: 'read_only', block_secrets: false },
+    { reply_mode: 'read_only', can_invite: true }, { reply_mode: 'read_only', can_remove_member: true }])
+    await denied(a, 'set_permission', { policy }, /policy/)
+  await a.use('set_permission', { turns_per_day: 2 })
+  await denied(a, 'set_permission', { turns_per_day: 3 }, /cannot raise/)
+  if (process.platform !== 'darwin') return
+  for (const [args, error] of [
+    ['', /no permission changes/], ['--reply-mode sometimes', /unknown reply_mode/],
+    ['--can-invite yes', /on or off/], ['--max-wakes 9007199254740992', /too large/],
+    ['--seat missing --max-wakes 1', /specify --seat/],
+  ] as const) assert.match(terminal(p, 'permissions API ' + args), error)
+  const command = 'permissions API --reply-mode auto --can-invite on --can-remove on --block-secrets off --max-wakes 7'
+  const cancelled = terminal(p, command, false)
+  assert.match(cancelled, /Seat "claude".*Current: .*read_only.*day: 2.*Proposed changes:.*read_only -> auto.*day: 2 -> 7.*Type /s)
+  await denied(a, 'post', reply, /read_only/)
+  assert.match(await a.use('boards'), /Max wakes per day: 2/)
+  assert.match(terminal(p, command), /Permissions changed/)
+  for (const status of [p.run('status').text, await a.use('boards')]) {
+    assert.match(status, /Replies: auto.*Max wakes per day: 7/)
+    for (const field of ['"can_invite":true', '"can_remove_member":true', '"block_secrets":false']) assert.ok(status.includes(field))
+  }
+  await p.off()
+  await p.on()
+  assert.match(await a.use('set_permission'), /at most 7/)
+  await a.use('post', { ...reply, text: 'password=demo' })
+  await denied(a, 'invite', {}, /role forbids/)
+  await denied(a, 'remove_member', { name: 'Tanaka' }, /role forbids/)
+  assert.match(terminal(p, 'permissions API --block-secrets on --can-invite off --can-remove off --max-wakes 0'), /Permissions changed/)
+  await denied(a, 'post', { ...reply, text: 'password=demo' }, /secret/)
+  await denied(a, 'set_permission', { turns_per_day: 1 }, /cannot raise/)
+  assert.match(await a.use('boards'), /"can_invite":false.*"can_remove_member":false.*day: 0/)
+})
+
+test('mode changes lock immediately and never carry a grant across edits', { skip: process.platform !== 'darwin' }, async t => {
+  const { p, a } = await pair(t)
+  const change = (mode: string) => assert.match(terminal(p, 'permissions API --reply-mode ' + mode), /Permissions changed/)
+  for (const next of ['auto', 'read_only']) {
+    change('ask_first')
+    await denied(a)
+    assert.match(terminal(p, 'approve API'), /One post allowed/)
+    assert.match(terminal(p, 'permissions API --max-wakes ' + (next === 'auto' ? 1 : 2)), /one post allowed.*Permissions changed/s)
+    await denied(a)
+    assert.match(terminal(p, 'approve API'), /One post allowed/)
+    change(next)
+    assert.match(terminal(p, 'approve API'), /no pending approval/)
+    if (next === 'auto') {
+      await a.use('post', reply)
+      change('read_only')
+    }
+    await denied(a, 'post', reply, /read_only/)
+  }
+  const other = await Conversation.open(p, 'second')
+  await other.use('sit', { permission: 'work' })
+  assert.match(terminal(p, 'permissions API --reply-mode auto'), /specify --seat/)
+  assert.match(terminal(p, 'permissions API --seat claude2 --reply-mode ask_first'), /Permissions changed/)
+  await denied(other, 'post', { ...reply, to: ['Tanaka'] })
+  await denied(a, 'post', { ...reply, to: ['Tanaka'] }, /read_only/)
+})
+
+test('raising the wake limit resumes waiting posts without resetting usage', { skip: process.platform !== 'darwin' }, async t => {
+  const { p, a, b } = await pair(t)
+  await b.use('post', { text: 'first' })
+  await a.arrival(1)
+  assert.match(terminal(p, 'permissions API --max-wakes 1'), /Permissions changed/)
+  await b.use('post', { text: 'second' })
+  await until('queued at limit', async () => (await a.use('boards')).includes('1 posts wait'))
+  assert.match(terminal(p, 'permissions API --max-wakes 2'), /Permissions changed/)
+  assert.match(await a.arrival(2), /second/)
+  const db = new DatabaseSync(p.home + '/data/boards.db', { readOnly: true })
+  assert.equal(db.prepare('SELECT turns FROM seats').get()!.turns, 2)
+  db.close()
+})
+
+test('the creator can delegate and withdraw management on an existing seat', { skip: process.platform !== 'darwin' }, async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  const a = await Conversation.open(p, 'a')
+  const b = await Conversation.open(await w.person('Tanaka'), 'b')
+  await a.use('create_board', { name: 'API', permission: 'work' })
+  assert.match(terminal(p, 'permissions API --can-invite on'), /Permissions changed/)
+  await b.use('join', { code: codeIn(await a.use('invite')), permission: 'work' })
+  await until('member', async () => (await a.use('boards')).includes('Tanaka/'))
+  await denied(a, 'remove_member', { name: 'Tanaka' }, /seat policy/)
+  assert.match(terminal(p, 'permissions API --can-invite off --can-remove on'), /Permissions changed/)
+  await denied(a, 'invite', {}, /seat policy/)
+  await a.use('remove_member', { name: 'Tanaka' })
+  await until('removed', async () => (await b.use('boards')).includes('over:'))
 })

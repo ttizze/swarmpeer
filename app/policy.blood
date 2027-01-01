@@ -30,11 +30,11 @@ fn existing_policy(id: str, requested: Option<Policy>) -> Policy needs { sql.Db 
     p
 }
 
-fn policy_status(id: str, p: Policy) -> str needs { sql.Db } fails { sql.Error } {
+fn policy_status(id: str, p: Policy, most: u64) -> str needs { sql.Db } fails { sql.Error } {
     let state = if p.reply_mode == "ask_first" && locked(id)? {
         if approved(id)? { "one post allowed" } else { "locked until swarmpeer approve" }
     } else { p.reply_mode.clone() }
-    "Replies: $state. Policy: ${std.json.encode(p)}"
+    "Replies: $state. Policy: ${std.json.encode(p)}. Max wakes per day: $most"
 }
 
 priv fn lower_ascii(text: str) -> str {

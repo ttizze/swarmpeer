@@ -1224,3 +1224,61 @@ test "a server must advertise group invitations on the current connection" {
         assert s.waiters.is_empty()
     }
 }
+
+test "permission confirmation binds the active seat, rules, wake limit and approval" {
+    for change in ["limit", "policy", "message", "grant", "replacement", "ambiguous", "return", "delegated"] {
+        provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+            let s = service_with(board_that("open"))?
+            let b = stored()?
+            let _ = s.take_seat("b", Newcomer { policy: Policy { reply_mode: "ask_first" }, ..someone("1") })?
+            let id = seats("b")?[0].id.clone()
+            invalidate_approval(id)?
+            let action = Action.Permissions { seat: "", changes: std.json.decode<Changes>("{\"reply_mode\":\"auto\"}")? }
+            let .Some(text) = s.manage(1, b, action, .Terminal(""))? else { assert false; return }
+            let preview = std.json.decode<Preview>(text)?
+            match change {
+                "limit" => uses(mut s, "set_permission", "{\"turns_per_day\":1}", claude("1"))?
+                "policy" => { let _ = sql"UPDATE seat_policies SET rules = '{\"reply_mode\":\"read_only\"}'".exec()? }
+                "message" => invalidate_approval(id)?
+                "grant" => { let _ = sql"UPDATE seat_policies SET manual = 1".exec()? }
+                "replacement" => {
+                    let _ = sql"UPDATE seats SET id = 'new'".exec()?
+                    let _ = sql"UPDATE seat_policies SET seat = 'new'".exec()?
+                }
+                "ambiguous" => { let _ = s.take_seat("b", someone("2"))? }
+                "return" => {
+                    s.dismiss(seats("b")?[0])?
+                    let _ = s.take_seat("b", someone("1"))?
+                }
+                _ => ()
+            }
+            let authority: Authority = if change == "delegated" { .Delegated(id.clone()) } else { .Terminal(preview.nonce.clone()) }
+            let rejected = false
+            let _ = s.manage(1, b, action, authority) catch { Denied { .. } => { rejected = true; .None }, _ => ? }
+            assert rejected
+            assert policy_for(seats("b")?[0].id)?.reply_mode != "auto"
+        }
+    }
+}
+
+test "revoking a seat's rights stops its pending requests and rechecks queued posts" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = sql"UPDATE boards SET creator = member".exec()?
+        let b = stored()?
+        let _ = sql"INSERT INTO members(board, id, name, here) VALUES('b', $TANAKA, 'Tanaka', 1)".exec()?
+        let policy = Policy { can_invite: true, can_remove_member: true }
+        for session in ["1", "2"] { let _ = s.take_seat("b", Newcomer { policy: policy.clone(), ..someone(session) })? }
+        let all = seats("b")?
+        let _ = s.manage(1, b, .Invite("1"), .Delegated(all[0].id.clone()))?
+        let _ = s.manage(2, b, .Remove("Tanaka"), .Delegated(all[0].id.clone()))?
+        let _ = s.manage(3, b, .Invite("1"), .Delegated(all[1].id.clone()))?
+        assert add_post("b", Post { id: POST, n: 0, ..message(ME, all[0].name, true) })?
+        let action = Action.Permissions { seat: all[0].name.clone(), changes: std.json.decode<Changes>("{\"can_invite\":false,\"can_remove\":false,\"reply_mode\":\"read_only\"}")? }
+        let .Some(text) = s.manage(4, b, action, .Terminal(""))? else { assert false; return }
+        let _ = s.manage(4, b, action, .Terminal(std.json.decode<Preview>(text)?.nonce))?
+        assert s.waiters.len() == 1 && s.waiters[0].call == 3 && answers(s).len() == 2
+        s.send_next(0, b)?
+        assert says(s).is_empty() && unsent_posts("b", 1)?.is_empty()
+    }
+}
