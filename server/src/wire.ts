@@ -14,9 +14,11 @@ export type ToServer = {
   Post?: { id: string; box: string }
   /** Everything up to this number has arrived, so more can come. */
   Ack?: { n: number }
-  /** The first who comes with this ID within a day becomes a member and gets the box. */
   MemberInvites?: { id: string; enabled: boolean }
   Invite?: { id: string; box: string }
+  GroupInvite?: { id: string; box: string; uses: string }
+  Invites?: { id: string }
+  RevokeInvite?: { id: string; invite: string }
   /** Take somebody off the board, or leave it. */
   Remove?: { member: string }
 }
@@ -27,7 +29,7 @@ export type FromServer =
   /** What the invitation has for the new member. */
   | { Joined: { box: string } }
   /** The oldest post that is still here, or else the next one, and who is on the board. */
-  | { Welcome: { first: number; members: string[]; admin?: boolean; member_can_invite?: boolean } }
+  | { Welcome: { first: number; members: string[]; admin?: boolean; group_invites?: boolean; member_can_invite?: boolean } }
   | { Posts: { posts: Post[] } }
   | { Accepted: { id: string; n: number } }
   | { Members: { members: string[] } }
@@ -35,6 +37,8 @@ export type FromServer =
   | { Presence: { first: number; last: number; peers: { id: string; online: boolean; acked: number }[] } }
   | { MemberInvites: { id: string; enabled: boolean } }
   | { Invited: { id: string } }
+  | { Invitations: { id: string; active: { id: string; remaining: number; until: number }[] } }
+  | { Revoked: { id: string } }
   | { Refused: { why: Refusal; id: string } }
 
 const HEX = /^[0-9a-f]{32}$/

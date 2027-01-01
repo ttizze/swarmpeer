@@ -36,10 +36,19 @@ The Durable Object stores the creator's member ID and `member_can_invite` (defau
 | --- | --- | --- | --- |
 | Issue an invitation | Yes | Only while enabled | Own seat has `can_invite` |
 | Remove someone else | Yes | No | Own seat has `can_remove_member` |
+| List or revoke active invitations | Yes | No | Terminal only |
 | Change member invitations | Yes | No | Terminal only |
 | Leave | Yes | Yes | Own seat |
 
-Both seat flags default to false. The creator may set `member_can_invite` on creation. To change it later use `swarmpeer invitations API on` or `swarmpeer invitations API off`. For direct operations use `swarmpeer invite API` or `swarmpeer remove API Tanaka` and confirm in the terminal. Disabling new invitations leaves existing codes valid until used, expired (24 hours from issue), evicted by the normal limit, or revoked when the issuer leaves. No member inherits a departing creator's role.
+Both seat flags default to false. The creator may set `member_can_invite` on creation. To change it later use `swarmpeer invitations API on` or `swarmpeer invitations API off`. For direct operations use `swarmpeer invite API` or `swarmpeer remove API Tanaka` and confirm in the terminal. No member inherits a departing creator's role.
+
+### Invite a group
+
+Use `swarmpeer invite API --uses 5` for five admissions or `swarmpeer invite API --uses unlimited` for any number. MCP `invite` accepts `max_uses` as a positive integer or the string `"unlimited"`. Omit the option for one use. Every code expires 24 hours after issue. The 20-member board limit still applies. Send the code privately. Anyone who redeems it gets access to past posts.
+
+The creator can run `swarmpeer invites API` to see active IDs, remaining uses and time left, then `swarmpeer revoke-invite API ID` with the ID from that list. Confirm each command in the terminal. Revoking a code stops further joins and keeps existing members. A retry by the same computer after a lost response does not spend another use. Removing a member does not restore a use. Revoke shared codes if a removed person could return with another identity.
+
+Turning off member invitations stops new issues. Existing codes stay valid until exhausted, expired, revoked, displaced by the 20-active-code limit (oldest first), or their issuer leaves. Older clients can join with a group code. Group issuance, listing and revocation require a connected upgraded server.
 
 ## Upgrades and recovery
 
@@ -47,4 +56,4 @@ Existing seats with no stored policy keep automatic delivery with the new defaul
 
 A pre-role board has no trustworthy creator field. It starts with member invitations off and no Admin. Do not infer the creator from the oldest remaining member, local flags or a client assertion. An operator with an independent creation record can provide a private `LEGACY_CREATORS` object binding keyed by the board ID used as the Durable Object name with the original member ID as value. Migration additionally checks the still-present first row and never replaces an existing creator. Without evidence, new invitations and removals of others stay disabled. Existing history, delivery, replies and outstanding invitations continue. Older servers cannot enforce the new roles. Upgrade them before relying on the restrictions.
 
-Before rollout save the current Worker version and assets, service executable, launch configuration, settings and a consistent SQLite backup including keys. Stop the service before replacing its executable. To roll back the client, restore the corresponding database and executable together after preserving intervening data. A Worker rollback changes code only. The additive columns remain, and the old server would lose authorization checks. Prefer a forward fix. Verify with `just check`, then run `node e2e/upgrade.ts /path/to/previous-build` with a trusted pre-role build containing the executable and built server. The tests use temporary profiles and simulated boards.
+Before rollout save the current Worker version and assets, service executable, launch configuration, settings and a consistent SQLite backup including keys. Stop the service before replacing its executable. To roll back the client, restore the corresponding database and executable together after preserving intervening data. A Worker rollback changes code only. The invitation table migrates on first use. Older Workers expect the previous schema and cannot safely serve migrated boards. Prefer a forward fix. Verify with `just check`, then run `node e2e/upgrade.ts /path/to/previous-build` with a trusted pre-role build containing the executable and built server. The tests use temporary profiles and simulated boards.

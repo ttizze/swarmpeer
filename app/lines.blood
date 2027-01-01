@@ -72,13 +72,14 @@ fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.
 
 fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) needs { Here } fails { sql.Error } {
     match m {
-        .Welcome { first, members, admin, member_can_invite } => {
+        .Welcome { first, members, admin, member_can_invite, group_invites } => {
             s.lines[at].ready = true
             s.lines[at].failures = 0
             s.lines[at].due = NEVER
             // Old servers omit the role. A successful local Create is then the only new evidence.
             let creator = if admin is .Some(yes) { if yes { b.member.clone() } else { "" } }
                 else if b.stage == "new" { b.member.clone() } else { b.creator.clone() }
+            s.lines[at].group_invites = group_invites ?? false
             s.lines[at].supports_invitations_setting = member_can_invite is .Some(_)
             let enabled = member_can_invite ?? false
             let _ = sql"UPDATE boards SET creator = $creator, member_can_invite = $enabled, stage = 'open' WHERE id = ${b.id}".exec()?
@@ -125,6 +126,11 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
             let _ = sql"UPDATE boards SET member_can_invite = $enabled WHERE id = ${b.id}".exec()?
             s.reached(b.id, .MemberInvites { id: id.clone(), enabled }, "", false)
         }
+        .Invitations { id, active } => {
+            let rows = ["${a.id}  remaining: ${if a.remaining == -1 { "unlimited" } else { "${a.remaining}" }}  expires in ${std.u64.saturating_sub(a.until / 1000, wall_time())}s" for a in active]
+            s.reached(b.id, .Listed(id.clone()), if rows.is_empty() { "No active invitations." } else { std.text.join(rows, "\n") }, false)
+        }
+        .Revoked(id) => s.reached(b.id, .Revoked(id.clone()), "", false)
         .Invited(id) => s.reached(b.id, .Invited(id.clone()), "", false)
         // Only an invitation brings the key of a board, and it never changes after that.
         .Joined { .. } | .Refused { .. } => s.log("${b.id}: the server says something that does not belong here")
@@ -152,7 +158,11 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
         .TooMany if b.stage == "new" => s.give_up(at, "the server does not create more boards at the moment")
         _ => {
             s.log("${b.id}: the server refused something: $why")
-            if why == .BadMessage && id != "" { s.reached(b.id, .Invited(id.clone()), "The server rejected the invitation.", true) }
+            if why == .BadMessage && id != "" {
+                for goal in [Goal.Invited(id.clone()), Goal.Listed(id.clone()), Goal.Revoked(id.clone())] {
+                    s.reached(b.id, goal, "The server rejected the invitation request.", true)
+                }
+            }
             if id == "" || s.lines[at].sending != id { return }
             s.has_sent(at)
             let told = "The server did not take the post."

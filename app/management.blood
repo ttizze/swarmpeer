@@ -2,7 +2,9 @@ namespace swarmpeer
 
 @derive(std.Json, Eq)
 pub enum Action {
-    Invite
+    Invite { uses: str }
+    Invites
+    RevokeInvite { invite: str }
     MemberInvites { enabled: bool }
     Remove { member: str }
     Approve { seat: str }
@@ -24,7 +26,7 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
         (sql"SELECT nonce FROM seat_policies WHERE seat = ${seat.id}".scalar<str>()?, seat.id.clone())
     } else {
         let admin = b.is_admin()
-        if !admin && !(action is .Invite && b.stage == "open" && b.member_can_invite) {
+        if !admin && !(action is .Invite(_) && b.stage == "open" && b.member_can_invite) {
             fail Denied { why: "board role forbids this operation. Only the creator can change settings or remove others. Member invitations must be enabled by the creator." }
         }
         if action is .MemberInvites(_) || !admin {
@@ -32,9 +34,20 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
                 fail Denied { why: "member invitations require a connected server that supports this setting" }
             }
         }
+        if action is .Invite(uses) && uses != "unlimited" {
+            let n = std.json.decode<u64>(uses) catch { _ => 0 }
+            if n == 0 || n > LARGEST || "$n" != uses { fail Denied { why: "uses must be a positive integer or unlimited" } }
+        }
+        if action is .RevokeInvite(id) && !valid_id(id) { fail Denied { why: "use the ID from swarmpeer invites" } }
+        let controls_codes = action is .Invites || action is .RevokeInvite(_)
+        if controls_codes || (action is .Invite(uses) && uses != "1") {
+            if !s.lines.any({ l => l.board == b.id && l.ready && l.group_invites }) {
+                fail Denied { why: "this requires a connected server that supports group invitations" }
+            }
+        }
         if authority is .Delegated(policy) {
-            if action is .MemberInvites(_) { fail Denied { why: "board settings require the creator in a terminal" } }
-            if action is .Invite && !policy.can_invite { fail Denied { why: "seat policy forbids invitations" } }
+            if action is .MemberInvites(_) || controls_codes { fail Denied { why: "board settings require the creator in a terminal" } }
+            if action is .Invite(_) && !policy.can_invite { fail Denied { why: "seat policy forbids invitations" } }
             if action is .Remove(_) && !policy.can_remove_member { fail Denied { why: "seat policy forbids removing members" } }
         }
         if action is .Remove(who) {
@@ -64,16 +77,26 @@ fn Service.manage(mut s: Service, call: u64, b: Board, action: Action, authority
             s.wait(call, b.id, .MemberInvites { id: id.clone(), enabled }, "member_can_invite: $enabled", .Some(.MemberInvites { id, enabled }))
         }
         .Remove(who) => s.wait(call, b.id, .Removed(target.clone()), "\"$who\" gets nothing any more. What they have already stays with them.", .Some(.Remove(target)))
-        .Invite => {
+        .Invites => {
+            let id = random_id()
+            s.wait(call, b.id, .Listed(id.clone()), "", .Some(.Invites(id)))
+        }
+        .RevokeInvite(invite) => {
+            let id = random_id()
+            s.wait(call, b.id, .Revoked(id.clone()), "Invitation is inactive.", .Some(.RevokeInvite { id, invite: invite.clone() }))
+        }
+        .Invite(uses) => {
             if b.key == "" { fail Denied { why: "this board has not opened yet. `boards` shows when it has" } }
             let secret = random_key()
             let id = invite_id(secret)
             let code = Code { server: b.server.clone(), board: b.id.clone(), secret: secret.clone() }.write()
             let box = seal_opening(secret, b.id, Opening { key: b.key.clone(), name: b.title.clone() })
-            s.wait(call, b.id, .Invited(id.clone()), "Give this code to the user in a code block. They send it privately to one person, who installs swarmpeer from $HOMEPAGE and tells their own AI to join with it. It works once, within 24 hours.
-Tell the user: whoever uses the code first is on the board at once. They can read everything on it, also what was posted before, and ask your AI for work, which it does as far as your permission allows.
+            let request = if uses == "1" { ToServer.Invite { id: id.clone(), box } } else { ToServer.GroupInvite { id: id.clone(), box, uses: uses.clone() } }
+            s.wait(call, b.id, .Invited(id.clone()), "Invitation ID: $id. Uses: $uses. Expires 24 hours after issue.
+Give the code to the user in a code block. Share it privately only with intended recipients. Each installs swarmpeer from $HOMEPAGE and tells their AI to join with it.
+Tell the user: whoever redeems the code is on the board at once. They can read everything on it, also what was posted before, and ask your AI for work, which it does as far as your permission allows.
 
-$code", .Some(.Invite { id, box }))
+$code", .Some(request))
         }
     }
 }

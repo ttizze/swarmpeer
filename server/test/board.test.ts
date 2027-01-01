@@ -196,7 +196,7 @@ test('a board that is full loses its oldest posts, and one that nobody uses ends
   for (let i = 0; i < 4; i++) await write(server, alice, line)
   const { guest: bob } = await joined(server, alice, line, 'bob')
   assert.deepEqual(bob.known.map((p) => p.n), [4])
-  assert.deepEqual(bob.heard[1], { Welcome: { first: 4, members: [alice.id, bob.id], admin: false, member_can_invite: false } })
+  assert.deepEqual(bob.heard[1], { Welcome: { group_invites: true, first: 4, members: [alice.id, bob.id], admin: false, member_can_invite: false } })
   // Posts without anything in them count too, and a large one makes room for itself.
   const say = async (box: string) => { line.toServer.push({ Post: { id: randomId(), box } }); await settle(server, [[alice, line]]) }
   for (let i = 0; i < 5000; i++) await say('')
@@ -410,7 +410,7 @@ test('only an independent creation record for this object and the original membe
   records[object] = alice.id
   server.sleep()
   const owner = await connected(server, alice)
-  assert.deepEqual(last(alice.heard), { Welcome: { first: 1, members: [alice.id, bob.id], admin: true, member_can_invite: false } })
+  assert.deepEqual(last(alice.heard), { Welcome: { group_invites: true, first: 1, members: [alice.id, bob.id], admin: true, member_can_invite: false } })
   delete records[object]
   server.sleep()
   await joined(server, alice, owner, 'eve')
@@ -491,7 +491,7 @@ test('member invitations follow the current board value even before the member r
   server.sleep()
   const again = server.connect({ Hello: { after: 0, secret: bob.secret } })
   await server.handle(again)
-  assert.deepEqual(again.toClient[0], { Welcome: { first: 1, members: server.members(), admin: false, member_can_invite: false } })
+  assert.deepEqual(again.toClient[0], { Welcome: { group_invites: true, first: 1, members: server.members(), admin: false, member_can_invite: false } })
 })
 
 test('initial invitation policy is boolean, immutable on repeated Create and off for pre-setting boards', async () => {
@@ -507,11 +507,122 @@ test('initial invitation policy is boolean, immutable on repeated Create and off
   await create(true)
   server.sleep()
   const again = await create(false)
-  assert.deepEqual(again.toClient[0], { Welcome: { first: 1, members: [alice.id], admin: true, member_can_invite: true } })
+  assert.deepEqual(again.toClient[0], { Welcome: { group_invites: true, first: 1, members: [alice.id], admin: true, member_can_invite: true } })
   again.toServer.push({ MemberInvites: { id: randomId(), enabled: 'false' as never } })
   await server.handle(again)
   assert.equal(server.db.prepare('SELECT member_can_invite FROM board').get()!.member_can_invite, 1)
   server.db.exec('ALTER TABLE board DROP COLUMN member_can_invite')
   server.sleep()
-  assert.deepEqual((await create(true)).toClient[0], { Welcome: { first: 1, members: [alice.id], admin: true, member_can_invite: false } })
+  assert.deepEqual((await create(true)).toClient[0], { Welcome: { group_invites: true, first: 1, members: [alice.id], admin: true, member_can_invite: false } })
+})
+
+test('three claims survive sleep, retries and a race for the last two places', async () => {
+  const { server, line } = await founded()
+  const id = randomId()
+  line.toServer.push({ GroupInvite: { id, uses: '3', box: 'box' } })
+  await server.handle(line)
+  const join = async (person: Person) => {
+    const socket = server.connect({ Join: { invite: id, secret: person.secret } })
+    await server.handle(socket)
+    return socket.toClient[0]
+  }
+  const first = new Person('first')
+  assert.deepEqual(await join(first), { Joined: { box: 'box' } })
+  server.sleep()
+  assert.deepEqual(await join(first), { Joined: { box: 'box' } })
+  const request = randomId()
+  line.toServer.push({ Invites: { id: request } })
+  await server.handle(line)
+  assert.deepEqual(last(line.toClient), { Invitations: { id: request, active: [{ id, remaining: 2, until: server.clock.now + DAY }] } })
+  const replies = await Promise.all(Array.from({ length: 8 }, () => join(new Person('guest'))))
+  assert.equal(replies.filter(m => m && 'Joined' in m).length, 2)
+  assert.equal(replies.filter(m => m && 'Refused' in m && m.Refused.why === 'UnknownInvite').length, 6)
+  assert.equal(server.members().length, 4)
+  server.sleep()
+  assert.deepEqual(await join(first), { Joined: { box: 'box' } })
+  line.toServer.push({ Invites: { id: request } })
+  await server.handle(line)
+  assert.deepEqual(last(line.toClient), { Invitations: { id: request, active: [] } })
+})
+
+test('unlimited still respects removal, creator revocation, issuer departure and the exact deadline', async () => {
+  const { server, alice, line } = await founded()
+  const { guest: bob, line: other } = await joined(server, alice, line, 'bob')
+  const issue = async () => {
+    const id = randomId()
+    other.toServer.push({ GroupInvite: { id, uses: 'unlimited', box: 'box' } })
+    await server.handle(other)
+    return id
+  }
+  const attempt = async (invite: string, person = new Person('guest')) => {
+    person.joins(invite)
+    await connected(server, person)
+    return person.welcome
+  }
+  await issue()
+  assert.ok('Refused' in last(other.toClient)!)
+  line.toServer.push({ MemberInvites: { id: randomId(), enabled: true } })
+  await server.handle(line)
+  const id = await issue()
+  const guest = new Person('guest')
+  assert.ok(await attempt(id, guest))
+  for (const request of [{ Invites: { id: randomId() } }, { RevokeInvite: { id: randomId(), invite: id } }]) {
+    other.toServer.push(request)
+    await server.handle(other)
+    assert.ok('Refused' in last(other.toClient)!)
+  }
+  line.toServer.push({ Remove: { member: guest.id } })
+  await server.handle(line)
+  assert.ok(!await attempt(id, guest))
+  assert.ok(await attempt(id))
+  line.toServer.push({ RevokeInvite: { id: randomId(), invite: id } })
+  await server.handle(line)
+  server.sleep()
+  assert.ok(!await attempt(id))
+  const expiring = await issue()
+  await server.pass(DAY - 1)
+  assert.ok(await attempt(expiring))
+  server.clock.now++ // Even before the alarm runs.
+  assert.ok(!await attempt(expiring))
+  const departing = await issue()
+  assert.ok(await attempt(departing))
+  other.toServer.push({ Remove: { member: bob.id } })
+  await server.handle(other)
+  server.sleep()
+  assert.ok(!await attempt(departing))
+})
+
+test('malformed group limits never issue a code', async () => {
+  const { server, line } = await founded()
+  for (const uses of [undefined, null, {}, true, 0, 2, '', '0', '-1', '1.5', '01', '1e2', '9007199254740992', 'Unlimited']) {
+    line.toServer.push({ GroupInvite: { id: randomId(), box: 'box', uses: uses as string } })
+    await server.handle(line)
+    assert.ok('Refused' in last(line.toClient)!)
+  }
+  assert.equal(server.count('invites'), 0)
+})
+
+test('migration preserves unused and redeemed legacy invitations and their original deadlines', async () => {
+  const { server, alice, line } = await founded()
+  const { guest: bob } = await joined(server, alice, line, 'bob')
+  server.db.exec(`DROP TABLE claims; DROP TABLE invites;
+    CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');`)
+  const used = randomId(), unused = randomId()
+  for (const [id, member] of [[used, bob.id], [unused, '']] as const)
+    server.db.prepare('INSERT INTO invites VALUES(?,?,?,?,?)').run(id, alice.id, server.clock.now + 10, 'box', member)
+  server.sleep()
+  const join = async (invite: string, person: Person) => {
+    person.joins(invite)
+    await connected(server, person)
+    return person.welcome
+  }
+  assert.ok(!await join(used, new Person('eve')))
+  assert.ok(await join(used, bob))
+  const guest = new Person('guest')
+  assert.ok(await join(unused, guest))
+  assert.ok(!await join(unused, new Person('eve')))
+  server.sleep()
+  server.clock.now += 10
+  assert.ok(!await join(unused, guest))
+  assert.ok(!await join(used, bob))
 })

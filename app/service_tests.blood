@@ -73,7 +73,7 @@ test "the key of a board comes with the invitation, and never again" {
         let invite = key(7)
         let s = service_with(Board { key: "", invite: invite.clone(), ..board_that("joining") })?
         // Until then, the server cannot go on as if it had let this computer in.
-        for m in [FromServer.Welcome { member_can_invite: .None, admin: .None, first: 1, members: [] }, FromServer.Members([]), FromServer.Accepted { id: "x", n: 1 }] { hears(mut s, m)? }
+        for m in [FromServer.Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [] }, FromServer.Members([]), FromServer.Accepted { id: "x", n: 1 }] { hears(mut s, m)? }
         assert stored()?.stage == "joining" && says(s).is_empty()
         hears(mut s, joined(invite, key(9)))?
         assert stored()?.stage == "open" && stored()?.key == key(9) && stored()?.invite == ""
@@ -94,7 +94,7 @@ test "leaving is said until the server does not know this computer any more" {
         s.effects.clear()
         let _ = sql"UPDATE boards SET stage = 'over', leaves = 1, seen = 0".exec()?
         s.connect(0, stored()?)
-        hears(mut s, .Welcome { member_can_invite: .None, admin: .None, first: 1, members: [] })?
+        hears(mut s, .Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [] })?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0,\"presence\":true}}", "{\"Remove\":{\"member\":\"$ME\"}}"] && stored()?.leaves
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         assert !stored()?.leaves && stored()?.stage == "over"
@@ -1007,7 +1007,7 @@ test "a tool gets what it wants as soon as the server answers" {
         let _ = sql"UPDATE boards SET creator = member".exec()?
         let _ = s.take_seat("b", Newcomer { policy: Policy { can_invite: true, can_remove_member: true }, ..someone("1") })?
         uses(mut s, "invite", "{}", claude("1"))?
-        hears(mut s, .Welcome { member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
+        hears(mut s, .Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
         s.plan(moment(), .None)?
         s.plan(moment(), .None)?
         let asked = [text.clone() for text in says(s) if text.contains("Invite")]
@@ -1042,7 +1042,7 @@ test "a computer that hears too late that it was let in leaves again" {
         s.plan(moment(), .None)?
         assert says(s) == ["{\"Hello\":{\"secret\":\"s\",\"after\":0,\"presence\":true}}"]
         // It has a place there that nobody else can have.
-        hears(mut s, .Welcome { member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
+        hears(mut s, .Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
         assert says(s).len() == 2 && says(s)[1] == "{\"Remove\":{\"member\":\"$ME\"}}"
         hears(mut s, .Refused { why: .NotMember, id: "" })?
         assert boards()?.is_empty() && s.lines.is_empty()
@@ -1053,7 +1053,7 @@ test "a server that is there and does not answer is as good as gone" {
     provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
         let s = service_with(board_that("open"))?
         // It has to say who is there, and what becomes of a post.
-        hears(mut s, .Welcome { member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
+        hears(mut s, .Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [ME] })?
         assert s.lines[0].due == NEVER
         s.plan(moment(), .None)?
         assert s.lines[0].sending != "" && s.lines[0].due < NEVER && s.patience(moment()) <= MINUTE + 1
@@ -1133,7 +1133,7 @@ test "only a live connection and a matching membership can report delivery" {
         let snapshot = FromServer.Presence { first: 1, last: 2, peers: [me.clone(), other.clone()] }
         hears(mut s, snapshot.clone())?
         assert s.lines[0].peers.is_empty()
-        hears(mut s, .Welcome { member_can_invite: .None, admin: .None, first: 1, members: [ME, TANAKA] })?
+        hears(mut s, .Welcome { group_invites: .None, member_can_invite: .None, admin: .None, first: 1, members: [ME, TANAKA] })?
         hears(mut s, .Posts([handed_out(1, ME, saying("mine")), handed_out(2, TANAKA, saying("reply"))]))?
         assert s.describe_boards()?.contains("presence unknown · #1 delivery unknown")
         hears(mut s, snapshot.clone())?
@@ -1169,12 +1169,13 @@ test "terminal confirmation cannot cross actions, members, boards, time or resta
         let .Some(other) = board("c")? else { assert false; return }
         s.lines[0].ready = true
         s.lines[0].supports_invitations_setting = true
-        for change in ["setting", "action", "member", "board", "expired", "restart", "replay"] {
-            let action = if change == "setting" { Action.MemberInvites(true) } else if change == "board" { Action.Invite } else { Action.Remove("Ito") }
+        s.lines[0].group_invites = true
+        for change in ["uses", "setting", "action", "member", "board", "expired", "restart", "replay"] {
+            let action = if change == "setting" { Action.MemberInvites(true) } else if change == "board" || change == "uses" { Action.Invite("1") } else { Action.Remove("Ito") }
             let .Some(nonce) = s.manage(1, b, action, .Terminal(""))? else { assert false; return }
             if change == "expired" && s.confirmation is .Some(c) { s.confirmation = .Some(Confirmation { until: 0, ..c.clone() }) }
             if change == "restart" { s.confirmation = .None }
-            let next = if change == "setting" { Action.MemberInvites(false) } else if change == "action" { Action.Invite } else if change == "member" { Action.Remove("Tanaka") } else { action.clone() }
+            let next = if change == "uses" { Action.Invite("unlimited") } else if change == "setting" { Action.MemberInvites(false) } else if change == "action" { Action.Invite("1") } else if change == "member" { Action.Remove("Tanaka") } else { action.clone() }
             let which = if change == "board" { other.clone() } else { b.clone() }
             if change == "replay" { assert s.manage(1, b, action, .Terminal(nonce.clone()))? is .None }
             let rejected = false
@@ -1193,7 +1194,7 @@ test "member invitation changes only take effect on the server's connection and 
         let s = service_with(board_that("open"))?
         hears(mut s, .MemberInvites { id: POST, enabled: true })?
         assert !stored()?.member_can_invite
-        hears(mut s, .Welcome { admin: .Some(true), member_can_invite: .Some(false), first: 1, members: [ME] })?
+        hears(mut s, .Welcome { group_invites: .None, admin: .Some(true), member_can_invite: .Some(false), first: 1, members: [ME] })?
         let b = stored()?
         let .Some(nonce) = s.manage(1, b, .MemberInvites(true), .Terminal(""))? else { assert false; return }
         let _ = s.manage(1, b, .MemberInvites(true), .Terminal(nonce))?
@@ -1206,7 +1207,20 @@ test "member invitation changes only take effect on the server's connection and 
         assert answers(s).is_empty() && !stored()?.member_can_invite
         hears(mut s, .MemberInvites { id, enabled: true })?
         assert !answers(s)[0].failed && stored()?.member_can_invite
-        hears(mut s, .Welcome { admin: .None, member_can_invite: .None, first: 1, members: [ME] })?
+        hears(mut s, .Welcome { group_invites: .None, admin: .None, member_can_invite: .None, first: 1, members: [ME] })?
         assert !stored()?.member_can_invite && !s.lines[0].supports_invitations_setting
+    }
+}
+
+test "a server must advertise group invitations on the current connection" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", Newcomer { policy: Policy { can_invite: true }, ..someone("1") })?
+        for supported in [Option<bool>.Some(true), Option<bool>.None] {
+            hears(mut s, .Welcome { group_invites: supported, admin: .Some(true), member_can_invite: .Some(false), first: 1, members: [ME] })?
+        }
+        uses(mut s, "invite", "{\"max_uses\":3}", claude("1"))?
+        assert answers(s)[0].failed && answers(s)[0].text.contains("supports group invitations")
+        assert s.waiters.is_empty()
     }
 }

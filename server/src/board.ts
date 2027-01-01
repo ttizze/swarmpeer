@@ -17,7 +17,7 @@ export const LIMITS = {
   /** Of what an invitation has for a new member. */
   welcome: 4000,
   members: 20,
-  /** Those that nobody has used yet. Beyond that, the oldest ones go. */
+  /** Active codes. Beyond that, the oldest ones go. */
   invites: 20,
   /** For how long an invitation can be used, in milliseconds. */
   invited: DAY,
@@ -37,6 +37,12 @@ export const LIMITS = {
  * are the last posts that went out there, and that have arrived.
  */
 type Peer = { presence?: boolean; ip: string; member: string; sent: number; acked: number }
+
+// Zero means exhausted, -1 means unlimited. Claims allow retries after a lost Join reply.
+const invitations = `
+  CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, remaining INTEGER NOT NULL DEFAULT 1);
+  CREATE TABLE claims(invite TEXT REFERENCES invites(id) ON DELETE CASCADE, member TEXT NOT NULL, PRIMARY KEY(invite, member));
+`
 
 type Stored = { creator: string; member_can_invite: number; last: number; characters: number }
 type Member = { last_id: string; last_n: number }
@@ -94,9 +100,32 @@ export class Board extends DurableObject<Env> {
       this.broadcast({ MemberInvites: { id, enabled } })
       return
     }
-    if (m.Invite) {
-      if (!admin && board.member_can_invite !== 1) return refuse(ws, 'BadMessage', isId(m.Invite.id) ? m.Invite.id : '')
-      return this.invite(ws, peer.member, m.Invite)
+    const issue = m.GroupInvite ?? m.Invite
+    if (issue) {
+      const { id, box } = issue
+      if (!isId(id)) return refuse(ws, 'BadMessage')
+      const uses = m.GroupInvite ? m.GroupInvite.uses : '1'
+      if ((!admin && board.member_can_invite !== 1) || !isBox(box, LIMITS.welcome) || typeof uses !== 'string')
+        return refuse(ws, 'BadMessage', id)
+      const remaining = uses === 'unlimited' ? -1 : Number(uses)
+      if (uses !== 'unlimited' && (!isCount(remaining) || remaining === 0 || String(remaining) !== uses))
+        return refuse(ws, 'BadMessage', id)
+      return this.invite(ws, peer.member, id, box, remaining)
+    }
+    const manage = m.RevokeInvite ?? m.Invites
+    if (manage) {
+      const { id } = manage
+      if (!isId(id)) return refuse(ws, 'BadMessage')
+      if (!admin) return refuse(ws, 'BadMessage', id)
+      if (m.RevokeInvite) {
+        const { invite } = m.RevokeInvite
+        if (!isId(invite)) return refuse(ws, 'BadMessage', id)
+        this.sql.exec('DELETE FROM invites WHERE id = ?', invite)
+        return tell(ws, { Revoked: { id } })
+      }
+      const active = this.sql.exec<{ id: string; remaining: number; until: number }>(
+        'SELECT id, remaining, until FROM invites WHERE remaining <> 0 AND until > ? ORDER BY rowid DESC', Date.now()).toArray()
+      return tell(ws, { Invitations: { id, active } })
     }
     if (m.Remove && (admin || m.Remove.member === peer.member)) return this.remove(m.Remove)
     refuse(ws, 'BadMessage')
@@ -143,7 +172,7 @@ export class Board extends DurableObject<Env> {
         CREATE TABLE board(creator TEXT NOT NULL, member_can_invite INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL, characters INTEGER NOT NULL);
         CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE posts(n INTEGER PRIMARY KEY, id TEXT NOT NULL, author TEXT NOT NULL, box TEXT NOT NULL);
-        CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
+        ${invitations}
       `)
       this.sql.exec('INSERT INTO board(creator, member_can_invite, last, characters) VALUES(?, ?, 0, 0)', member, Number(member_can_invite))
       this.add(member)
@@ -155,14 +184,19 @@ export class Board extends DurableObject<Env> {
   private async join(ws: WebSocket, { invite, secret, presence }: NonNullable<ToServer['Join']>) {
     if (!isId(invite) || !isText(secret, 100)) return refuse(ws, 'BadMessage')
     const member = await idOf(secret)
-    // The answer may get lost, so the same member can come again.
-    const open = this.sql.exec<{ box: string }>("SELECT box FROM invites WHERE id = ? AND until > ? AND member IN ('', ?)", invite, Date.now(), member).toArray()[0]
-    if (!open) return refuse(ws, 'UnknownInvite', invite)
+    // No await between checking the limit, recording the claim and adding the member.
+    if (!isOpen(ws) || peerOf(ws).member || !this.board()) return
     const isNew = !this.member(member)
+    const open = this.sql.exec<{ box: string; remaining: number; claimed: number }>(`
+      SELECT box, remaining, EXISTS(SELECT 1 FROM claims WHERE invite = id AND member = ?) AS claimed
+      FROM invites WHERE id = ? AND until > ?`, member, invite, Date.now()).toArray()[0]
+    if (!open || (open.claimed ? isNew : open.remaining === 0)) return refuse(ws, 'UnknownInvite', invite)
     if (isNew && this.members().length >= LIMITS.members) return refuse(ws, 'TooMany')
-    // From now on it is only for this member, also if they are on the board already. They need no other one.
-    this.sql.exec('DELETE FROM invites WHERE member = ? AND id <> ?', member, invite)
-    this.sql.exec('UPDATE invites SET member = ? WHERE id = ?', member, invite)
+    if (!open.claimed) {
+      this.forgetReceipt(member)
+      this.sql.exec('INSERT INTO claims(invite, member) VALUES(?, ?)', invite, member)
+      this.sql.exec('UPDATE invites SET remaining = remaining - 1 WHERE id = ? AND remaining > 0', invite)
+    }
     if (isNew) {
       this.add(member)
       this.broadcast({ Members: { members: this.members() } })
@@ -191,15 +225,21 @@ export class Board extends DurableObject<Env> {
     this.seen(member, after <= board.last ? after : -1)
     const sent = Math.min(after, board.last)
     ws.serializeAttachment({ ...peerOf(ws), member, presence: presence === true, sent, acked: sent } satisfies Peer)
-    tell(ws, { Welcome: { first: this.first(), members: this.members(), admin: board.creator === member, member_can_invite: board.member_can_invite === 1 } })
+    tell(ws, { Welcome: { first: this.first(), members: this.members(), group_invites: true, admin: board.creator === member, member_can_invite: board.member_can_invite === 1 } })
     this.presence()
     this.feed(ws)
   }
 
-  private async invite(ws: WebSocket, issuer: string, { id, box }: NonNullable<ToServer['Invite']>) {
-    if (!isId(id) || !isBox(box, LIMITS.welcome)) return refuse(ws, 'BadMessage')
-    this.sql.exec('INSERT INTO invites(id, issuer, until, box) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING', id, issuer, Date.now() + LIMITS.invited, box)
-    this.sql.exec("DELETE FROM invites WHERE member = '' AND rowid NOT IN (SELECT rowid FROM invites WHERE member = '' ORDER BY rowid DESC LIMIT ?)", LIMITS.invites)
+  // Active claims still bar a departing member from reusing the same code.
+  private forgetReceipt(member: string) {
+    this.sql.exec('DELETE FROM claims WHERE member = ? AND invite IN (SELECT id FROM invites WHERE remaining = 0)', member)
+    this.sql.exec('DELETE FROM invites WHERE remaining = 0 AND id NOT IN (SELECT invite FROM claims)')
+  }
+
+  private async invite(ws: WebSocket, issuer: string, id: string, box: string, remaining: number) {
+    if (this.sql.exec('SELECT 1 FROM invites WHERE id = ?', id).toArray().length) return refuse(ws, 'BadMessage', id)
+    this.sql.exec('INSERT INTO invites(id, issuer, until, box, remaining) VALUES(?, ?, ?, ?, ?)', id, issuer, Date.now() + LIMITS.invited, box, remaining)
+    this.sql.exec('DELETE FROM invites WHERE remaining <> 0 AND rowid NOT IN (SELECT rowid FROM invites WHERE remaining <> 0 ORDER BY rowid DESC LIMIT ?)', LIMITS.invites)
     tell(ws, { Invited: { id } })
     await this.schedule()
   }
@@ -208,7 +248,8 @@ export class Board extends DurableObject<Env> {
     if (!isId(member) || !this.member(member)) return
     this.sql.exec('DELETE FROM members WHERE id = ?', member)
     // The invitation that brought them does not bring them back, and neither does one that they have made.
-    this.sql.exec("DELETE FROM invites WHERE member = ?1 OR (issuer = ?1 AND member = '')", member)
+    this.forgetReceipt(member)
+    this.sql.exec('DELETE FROM invites WHERE issuer = ?', member)
     for (const ws of this.socketsOf(member)) ws.close(4003, 'not a member any more')
     if (!this.members().length) return this.end()
     this.broadcast({ Members: { members: this.members() } })
@@ -308,7 +349,14 @@ export class Board extends DurableObject<Env> {
         this.sql.exec('ALTER TABLE members ADD COLUMN acked INTEGER NOT NULL DEFAULT -1')
       if (!this.sql.exec("SELECT 1 FROM pragma_table_info('board') WHERE name = 'member_can_invite'").toArray().length)
         this.sql.exec('ALTER TABLE board ADD COLUMN member_can_invite INTEGER NOT NULL DEFAULT 0')
-      // Previously issued invitations retain their original issuer, deadline and one-use rules.
+      if (this.sql.exec("SELECT 1 FROM pragma_table_info('invites') WHERE name = 'member'").toArray().length)
+        this.sql.exec(`
+          ALTER TABLE invites RENAME TO legacy_invites;
+          ${invitations}
+          INSERT INTO invites SELECT id, issuer, until, box, member = '' FROM legacy_invites ORDER BY rowid;
+          INSERT INTO claims SELECT id, member FROM legacy_invites WHERE member <> '';
+          DROP TABLE legacy_invites;
+        `)
       if (!this.sql.exec("SELECT 1 FROM pragma_table_info('board') WHERE name = 'creator'").toArray().length)
         this.sql.exec("ALTER TABLE board ADD COLUMN creator TEXT NOT NULL DEFAULT ''")
       // A hidden SQLite rowid can be renumbered by a rebuild. Never use it as proof on its own.

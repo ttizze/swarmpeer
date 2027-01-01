@@ -43,6 +43,20 @@ priv enum Args {
     Invite {
         @cli.Command(positional: true)
         board: str
+        /// Positive number or unlimited. Defaults to 1. All codes expire after 24 hours.
+        uses: Option<str>
+    }
+    /// List active invitation IDs and remaining uses as the creator.
+    Invites {
+        @cli.Command(positional: true)
+        board: str
+    }
+    /// Disable an invitation by its ID as the creator.
+    RevokeInvite {
+        @cli.Command(positional: true)
+        board: str
+        @cli.Command(positional: true)
+        id: str
     }
     /// Remove a member as the board creator, after interactive confirmation.
     Remove {
@@ -104,7 +118,9 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
             if state != "on" && state != "off" { fail Denied { why: "use invitations BOARD on or off" } }
             return confirm_in_terminal(p, board, .MemberInvites(state == "on"))?
         }
-        .Invite(board) => return confirm_in_terminal(p, board, .Invite)?
+        .Invite { board, uses } => return confirm_in_terminal(p, board, .Invite((uses ?? "1").clone()))?
+        .Invites(board) => return confirm_in_terminal(p, board, .Invites)?
+        .RevokeInvite { board, id } => return confirm_in_terminal(p, board, .RevokeInvite(id.clone()))?
         .Remove { board, member } => return confirm_in_terminal(p, board, .Remove(member.clone()))?
         .Open => return open_page(p)?
         .Server { address, token } => {
@@ -147,7 +163,9 @@ priv fn confirm_in_terminal(p: Profile, board: str, action: Action) -> u8 needs 
     let code = result.text[..8]
     let what = match action {
         .MemberInvites(enabled) => if enabled { "Allow all members to issue invitations" } else { "Stop new member invitations and keep existing codes valid" }
-        .Invite => "Invite one person with access to existing posts"
+        .Invite(uses) => "Grant access to existing posts with a 24-hour invitation (uses: $uses)"
+        .Invites => "List active invitations"
+        .RevokeInvite(id) => "Revoke invitation $id"
         .Remove(member) => "Remove ${std.json.encode(member)}"
         .Approve(seat) => if seat == "" { "Allow one post" } else { "Allow one post by ${std.json.encode(seat)}" }
     }

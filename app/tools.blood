@@ -29,6 +29,7 @@ priv struct Given {
     permission: Option<str>
     policy: Option<Policy>
     member_can_invite: Option<bool>
+    max_uses: std.json.Value = ONE_USE
     code: Option<str>
     text: Option<str>
     to: Option<Vec<str>>
@@ -43,6 +44,8 @@ priv struct Given {
     seat: Option<str>
     conversation: Option<str>
 }
+
+priv const ONE_USE: std.json.Value = .Number(std.json.Number { text: "1" })
 
 priv const LONGEST_POST: u64 = 65536
 /// As JSON, because it is a part of every text for the conversation and must never be cut there.
@@ -98,6 +101,7 @@ priv fn needed(value: Option<str>, what: str) -> str fails { Denied } {
 fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller) -> Option<str> needs { Here } fails { Denied, sql.Error } {
     let g: Given = std.json.decode(given) catch { e => fail Denied { why: "these arguments do not fit: ${e.format()}" } }
     for n in [g.post, g.before, g.re, g.answers, g.turns_per_day] { check_number(n ?? 0)? }
+    if name != "invite" && g.max_uses != ONE_USE { fail Denied { why: "max_uses is only for invite" } }
     if g.member_can_invite is .Some(_) && name != "create_board" { fail Denied { why: "member_can_invite can only be set by create_board or the creator in a terminal" } }
     if caller.seat != "" {
         let .Some(seat) = seat_by_id(caller.seat)? else { fail Denied { why: "missing seat" } }
@@ -150,7 +154,13 @@ fn Service.tool(mut s: Service, call: u64, name: str, given: str, caller: Caller
         }
         "invite" | "remove_member" => {
             let b = pick_board(g.board, false)?
-            let action = if name == "invite" { Action.Invite } else { Action.Remove(needed(g.name, "name")?) }
+            let action = if name == "invite" {
+                Action.Invite(match g.max_uses {
+                    .Number(n) => n.text.clone()
+                    .Str(v) if v == "unlimited" => v.clone()
+                    _ => fail Denied { why: "max_uses must be an integer or unlimited" }
+                })
+            } else { Action.Remove(needed(g.name, "name")?) }
             let seat = own_seat(b, caller, .None)?
             if caller.seat == "" && !caller.identity.known.contains(Conversation { agent: seat.agent.clone(), id: seat.session.clone() }) {
                 fail Denied { why: "management requires the original seat identity" }
