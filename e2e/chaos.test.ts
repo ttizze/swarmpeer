@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, test } from 'node:test'
-import { Conversation, type Person, World, codeIn, join, until } from './people.ts'
+import { Conversation, delegated, type Person, World, codeIn, join, until } from './people.ts'
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const any = <T>(from: T[]) => from[Math.floor(Math.random() * from.length)]!
@@ -29,7 +29,7 @@ test('nothing that was accepted is lost, whatever is killed and whenever', async
   // Handing over takes a moment, so that it can be interrupted.
   sato.codex(100)
   const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { turns_per_day: 1_000_000, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await a.use('create_board', { policy: delegated, turns_per_day: 1_000_000, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
 
   const end = Date.now() + LENGTH
@@ -61,7 +61,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
   const boards = ['API', 'Web']
   // This conversation stays on both boards, and nobody removes it.
   const host = all[0]!
-  for (const name of boards) await host.c.use('create_board', { turns_per_day: 1_000_000, name, permission: 'x' })
+  for (const name of boards) await host.c.use('create_board', { policy: delegated, turns_per_day: 1_000_000, name, permission: 'x' })
 
   const end = Date.now() + LENGTH
   const codes = new Map(boards.map((board) => [board, [] as string[]]))
@@ -79,7 +79,7 @@ test('whatever people do on their boards, and whatever is killed, they can go on
       }
       // Somebody gives them a code, or they try an old one.
       if (missing && dice < 0.5) {
-        const { failed, text } = await any(all).c.try('invite', { board })
+        const { failed, text } = await host.c.try('invite', { board })
         if (!failed) codes.get(board)!.push(codeIn(text))
       }
       const [tool, args] = missing && dice < 0.6 ? ['join', { turns_per_day: 1_000_000, code: codes.get(board)!.at(dice < 0.5 ? -1 : -2) ?? 'none', permission }]

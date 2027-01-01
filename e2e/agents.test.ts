@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
-import { Conversation, type Person, World, board, join, until } from './people.ts'
+import { Conversation, delegated, type Person, World, board, codeIn, join, until } from './people.ts'
 
 /** An agent that speaks ACP. It writes down what it hears, and what the test wants it to be able to do. */
 const speaksAcp = (able: string, more = '', opens = '') => `
@@ -35,8 +35,9 @@ async function withCopilot(able: string, more = '') {
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.agent('copilot', speaksAcp(able, more))
   const [a, b] = [await Conversation.open(sato, 'a', { app: 'copilot-cli' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ COPILOT_AGENT_SESSION_ID: 'saved' }) })
-  await join(a, tanaka, b)
+  await board(b)
+  await a.use('join', { code: codeIn(await b.use('invite')), permission: 'x', conversation: sato.whoami({ COPILOT_AGENT_SESSION_ID: 'saved' }) })
+  await until('joined', async () => (await b.use('boards')).includes('Sato/'))
   return { world, sato, tanaka, a, b }
 }
 
@@ -60,6 +61,7 @@ test('an agent goes on with its closed conversation, with the tools and without 
   assert.deepEqual(all[3].result, { outcome: { outcome: 'selected', optionId: 'once' } })
   // The agent answers with these tools, as the seat that it was started for.
   const working = await Conversation.open(sato, 'w', { app: 'copilot-cli', env: { SWARMPEER_SEAT: tools.env[0].value } })
+  assert.match((await working.try('sit', { permission: 'more' })).text, /background turn/)
   await working.use('post', { text: 'done', re: Number(/re (\d+)/.exec(all[2].params.prompt[0].text)![1]) })
   assert.match(await b.arrival(1), /from "Sato\/copilot"[^]*text: "done"/)
   rmSync(`${sato.home}/works`)
@@ -128,7 +130,7 @@ test('what does not reach an agent is tried again, and the owner hears why', asy
   // It hears nothing more while it still runs. Whoever writes to it then must not end with it.
   sato.agent('codex', 'read -r line; exec 0<&-; echo \'{"id":1,"result":{}}\'; sleep 0.3; echo "login expired" >&2; exit 1\n')
   const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await a.use('create_board', { policy: delegated, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'one' })
   await until('the owner hears why', () => sato.log().includes('did not reach your codex: its app could not go on with the conversation in the background (login expired)'))
@@ -158,7 +160,7 @@ async function withCodex(env: Record<string, string> = {}) {
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   sato.codex()
   const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client' }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1', ...env }) })
+  await a.use('create_board', { policy: delegated, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1', ...env }) })
   await join(a, tanaka, b)
   return { world, sato, a, b }
 }
@@ -182,6 +184,7 @@ test('Codex goes on with a conversation that nobody has open, and tries again if
   assert.equal(readFileSync(`${sato.home}/codex-home`, 'utf8'), work)
   // It answers with the tools that it was given, as the seat that it works for.
   const working = await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client', env: { SWARMPEER_SEAT: open.config['mcp_servers.swarmpeer'].env.SWARMPEER_SEAT } })
+  assert.match((await working.try('sit', { permission: 'more' })).text, /background turn/)
   await working.use('post', { text: 'done', re: 3 })
   assert.match(await b.arrival(1), /from "Sato\/codex"[^]*text: "done"/)
 })
@@ -239,8 +242,9 @@ test('a conversation of the Antigravity app gets posts through the program that 
   assert.match(sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1', ANTIGRAVITY_APP_DATA_DIR: '/x/antigravity-acp' }), /^antigravity:chat-1 in /)
   const conversation = sato.whoami({ ANTIGRAVITY_CONVERSATION_ID: 'chat-1', ANTIGRAVITY_APP_DATA_DIR: `${sato.home}/.gemini/antigravity` })
   assert.match(conversation, /^antigravity-app:chat-1 in /)
-  await a.use('create_board', { name: 'API', permission: 'x', conversation })
-  await join(a, tanaka, b)
+  await board(b)
+  await a.use('join', { code: codeIn(await b.use('invite')), permission: 'x', conversation })
+  await until('joined', async () => (await b.use('boards')).includes('Sato/'))
   await b.use('post', { text: 'for the app' })
   assert.match(await until('the app has it', () => sato.got('language_server').includes('for the app') && sato.got('language_server')), /^the app\nagentapi\nsend-message\nchat-1\n--\n\[swarmpeer\]/)
   await a.close()
@@ -286,7 +290,7 @@ test('two conversations of one person are two seats, and strangers on the comput
   t.after(() => world.end())
   const sato = await world.person('Sato')
   const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(sato, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x' })
+  await a.use('create_board', { policy: delegated, name: 'API', permission: 'x' })
   assert.match((await b.try('post', { text: 'x', board: 'API' })).text, /not on the board "API"\. The tool `sit`/)
   await b.use('sit', { permission: 'y' })
   await b.use('post', { text: 'from my other half' })

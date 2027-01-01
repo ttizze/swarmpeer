@@ -11,7 +11,7 @@ fn Service.connect(mut s: Service, at: u64, b: Board) needs { NetSys, std.sys.Cl
     let (secret, own) = (b.secret.clone(), s.settings())
     s.say(at, match b.stage {
         // Another server must not see the token.
-        "new" => .Create { secret, token: if own.server == b.server { own.token.clone() } else { "" }, presence: true }
+        "new" => .Create { secret, token: if own.server == b.server { own.token.clone() } else { "" }, presence: true, member_can_invite: b.member_can_invite }
         "joining" => .Join { invite: invite_id(b.invite), secret, presence: true }
         _ => .Hello { secret, after: b.seen, presence: true }
     })
@@ -61,7 +61,7 @@ fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.
             let opening = open_opening(b, box) catch { Denied { why } => return s.end_board(b, "You could not join: $why.", true)? }
             // All posts come, also if this computer was here before. What it said about itself then is not true any more.
             let name = if b.key == "" { name_for(opening.name)? } else { b.name.clone() }
-            let _ = sql"UPDATE boards SET key = ${opening.key}, name = $name, title = ${opening.name}, invite = '', stage = 'open', seen = 0 WHERE id = ${b.id}".exec()?
+            let _ = sql"UPDATE boards SET key = ${opening.key}, name = $name, title = ${opening.name}, invite = '', creator = '', member_can_invite = 0, stage = 'open', seen = 0 WHERE id = ${b.id}".exec()?
             s.introduce(b)?
         }
         // This computer has left, and says so until the server does not know it any more.
@@ -72,17 +72,23 @@ fn Service.heard(mut s: Service, at: u64, text: str) needs { Here } fails { sql.
 
 fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) needs { Here } fails { sql.Error } {
     match m {
-        .Welcome { first, members } => {
+        .Welcome { first, members, admin, member_can_invite } => {
             s.lines[at].ready = true
             s.lines[at].failures = 0
             s.lines[at].due = NEVER
-            let _ = sql"UPDATE boards SET stage = 'open' WHERE id = ${b.id}".exec()?
+            // Old servers omit the role. A successful local Create is then the only new evidence.
+            let creator = if admin is .Some(yes) { if yes { b.member.clone() } else { "" } }
+                else if b.stage == "new" { b.member.clone() } else { b.creator.clone() }
+            s.lines[at].supports_invitations_setting = member_can_invite is .Some(_)
+            let enabled = member_can_invite ?? false
+            let _ = sql"UPDATE boards SET creator = $creator, member_can_invite = $enabled, stage = 'open' WHERE id = ${b.id}".exec()?
             if first > b.seen + 1 { let _ = sql"UPDATE boards SET lost = ${first - 1} WHERE id = ${b.id}".exec()? }
             s.take_members(at, b, members)?
             // The others have to know this computer. What it said before may be too old for the server.
             let known = sql"SELECT count(*) FROM posts WHERE board = ${b.id} AND member = ${b.member} AND kind = 'profile' AND refused = '' AND (n = 0 OR n >= $first)".scalar<u64>()?
             if known == 0 { s.introduce(b)? }
-            s.reached(b.id, .Opened, "The board \"${b.name}\" is open. `read` shows what is on it, and the user can watch it at ${s.control.page()}/${b.id}", false)
+            let warning = if b.stage == "new" && b.member_can_invite && !enabled { " Member invitations are off. The server did not enable this setting." } else { "" }
+            s.reached(b.id, .Opened, "The board \"${b.name}\" is open. `read` shows what is on it, and the user can watch it at ${s.control.page()}/${b.id}$warning", false)
         }
         .Members(members) => s.take_members(at, b, members)?
         .Presence { first, peers, .. } => {
@@ -114,6 +120,11 @@ fn Service.heard_as_member(mut s: Service, at: u64, b: Board, m: FromServer) nee
             // Everything before it may still be on its way.
             let _ = sql"UPDATE boards SET seen = $n WHERE id = ${b.id} AND seen = ${n - 1}".exec()?
         }
+        .MemberInvites { id, enabled } => {
+            if !s.lines[at].ready || !s.lines[at].supports_invitations_setting { return }
+            let _ = sql"UPDATE boards SET member_can_invite = $enabled WHERE id = ${b.id}".exec()?
+            s.reached(b.id, .MemberInvites { id: id.clone(), enabled }, "", false)
+        }
         .Invited(id) => s.reached(b.id, .Invited(id.clone()), "", false)
         // Only an invitation brings the key of a board, and it never changes after that.
         .Joined { .. } | .Refused { .. } => s.log("${b.id}: the server says something that does not belong here")
@@ -141,6 +152,7 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
         .TooMany if b.stage == "new" => s.give_up(at, "the server does not create more boards at the moment")
         _ => {
             s.log("${b.id}: the server refused something: $why")
+            if why == .BadMessage && id != "" { s.reached(b.id, .Invited(id.clone()), "The server rejected the invitation.", true) }
             if id == "" || s.lines[at].sending != id { return }
             s.has_sent(at)
             let told = "The server did not take the post."
@@ -154,7 +166,8 @@ fn Service.refused(mut s: Service, at: u64, b: Board, why: Refusal, id: str) nee
 /// This computer is not on the board any more, or could not get there. If it `leaves`, the server has to hear of that,
 /// even if that takes until tomorrow.
 fn Service.end_board(mut s: Service, b: Board, why: str, leaves: bool) needs { Here } fails { sql.Error } {
-    invalidate_approval(b.id)?
+    for seat in seats(b.id)? { invalidate_approval(seat.id)? }
+    if s.confirmation is .Some(c) && c.board == b.id { s.confirmation = .None }
     set_over(b, why, leaves)?
     if !leaves { forget_empty(b.id)? }
     s.hang_up(b.id)
@@ -163,14 +176,20 @@ fn Service.end_board(mut s: Service, b: Board, why: str, leaves: bool) needs { H
     s.notify(b.name, why)
 }
 
+priv fn queued_policy(board: str, name: str) -> Policy needs { sql.Db } fails { sql.Error } {
+    let .Some(seat) = all_seats(board)?.find({ seat => seat.name == name }) else { return Policy { reply_mode: "read_only" } }
+    policy_for(seat.id)?
+}
+
 /// Send the next post that the server does not have.
 fn Service.send_next(mut s: Service, at: u64, b: Board) needs { Here } fails { sql.Error } {
     if s.lines[at].sending != "" { return }
-    let policy = policy_for(b.id)?
     let p = loop {
         let waiting = unsent_posts(b.id, 1)?
         let p = waiting.try_remove(0) ?? return
-        if p.kind == "message" && (try policy.check_post(p.text)) is .Err(Denied { why }) {
+        if p.kind != "message" { break p }
+        let policy = queued_policy(b.id, p.seat)?
+        if (try policy.check_post(p.text)) is .Err(Denied { why }) {
             let _ = sql"UPDATE posts SET refused = $why WHERE board = ${b.id} AND id = ${p.id}".exec()?
             s.reached(b.id, .Posted(p.id.clone()), why, true)
             continue
@@ -244,7 +263,7 @@ fn Service.take_post(mut s: Service, b: Board, sealed: SealedPost) needs { Here 
             let is_new = add_post(b.id, p)?
             if sealed.author == b.member { return s.has_number(b, sealed.id, sealed.n)? }
             if is_new {
-                invalidate_approval(b.id)?
+                for seat in seats(b.id)? { invalidate_approval(seat.id)? }
                 s.hand_out(b, p)?
             }
         }

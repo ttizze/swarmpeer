@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import { chmodSync, constants, copyFileSync, mkdirSync, renameSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { describe, test } from 'node:test'
-import { Conversation, World, board, codeIn, join, until } from './people.ts'
+import { Conversation, delegated, World, board, codeIn, join, until } from './people.ts'
 
-async function two() {
+async function two(reverse = false) {
   const world = await World.begin()
   const [sato, tanaka] = [await world.person('Sato'), await world.person('Tanaka')]
   const [a, b] = [await Conversation.open(sato, 'a'), await Conversation.open(tanaka, 'b')]
-  await board(a, [tanaka, b])
+  if (reverse) await board(b, [sato, a])
+  else await board(a, [tanaka, b])
   return { world, sato, tanaka, a, b }
 }
 
@@ -52,13 +53,15 @@ test('nothing is lost while the server or a computer is away', async (t) => {
   assert.equal(a.got.join('\n').split('text: "one"').length, 2, 'nothing comes twice')
 })
 
-test('whoever joins is there at once and reads everything, and everybody can invite and remove', async (t) => {
+test('whoever joins is there at once and reads everything, and only the creator can invite and remove', async (t) => {
   const { world, sato, tanaka, a, b } = await two()
   t.after(() => world.end())
   await a.use('post', { text: 'before', needs_reply: false })
   const ito = await world.person('Ito')
   const c = await Conversation.open(ito, 'c')
-  await join(b, ito, c)
+  assert.match((await b.try('invite')).text, /role forbids/)
+  const code = codeIn(await a.use('invite'))
+  await c.use('join', { code, permission: 'work' })
   await until('the others hear of it', () => [sato, tanaka].every((p) => p.log().includes('API: Ito joined.')))
   assert.ok(sato.log().includes('API: Tanaka joined.') && !tanaka.log().includes('Sato joined') && !ito.log().includes('joined'), 'who was there before is no news')
   await until('what was before', async () => (await c.use('read')).includes('text: "before"'))
@@ -68,12 +71,12 @@ test('whoever joins is there at once and reads everything, and everybody can inv
   assert.match(await b.arrival(1), /from "Ito\/claude" to "Tanaka\/claude"[^]*for one/)
   assert.equal(a.got.length, 0)
 
-  assert.match((await b.try('remove_member', { name: 'Mori' })).text, /nobody else on the board is called "Mori"/)
-  const code = codeIn(await c.use('invite'))
+  assert.match((await a.try('remove_member', { name: 'Mori' })).text, /nobody else on the board is called "Mori"/)
+  assert.match((await c.try('remove_member', { name: 'Tanaka' })).text, /role forbids/)
   await ito.off()
   await b.use('post', { text: 'for Ito, who is away', to: ['Ito'] })
-  assert.match(await b.use('remove_member', { name: 'Ito' }), /^"Ito" gets nothing any more/)
-  assert.ok(!(await b.use('boards')).includes('Ito'))
+  assert.match(await a.use('remove_member', { name: 'Ito' }), /^"Ito" gets nothing any more/)
+  assert.ok(!(await a.use('boards')).includes('Ito'))
   await ito.on()
   await until('Ito is out', async () => (await c.use('boards')).includes('"API": over: You are not on this board any more.'))
   await until('Sato hears of it', () => sato.log().includes('Ito is not on the board any more.'))
@@ -81,7 +84,7 @@ test('whoever joins is there at once and reads everything, and everybody can inv
   assert.match(await b.arrival(2), /members are "Sato", "Tanaka"\.[^]*without Ito/)
   assert.ok(!(await c.use('read', { board: 'API' })).includes('without Ito'))
   assert.equal(c.got.length, 0)
-  // The code of somebody who is out does not work any more, but that changes nothing, and the next one does.
+  // A used invitation does not work any more, but that changes nothing, and the next one does.
   assert.match((await c.try('join', { code, permission: 'x' })).text, /invitation does not work any more/)
   assert.match(await c.use('read', { board: 'API', before: 99 }), /The board is over\.[^]*text: "before"/)
   await join(a, ito, c)
@@ -100,7 +103,7 @@ test('whoever joins is there at once and reads everything, and everybody can inv
 })
 
 test('another conversation does not get the work of the one before', async (t) => {
-  const { world, sato, a, b } = await two()
+  const { world, sato, a, b } = await two(true)
   t.after(() => world.end())
   await a.use('post', { text: 'a question of the old one' })
   const question = Number(/re (\d+)/.exec(await b.arrival(1))![1])
@@ -230,9 +233,9 @@ test('an app that does not tell the conversation has its agent find out', async 
   const conversation = sato.whoami({ CODEX_THREAD_ID: 'thread-1', CLAUDE_CODE_SESSION_ID: 'the one that started Codex' })
   assert.match(conversation, /^codex:thread-1 in \/.*\/Sato$/)
   assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:-rf in /' })).text, /exactly what the command printed/)
-  assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:x in /nowhere' })).text, /there is no folder/)
+  assert.match((await a.try('create_board', { name: 'API', permission: 'x', conversation: 'codex:thread-1 in /nowhere' })).text, /there is no folder/)
   // An agent may not find it out. Then Codex itself tells enough.
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: 'unknown' })
+  await a.use('create_board', { policy: delegated, name: 'API', permission: 'x', conversation: 'unknown' })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for Codex' })
   const [got] = await until('Codex has it', () => sato.heard('app').length > 0 && sato.heard('app'))
@@ -248,7 +251,7 @@ test('an agent that is a part of an app is found there', async (t) => {
   renameSync(`${sato.home}/bin/codex`, `${sato.home}/app/codex`)
   copyFileSync(process.execPath, `${sato.home}/app/node`, constants.COPYFILE_FICLONE)
   const [a, b] = [await Conversation.open(sato, 'thread-1', { app: 'codex-mcp-client', starter: `${sato.home}/app/node` }), await Conversation.open(tanaka, 'b')]
-  await a.use('create_board', { name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
+  await a.use('create_board', { policy: delegated, name: 'API', permission: 'x', conversation: sato.whoami({ CODEX_THREAD_ID: 'thread-1' }) })
   await join(a, tanaka, b)
   await b.use('post', { text: 'for the app' })
   await until('the app has it', () => sato.heard('app')[0]?.text.includes('for the app'))
@@ -291,7 +294,8 @@ test('a thread of T3 keeps its seat when the user gives it to another AI', async
     await b.use('post', { text: `for ${app}` })
     const text = await until('T3 has it', () => sato.got('t3').includes(`for ${app}`) && sato.got('t3'))
     const re = Number([...text.matchAll(/seat "claude", re (\d+)/g)].at(-1)![1])
-    await c.use('post', { seat: 'claude', re, text: `from ${app}`, needs_reply: false })
+    const early = await c.try('post', { seat: 'claude', re, text: `from ${app}`, needs_reply: false })
+    assert.equal(early.failed, app === 'codex-mcp-client')
     // To begin something by itself, it has to say who it is.
     assert.match((await c.try('post', { text: 'x' })).text, /not on the board/)
     assert.match(await c.use('sit', { conversation: sato.whoami({ T3CODE_THREAD_ID: 'thread-9', [variable]: 'c' }) }), /already, as claude/)

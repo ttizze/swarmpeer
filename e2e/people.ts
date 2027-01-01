@@ -42,8 +42,8 @@ export class World {
     return p
   }
 
-  async serve() {
-    this.server = this.start(workerd, ['serve', `${root}server/self-hosted/wrangler.json`, `--socket-addr=http=127.0.0.1:${this.port}`, `--data-dir=${this.folder}/server`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  async serve(config = `${root}server/self-hosted/wrangler.json`) {
+    this.server = this.start(workerd, ['serve', config, `--socket-addr=http=127.0.0.1:${this.port}`, `--data-dir=${this.folder}/server`], { stdio: ['ignore', 'pipe', 'pipe'] })
     let said = ''
     for (const out of [this.server.stdout!, this.server.stderr!]) out.on('data', (d) => (said += d))
     this.port = Number(await until('the server', () => /127\.0\.0\.1:(\d+)/.exec(said)?.[1]))
@@ -71,7 +71,7 @@ export class World {
 export class Person {
   readonly home: string
   readonly env: Record<string, string>
-  readonly program = program
+  program = program
   readonly name: string
   readonly world: World
   private service!: ChildProcess
@@ -91,7 +91,7 @@ export class Person {
   }
 
   async on() {
-    this.service = this.world.start(program, ['run'], { env: this.env, stdio: 'ignore' })
+    this.service = this.world.start(this.program, ['run'], { env: this.env, stdio: 'ignore' })
     await until(`the service of ${this.name}`, () => this.run('status').status === 0)
   }
 
@@ -103,8 +103,8 @@ export class Person {
   log() { return existsSync(`${this.home}/data/log`) ? readFileSync(`${this.home}/data/log`, 'utf8') : '' }
 
   /** Something that goes on beside the service. */
-  start(args: string[], env: Record<string, string>) { return this.world.start(program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
-  run(...args: string[]) { return this.runProgram(program, ...args) }
+  start(args: string[], env: Record<string, string>) { return this.world.start(this.program, args, { env: { ...this.env, ...env }, cwd: this.home, stdio: 'ignore' }) }
+  run(...args: string[]) { return this.runProgram(this.program, ...args) }
   runProgram(path: string, ...args: string[]) { return this.runIn({}, path, ...args) }
   private runIn(env: Record<string, string>, path: string, ...args: string[]) {
     const { status, stdout, stderr } = spawnSync(path, args, { env: { ...this.env, ...env }, encoding: 'utf8', cwd: this.home, timeout: 30_000 })
@@ -127,7 +127,7 @@ export class Person {
   got(name: string) { return existsSync(`${this.home}/${name}.got`) ? readFileSync(`${this.home}/${name}.got`, 'utf8') : '' }
 
   /** What an agent finds out about its conversation in its shell. */
-  whoami(env: Record<string, string>) { return this.runIn(env, program, 'whoami').text }
+  whoami(env: Record<string, string>) { return this.runIn(env, this.program, 'whoami').text }
 
   /** Where the service takes calls. */
   get port(): number { return JSON.parse(readFileSync(`${this.home}/data/service.json`, 'utf8')).port }
@@ -171,6 +171,7 @@ export class Conversation {
       this.entrance.unref()
     }
     const script = 'require("node:child_process").spawn(process.argv[1], ["mcp"], { stdio: "inherit" })'
+    const program = person.program
     const [command, args] = starter ? [starter, ['-e', script, program]] : [program, ['mcp']]
     this.mcp = person.world.start(command, args, { env: { ...person.env, ...env }, cwd: person.home, stdio: ['pipe', 'pipe', 'inherit'] })
     createInterface({ input: this.mcp.stdout! }).on('line', (l) => { const m = JSON.parse(l); this.answers.get(m.id)?.(m) })
@@ -229,11 +230,25 @@ export class Conversation {
   arrival(n: number) { return until(`arrival ${n}`, () => this.got[n - 1]) }
 }
 
+// Only literal commands from the test fixture are sent to this pseudo-terminal.
+export function terminal(p: Person, command: string, confirm = true) {
+  const result = spawnSync('/usr/bin/expect', ['-c', `
+    set timeout 4
+    spawn -noecho $env(PROGRAM) ${command}
+    expect -re {Type ([0-9a-f]{8}) to confirm} {send -- "${confirm ? '$expect_out(1,string)' : 'wrong'}\\r"} eof {} timeout {exit 1}
+    catch {expect eof}
+  `], { env: { ...p.env, PROGRAM: p.program }, cwd: p.home, encoding: 'utf8', timeout: 8000 })
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+
 export const codeIn = (text: string) => /swarmpeer:\/\/\S+/.exec(text)?.[0] ?? assert.fail(`no code in: ${text}`)
+
+export const delegated = { can_invite: true, can_remove_member: true }
 
 /** Somebody creates a board, and others join it. */
 export async function board(host: Conversation, ...guests: [Person, Conversation][]) {
-  await host.use('create_board', { name: 'API', permission: `what ${host.owner} allows` })
+  await host.use('create_board', { policy: delegated, name: 'API', permission: `what ${host.owner} allows` })
   for (const [guest, conversation] of guests) await join(host, guest, conversation)
 }
 

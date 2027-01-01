@@ -6,13 +6,11 @@ const SCHEMA: str = "
 CREATE TABLE IF NOT EXISTS boards(
     id TEXT PRIMARY KEY, server TEXT NOT NULL, name TEXT NOT NULL UNIQUE, title TEXT NOT NULL, key TEXT NOT NULL, member TEXT NOT NULL,
     secret TEXT NOT NULL, invite TEXT NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
-    leaves INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS policies(
-    board TEXT PRIMARY KEY, rules TEXT NOT NULL,
+    leaves INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, lost INTEGER NOT NULL DEFAULT 0,
+    creator TEXT NOT NULL DEFAULT '', member_can_invite INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS seat_policies(
+    seat TEXT PRIMARY KEY, rules TEXT NOT NULL,
     locked INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0, nonce TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS deliveries(
-    agent TEXT NOT NULL, session TEXT NOT NULL, board TEXT NOT NULL, seat TEXT NOT NULL,
-    marker TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(agent, session));
 CREATE TABLE IF NOT EXISTS members(
     board TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', since INTEGER NOT NULL DEFAULT 0,
     here INTEGER NOT NULL, seats TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(board, id));
@@ -37,8 +35,26 @@ CREATE TABLE IF NOT EXISTS questions(
 /// Make the tables, or bring those of an older version up to date.
 pub fn open_store() needs { sql.Db } fails { sql.Error } {
     sql.exec_script(SCHEMA)?
-    // Older boards keep their clients, automatic replies and management tools.
-    let _ = sql"INSERT OR IGNORE INTO policies(board, rules) SELECT id, ${std.json.encode(LEGACY)} FROM boards".exec()?
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'boards' AND sql LIKE '%creator%'".scalar<u64>()? == 0 {
+        sql.exec_script("ALTER TABLE boards ADD COLUMN creator TEXT NOT NULL DEFAULT ''")?
+    }
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'boards' AND sql LIKE '%member_can_invite%'".scalar<u64>()? == 0 {
+        sql.exec_script("ALTER TABLE boards ADD COLUMN member_can_invite INTEGER NOT NULL DEFAULT 0")?
+    }
+    // A board-wide grant cannot safely be assigned to one of several seats. Preserve the rules and lock.
+    if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'policies'".scalar<u64>()? != 0 {
+        sql.exec_script("BEGIN;
+            INSERT OR IGNORE INTO seat_policies(seat, rules, locked, nonce)
+              SELECT s.id, p.rules, p.locked, lower(hex(randomblob(16))) FROM seats s JOIN policies p ON p.board = s.board;
+            DROP TABLE policies;
+            COMMIT;")?
+    }
+    // Approvals do not outlive the service. Drop old transcript markers and obsolete client options.
+    sql.exec_script("DROP TABLE IF EXISTS deliveries;
+        UPDATE seat_policies SET manual = 0 WHERE manual <> 0;
+        UPDATE seat_policies SET rules = json_remove(rules, '$.local_access', '$.none_receiver', '$.allow_shell', '$.allow_git_push', '$.allowed_paths', '$.deny_paths')
+        WHERE json_valid(rules) AND rules LIKE '%local_access%';")?
+    let _ = sql"INSERT OR IGNORE INTO seat_policies(seat, rules) SELECT id, ${std.json.encode(DEFAULT_SEAT)} FROM seats".exec()?
     if sql"SELECT count(*) FROM sqlite_schema WHERE name = 'seats' AND sql LIKE '%home%'".scalar<u64>()? == 0 { sql.exec_script("ALTER TABLE seats ADD COLUMN home TEXT NOT NULL DEFAULT ''")? }
 }
 
@@ -69,6 +85,8 @@ pub struct Board {
     seen: u64
     /// Up to this one, the server did not have the posts any more that this computer has missed.
     lost: u64
+    creator: str = ""
+    member_can_invite: bool = false
 }
 
 @derive(Eq, Show)
@@ -161,9 +179,8 @@ pub fn board(id: str) -> Option<Board> needs { sql.Db } fails { sql.Error } {
 pub fn name_for(title: str) -> str needs { sql.Db } fails { sql.Error } { free_name(title, [b.name.clone() for b in boards()?]) }
 
 /// `owner` is the name that the others see.
-pub fn add_board(b: Board, owner: str, policy: Policy) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT OR IGNORE INTO policies(board, rules) VALUES(${b.id}, ${std.json.encode(policy)})".exec()?
-    let _ = sql"INSERT INTO boards(id, server, name, title, key, member, secret, invite, stage) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.title}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage})".exec()?
+pub fn add_board(b: Board, owner: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO boards(id, server, name, title, key, member, secret, invite, stage, member_can_invite) VALUES(${b.id}, ${b.server}, ${b.name}, ${b.title}, ${b.key}, ${b.member}, ${b.secret}, ${b.invite}, ${b.stage}, ${b.member_can_invite})".exec()?
     let _ = sql"INSERT INTO members(board, id, name, here) VALUES(${b.id}, ${b.member}, $owner, 1)".exec()?
 }
 
@@ -178,6 +195,7 @@ pub fn forget_empty(board: str) needs { sql.Db } fails { sql.Error } {
     if sql"SELECT count(*) FROM posts WHERE board = $board AND n > 0".scalar<u64>()? > 0 { return }
     let _ = sql"DELETE FROM boards WHERE id = $board".exec()?
     let _ = sql"DELETE FROM members WHERE board = $board".exec()?
+    let _ = sql"DELETE FROM seat_policies WHERE seat IN (SELECT id FROM seats WHERE board = $board)".exec()?
     let _ = sql"DELETE FROM seats WHERE board = $board".exec()?
     let _ = sql"DELETE FROM posts WHERE board = $board".exec()?
 }
@@ -233,7 +251,8 @@ pub fn all_seats(board: str) -> Vec<Seat> needs { sql.Db } fails { sql.Error } {
     sql"SELECT * FROM seats WHERE board = $board ORDER BY rowid".query_as<Seat>()?
 }
 
-pub fn add_seat(s: Seat) needs { sql.Db } fails { sql.Error } {
+pub fn add_seat(s: Seat, policy: Policy) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO seat_policies(seat, rules) VALUES(${s.id}, ${std.json.encode(policy)})".exec()?
     let _ = sql"INSERT INTO seats(id, board, name, agent, session, also, folder, home, path, permission, most) VALUES(${s.id}, ${s.board}, ${s.name}, ${s.agent}, ${s.session}, ${s.also}, ${s.folder}, ${s.home}, ${s.path}, ${s.permission}, ${s.most})".exec()?
 }
 

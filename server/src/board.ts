@@ -6,6 +6,8 @@ type Env = {
   CREATIONS?: RateLimit
   /** If set, only those who know it can create boards here. */
   CREATE_TOKEN?: string
+  /** Operator-verified creation records, keyed by the name passed to getByName. Never supplied by a client. */
+  LEGACY_CREATORS?: Record<string, string>
 }
 
 const DAY = 86_400_000
@@ -36,7 +38,7 @@ export const LIMITS = {
  */
 type Peer = { presence?: boolean; ip: string; member: string; sent: number; acked: number }
 
-type Stored = { last: number; characters: number }
+type Stored = { creator: string; member_can_invite: number; last: number; characters: number }
 type Member = { last_id: string; last_n: number }
 
 /** A connection that was closed here stays in the list until the other side hears of it. */
@@ -75,7 +77,8 @@ export class Board extends DurableObject<Env> {
     if (!m) return refuse(ws, 'BadMessage')
     if ((m.Create || m.Join || m.Hello) && peerOf(ws).member) return refuse(ws, 'BadMessage')
     if (m.Create) return this.create(ws, m.Create)
-    if (!this.board()) return refuse(ws, 'UnknownBoard')
+    const board = this.board()
+    if (!board) return refuse(ws, 'UnknownBoard')
     if (m.Join) return this.join(ws, m.Join)
     if (m.Hello) return this.hello(ws, m.Hello)
     const peer = peerOf(ws)
@@ -83,8 +86,19 @@ export class Board extends DurableObject<Env> {
     if (!member) return refuse(ws, 'NotMember')
     if (m.Post) return this.post(ws, peer, member, m.Post)
     if (m.Ack) return this.ack(ws, peer, m.Ack)
-    if (m.Invite) return this.invite(ws, peer.member, m.Invite)
-    if (m.Remove) return this.remove(m.Remove)
+    const admin = peer.member === board.creator
+    if (m.MemberInvites) {
+      const { id, enabled } = m.MemberInvites
+      if (!admin || !isId(id) || typeof enabled !== 'boolean') return refuse(ws, 'BadMessage')
+      this.sql.exec('UPDATE board SET member_can_invite = ?', Number(enabled))
+      this.broadcast({ MemberInvites: { id, enabled } })
+      return
+    }
+    if (m.Invite) {
+      if (!admin && board.member_can_invite !== 1) return refuse(ws, 'BadMessage', isId(m.Invite.id) ? m.Invite.id : '')
+      return this.invite(ws, peer.member, m.Invite)
+    }
+    if (m.Remove && (admin || m.Remove.member === peer.member)) return this.remove(m.Remove)
     refuse(ws, 'BadMessage')
   }
 
@@ -116,8 +130,8 @@ export class Board extends DurableObject<Env> {
 
   // Members. These check first what takes time. After that nothing waits, so nobody else can come in between.
 
-  private async create(ws: WebSocket, { secret, token, presence }: NonNullable<ToServer['Create']>) {
-    if (!isText(secret, 100)) return refuse(ws, 'BadMessage')
+  private async create(ws: WebSocket, { secret, token, presence, member_can_invite = false }: NonNullable<ToServer['Create']>) {
+    if (!isText(secret, 100) || typeof member_can_invite !== 'boolean') return refuse(ws, 'BadMessage')
     if (!this.board()) {
       if (this.env.CREATE_TOKEN && token !== this.env.CREATE_TOKEN) return refuse(ws, 'NotMember')
       if (this.env.CREATIONS && !(await this.env.CREATIONS.limit({ key: peerOf(ws).ip })).success) return refuse(ws, 'TooMany')
@@ -126,12 +140,12 @@ export class Board extends DurableObject<Env> {
     // The same request may come again.
     if (!this.board()) {
       this.sql.exec(`
-        CREATE TABLE board(last INTEGER NOT NULL, characters INTEGER NOT NULL);
+        CREATE TABLE board(creator TEXT NOT NULL, member_can_invite INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL, characters INTEGER NOT NULL);
         CREATE TABLE members(id TEXT PRIMARY KEY, seen INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, last_id TEXT NOT NULL DEFAULT '', last_n INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE posts(n INTEGER PRIMARY KEY, id TEXT NOT NULL, author TEXT NOT NULL, box TEXT NOT NULL);
         CREATE TABLE invites(id TEXT PRIMARY KEY, issuer TEXT NOT NULL, until INTEGER NOT NULL, box TEXT NOT NULL, member TEXT NOT NULL DEFAULT '');
       `)
-      this.sql.exec('INSERT INTO board VALUES(0, 0)')
+      this.sql.exec('INSERT INTO board(creator, member_can_invite, last, characters) VALUES(?, ?, 0, 0)', member, Number(member_can_invite))
       this.add(member)
     }
     this.welcome(ws, member, 0, presence)
@@ -151,7 +165,7 @@ export class Board extends DurableObject<Env> {
     this.sql.exec('UPDATE invites SET member = ? WHERE id = ?', member, invite)
     if (isNew) {
       this.add(member)
-      this.tellMembers()
+      this.broadcast({ Members: { members: this.members() } })
     }
     tell(ws, { Joined: { box: open.box } })
     this.welcome(ws, member, 0, presence)
@@ -177,7 +191,7 @@ export class Board extends DurableObject<Env> {
     this.seen(member, after <= board.last ? after : -1)
     const sent = Math.min(after, board.last)
     ws.serializeAttachment({ ...peerOf(ws), member, presence: presence === true, sent, acked: sent } satisfies Peer)
-    tell(ws, { Welcome: { first: this.first(), members: this.members() } })
+    tell(ws, { Welcome: { first: this.first(), members: this.members(), admin: board.creator === member, member_can_invite: board.member_can_invite === 1 } })
     this.presence()
     this.feed(ws)
   }
@@ -197,13 +211,12 @@ export class Board extends DurableObject<Env> {
     this.sql.exec("DELETE FROM invites WHERE member = ?1 OR (issuer = ?1 AND member = '')", member)
     for (const ws of this.socketsOf(member)) ws.close(4003, 'not a member any more')
     if (!this.members().length) return this.end()
-    this.tellMembers()
+    this.broadcast({ Members: { members: this.members() } })
     this.presence()
   }
 
-  private tellMembers() {
-    const members = this.members()
-    for (const ws of this.ctx.getWebSockets()) if (peerOf(ws).member) tell(ws, { Members: { members } })
+  private broadcast(message: FromServer) {
+    for (const ws of this.ctx.getWebSockets()) if (peerOf(ws).member) tell(ws, message)
   }
 
   private async end() {
@@ -293,6 +306,17 @@ export class Board extends DurableObject<Env> {
     if (!this.checked) {
       if (!this.sql.exec("SELECT 1 FROM pragma_table_info('members') WHERE name = 'acked'").toArray().length)
         this.sql.exec('ALTER TABLE members ADD COLUMN acked INTEGER NOT NULL DEFAULT -1')
+      if (!this.sql.exec("SELECT 1 FROM pragma_table_info('board') WHERE name = 'member_can_invite'").toArray().length)
+        this.sql.exec('ALTER TABLE board ADD COLUMN member_can_invite INTEGER NOT NULL DEFAULT 0')
+      // Previously issued invitations retain their original issuer, deadline and one-use rules.
+      if (!this.sql.exec("SELECT 1 FROM pragma_table_info('board') WHERE name = 'creator'").toArray().length)
+        this.sql.exec("ALTER TABLE board ADD COLUMN creator TEXT NOT NULL DEFAULT ''")
+      // A hidden SQLite rowid can be renumbered by a rebuild. Never use it as proof on its own.
+      // Require both an independent creation record and the original, still-present first row.
+      const name = this.ctx.id.name
+      const creator = isId(name) && this.env.LEGACY_CREATORS?.[name]
+      if (isId(creator))
+        this.sql.exec("UPDATE board SET creator = ?1 WHERE creator = '' AND EXISTS (SELECT 1 FROM members WHERE rowid = 1 AND id = ?1)", creator)
       this.checked = true
     }
     return this.sql.exec<Stored>('SELECT * FROM board').one()

@@ -7,7 +7,7 @@ const VERSION: str = "0.1.0"
 /// give it an invitation.
 @derive(cli.Command)
 priv enum Args {
-    /// Start the service of this computer with every login, and give its tools to your AIs.
+    /// Start the service of this computer with every login.
     Install
     /// Undo what `install` has done. Your boards stay.
     Uninstall
@@ -26,13 +26,31 @@ priv enum Args {
     Open
     /// Show the boards here.
     Status
-    /// Allow one reply on a board when the conversation has no usable user signal.
+    /// Allow one reply on a board for a locked ask_first seat.
     Approve {
         @cli.Command(positional: true)
         board: str
+        seat: Option<str>
     }
-    /// Called by Claude Code at UserPromptSubmit and PreToolUse.
-    Hook
+    /// Let members issue new invitations (on or off). Only the board creator may change this.
+    Invitations {
+        @cli.Command(positional: true)
+        board: str
+        @cli.Command(positional: true)
+        state: str
+    }
+    /// Create an invitation after interactive confirmation.
+    Invite {
+        @cli.Command(positional: true)
+        board: str
+    }
+    /// Remove a member as the board creator, after interactive confirmation.
+    Remove {
+        @cli.Command(positional: true)
+        board: str
+        @cli.Command(positional: true)
+        member: str
+    }
     /// Choose the server for new boards.
     Server {
         /// Like wss://boards.example.com
@@ -81,36 +99,13 @@ priv fn run(args: Args) -> u8 needs { NetSys, std.sys.Clock, std.sys.Env, std.sy
         .Whoami => ()
         .Sidecar => stay_beside(p, Caller.of_sidecar())
         .Status => return show(ask(p, .Status)?)
-        .Hook => {
-            let input = std.sys.Stdio.read_all_bytes(1048576) catch { _ => return 2 }
-            let text = std.text.from_utf8_lossy(input.view_of())
-            let result = ask(p, .Hook(text.clone())) catch { _ => {
-                let database = p.file("boards.db")
-                if !(std.sys.Fs.exists(database) ?? false) { return 2 }
-                try {
-                    provide { sql.sqlite.Open(database, busy_ms: 500) } {
-                        let _ = claude_hook(text, false)?
-                    }
-                } catch { _ => {
-                    std.sys.Stdio.eprintln("swarmpeer is unavailable and cannot clear this session for work.")
-                    return 2
-                } }
-                return 0
-            } }
-            if result.failed { std.sys.Stdio.eprintln(result.text); return 2 }
-            if result.text != "" { return show(result) }
+        .Approve { board, seat } => return confirm_in_terminal(p, board, .Approve((seat ?? "").clone()))?
+        .Invitations { board, state } => {
+            if state != "on" && state != "off" { fail Denied { why: "use invitations BOARD on or off" } }
+            return confirm_in_terminal(p, board, .MemberInvites(state == "on"))?
         }
-        .Approve(board) => {
-            if NetSys.interactive() == 0 { fail Denied { why: "approval requires an interactive terminal" } }
-            let result = ask(p, .Approve { board: board.clone(), nonce: "" })?
-            if result.failed { return show(result) }
-            let code = result.text[..8]
-            std.sys.Stdio.write_out("Allow one post on ${std.json.encode(board)}? Type $code to confirm: ") catch { _ => return 1 }
-            let lines = std.io.StdinLineReader.new(.{ max_line_bytes: 64 })
-            let .Some(line) = lines.next_line_bytes() catch { _ => .None } else { return 1 }
-            if std.text.from_utf8_lossy(line.view_of()).trim() != code { return 1 }
-            return show(ask(p, .Approve { board: board.clone(), nonce: result.text.clone() })?)
-        }
+        .Invite(board) => return confirm_in_terminal(p, board, .Invite)?
+        .Remove { board, member } => return confirm_in_terminal(p, board, .Remove(member.clone()))?
         .Open => return open_page(p)?
         .Server { address, token } => {
             let settings = p.settings()?
@@ -142,4 +137,23 @@ priv fn show(reply: Reply) -> u8 needs { std.sys.Stdio } {
     if reply.failed { std.sys.Stdio.eprintln("Error: ${reply.text}"); return 1 }
     std.sys.Stdio.write_out("${reply.text}\n") catch { _ => return 1 }
     0
+}
+
+priv fn confirm_in_terminal(p: Profile, board: str, action: Action) -> u8 needs { NetSys, std.sys.Fs, std.sys.Stdio } fails { Denied } {
+    if NetSys.interactive() == 0 { fail Denied { why: "approval requires an interactive terminal" } }
+    let result = ask(p, .Confirm { board: board.clone(), action: action.clone(), nonce: "" })?
+    if result.failed { return show(result) }
+    if !valid_id(result.text) { return 1 }
+    let code = result.text[..8]
+    let what = match action {
+        .MemberInvites(enabled) => if enabled { "Allow all members to issue invitations" } else { "Stop new member invitations and keep existing codes valid" }
+        .Invite => "Invite one person with access to existing posts"
+        .Remove(member) => "Remove ${std.json.encode(member)}"
+        .Approve(seat) => if seat == "" { "Allow one post" } else { "Allow one post by ${std.json.encode(seat)}" }
+    }
+    std.sys.Stdio.write_out("$what on ${std.json.encode(board)}? Type $code to confirm: ") catch { _ => return 1 }
+    let lines = std.io.StdinLineReader.new(.{ max_line_bytes: 64 })
+    let .Some(line) = lines.next_line_bytes() catch { _ => .None } else { return 1 }
+    if std.text.from_utf8_lossy(line.view_of()).trim() != code { return 1 }
+    show(ask(p, .Confirm { board: board.clone(), action: action.clone(), nonce: result.text.clone() })?)
 }

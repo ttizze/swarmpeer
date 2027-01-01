@@ -134,8 +134,9 @@ test('an invitation is used up by whoever joins, and those of somebody who was r
   eve.joins(second)
   await connected(server, eve)
   assert.deepEqual(last(eve.heard), { Refused: { why: 'UnknownInvite', id: second } })
-  // Bob keeps a code for later, and is removed. Alice's own one still works.
+  // Bob cannot invite, even with a valid membership.
   const [his, hers] = [await invite(bob, again), await invite(alice, line)]
+  assert.deepEqual(last(bob.heard), { Refused: { why: 'BadMessage', id: his } })
   line.toServer.push({ Remove: { member: bob.id } })
   await settle(server, [[alice, line], [bob, again]])
   bob.joins(his)
@@ -159,17 +160,23 @@ test('who was removed or has left is out at once, and the last one ends the boar
   const { server, alice, line } = await founded()
   const { guest: bob, line: bobs } = await joined(server, alice, line, 'bob')
   const { guest: carol, line: carols } = await joined(server, alice, line, 'carol')
-  // Everybody can do this, so a board does not depend on one computer.
-  carols.toServer.push({ Remove: { member: alice.id } })
-  await settle(server, [[carol, carols], [bob, bobs]])
-  assert.equal(line.code, 4003)
-  assert.deepEqual([bob.members, carol.members], [[bob.id, carol.id], [bob.id, carol.id]])
-  await connected(server, alice)
-  assert.deepEqual(last(alice.heard), { Refused: { why: 'NotMember', id: '' } })
+  server.sleep()
+  for (const member of [alice.id, bob.id]) {
+    carols.toServer.push({ Remove: { member } })
+    await settle(server, [[carol, carols], [bob, bobs]])
+    assert.deepEqual(last(carol.heard), { Refused: { why: 'BadMessage', id: '' } })
+    assert.deepEqual(server.members(), [alice.id, bob.id, carol.id])
+  }
   // The invitation that brought somebody does not bring them back.
-  const { guest: dave, line: daves, invite } = await joined(server, bob, bobs, 'dave')
-  bobs.toServer.push({ Remove: { member: dave.id } })
-  await settle(server, [[bob, bobs], [carol, carols], [dave, daves]])
+  const { guest: dave, line: daves, invite } = await joined(server, alice, line, 'dave')
+  line.toServer.push({ Remove: { member: dave.id } })
+  await settle(server, [[alice, line], [bob, bobs], [carol, carols], [dave, daves]])
+  assert.equal(daves.code, 4003)
+  line.toServer.push({ Remove: { member: alice.id } })
+  await settle(server, [[alice, line], [bob, bobs], [carol, carols]])
+  bobs.toServer.push({ Remove: { member: carol.id } })
+  await settle(server, [[bob, bobs]])
+  assert.deepEqual(last(bob.heard), { Refused: { why: 'BadMessage', id: '' } })
   dave.joins(invite)
   await connected(server, dave)
   assert.deepEqual(last(dave.heard), { Refused: { why: 'UnknownInvite', id: invite } })
@@ -189,7 +196,7 @@ test('a board that is full loses its oldest posts, and one that nobody uses ends
   for (let i = 0; i < 4; i++) await write(server, alice, line)
   const { guest: bob } = await joined(server, alice, line, 'bob')
   assert.deepEqual(bob.known.map((p) => p.n), [4])
-  assert.deepEqual(bob.heard[1], { Welcome: { first: 4, members: [alice.id, bob.id] } })
+  assert.deepEqual(bob.heard[1], { Welcome: { first: 4, members: [alice.id, bob.id], admin: false, member_can_invite: false } })
   // Posts without anything in them count too, and a large one makes room for itself.
   const say = async (box: string) => { line.toServer.push({ Post: { id: randomId(), box } }); await settle(server, [[alice, line]]) }
   for (let i = 0; i < 5000; i++) await say('')
@@ -359,4 +366,152 @@ test('upgrading a board leaves old offline receipts unknown until the member rec
   assert.equal(receipt(), -1)
   await connected(server, guest)
   assert.equal(receipt(), 1)
+})
+
+test('old boards without a recorded creator keep messaging, never promote the first remaining member', async () => {
+  const { server, alice, line } = await founded()
+  const { guest: bob, line: other } = await joined(server, alice, line, 'bob')
+  const invite = randomId()
+  line.toServer.push({ Invite: { id: invite, box: 'box' } })
+  await settle(server, [[alice, line]])
+  server.db.exec('ALTER TABLE board DROP COLUMN creator')
+  server.sleep()
+  for (const request of [{ Invite: { id: randomId(), box: 'box' } }, { Remove: { member: bob.id } }]) {
+    line.toServer.push(request)
+    await settle(server, [[alice, line]])
+    assert.deepEqual(last(alice.heard), { Refused: { why: 'BadMessage', id: request.Invite?.id ?? '' } })
+  }
+  const eve = new Person('eve')
+  eve.joins(invite)
+  await connected(server, eve)
+  assert.equal(eve.welcome, true)
+  const second = new Person('second')
+  second.joins(invite)
+  await connected(server, second)
+  assert.equal(second.welcome, false)
+  await write(server, alice, line, [[bob, other]])
+  assert.equal(bob.known.length, 1)
+})
+
+test('only an independent creation record for this object and the original member restores management', async () => {
+  const records: Record<string, string> = {}
+  const { server, alice, line } = await founded({ LEGACY_CREATORS: records })
+  const { guest: bob, line: other } = await joined(server, alice, line, 'bob')
+  server.db.exec('ALTER TABLE board DROP COLUMN creator')
+  const object = 'a'.repeat(32)
+  records['b'.repeat(32)] = alice.id
+  records[object] = bob.id
+  server.sleep()
+  const idOfInvite = randomId()
+  other.toServer.push({ Invite: { id: idOfInvite, box: 'box' } })
+  await settle(server, [[bob, other]])
+  assert.deepEqual(last(bob.heard), { Refused: { why: 'BadMessage', id: idOfInvite } })
+  assert.equal(server.db.prepare('SELECT creator FROM board').get()!.creator, '')
+  records[object] = alice.id
+  server.sleep()
+  const owner = await connected(server, alice)
+  assert.deepEqual(last(alice.heard), { Welcome: { first: 1, members: [alice.id, bob.id], admin: true, member_can_invite: false } })
+  delete records[object]
+  server.sleep()
+  await joined(server, alice, owner, 'eve')
+  owner.toServer.push({ Remove: { member: bob.id } })
+  await settle(server, [[alice, owner]])
+  assert.ok(!server.members().includes(bob.id))
+})
+
+test('a departed creator is never replaced by the oldest remaining member', async () => {
+  const records: Record<string, string> = {}
+  const { server, alice, line } = await founded({ LEGACY_CREATORS: records })
+  const { guest: bob, line: other } = await joined(server, alice, line, 'bob')
+  line.toServer.push({ Remove: { member: alice.id } })
+  await settle(server, [[alice, line], [bob, other]])
+  server.db.exec('ALTER TABLE board DROP COLUMN creator')
+  for (const id of [alice.id, bob.id]) {
+    records['a'.repeat(32)] = id
+    server.sleep()
+    const idOfInvite = randomId()
+    other.toServer.push({ Invite: { id: idOfInvite, box: 'box' } })
+    await settle(server, [[bob, other]])
+    assert.deepEqual(last(bob.heard), { Refused: { why: 'BadMessage', id: idOfInvite } })
+  }
+})
+
+test('legacy invitations still expire at the original deadline', async () => {
+  const { server, alice, line } = await founded()
+  const invite = randomId()
+  line.toServer.push({ Invite: { id: invite, box: 'box' } })
+  await settle(server, [[alice, line]])
+  await server.pass(limits.invited - 1)
+  server.db.exec('ALTER TABLE board DROP COLUMN creator')
+  server.sleep()
+  await connected(server, alice)
+  assert.equal(server.count('invites'), 1)
+  await server.pass(1)
+  const eve = new Person('eve')
+  eve.joins(invite)
+  await connected(server, eve)
+  assert.equal(eve.welcome, false)
+})
+
+test('member invitations follow the current board value even before the member receives the update', async () => {
+  const { server, alice, line } = await founded()
+  const { guest: bob, line: other } = await joined(server, alice, line, 'bob')
+  const unauthenticated = server.connect()
+  const toggle = async (enabled: boolean) => {
+    const change = { MemberInvites: { id: randomId(), enabled } }
+    line.toServer.push(change)
+    await server.handle(line)
+    assert.deepEqual(last(line.toClient), change)
+    assert.deepEqual(last(other.toClient), change)
+    assert.equal(unauthenticated.toClient.length, 0)
+  }
+  await toggle(true)
+  const first = randomId()
+  other.toServer.push({ Invite: { id: first, box: 'open' } })
+  await server.handle(other)
+  assert.deepEqual(last(other.toClient), { Invited: { id: first } })
+  for (const request of [{ MemberInvites: { id: randomId(), enabled: false } }, { Remove: { member: alice.id } }]) {
+    other.toServer.push(request)
+    await server.handle(other)
+    assert.deepEqual(last(other.toClient), { Refused: { why: 'BadMessage', id: '' } })
+  }
+  server.sleep()
+  await toggle(false)
+  // Leave the OFF notification queued and try to issue another code with the old connection.
+  const stale = randomId()
+  other.toServer.push({ Invite: { id: stale, box: 'stale' } })
+  await server.handle(other)
+  assert.deepEqual(last(other.toClient), { Refused: { why: 'BadMessage', id: stale } })
+  for (const [code, accepted] of [[stale, false], [first, true]] as const) {
+    const person = new Person('guest')
+    person.joins(code)
+    await connected(server, person)
+    assert.equal(person.welcome, accepted)
+  }
+  server.sleep()
+  const again = server.connect({ Hello: { after: 0, secret: bob.secret } })
+  await server.handle(again)
+  assert.deepEqual(again.toClient[0], { Welcome: { first: 1, members: server.members(), admin: false, member_can_invite: false } })
+})
+
+test('initial invitation policy is boolean, immutable on repeated Create and off for pre-setting boards', async () => {
+  const server = new Server(new Clock())
+  const alice = new Person('alice')
+  const create = async (member_can_invite: boolean) => {
+    const line = server.connect({ Create: { token: '', secret: alice.secret, member_can_invite } })
+    await server.handle(line)
+    return line
+  }
+  const malformed = await create('true' as never)
+  assert.deepEqual(malformed.toClient[0], { Refused: { why: 'BadMessage', id: '' } })
+  await create(true)
+  server.sleep()
+  const again = await create(false)
+  assert.deepEqual(again.toClient[0], { Welcome: { first: 1, members: [alice.id], admin: true, member_can_invite: true } })
+  again.toServer.push({ MemberInvites: { id: randomId(), enabled: 'false' as never } })
+  await server.handle(again)
+  assert.equal(server.db.prepare('SELECT member_can_invite FROM board').get()!.member_can_invite, 1)
+  server.db.exec('ALTER TABLE board DROP COLUMN member_can_invite')
+  server.sleep()
+  assert.deepEqual((await create(true)).toClient[0], { Welcome: { first: 1, members: [alice.id], admin: true, member_can_invite: false } })
 })

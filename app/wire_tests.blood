@@ -98,7 +98,7 @@ test "what a server cannot mean is noticed" {
         assert !FromServer.Posts([post.clone(), bad.clone()]).is_plausible()
     }
     assert !FromServer.Accepted { id: "", n: std.u64.MAX }.is_plausible() && !FromServer.Accepted { id: "", n: 0 }.is_plausible()
-    assert !FromServer.Welcome { first: std.u64.MAX, members: [] }.is_plausible() && !FromServer.Welcome { first: 1, members: ["x"] }.is_plausible()
+    assert !FromServer.Welcome { member_can_invite: .None, admin: .None, first: std.u64.MAX, members: [] }.is_plausible() && !FromServer.Welcome { member_can_invite: .None, admin: .None, first: 1, members: ["x"] }.is_plausible()
     assert FromServer.Members([ME, YOU]).is_plausible() && !FromServer.Members([ME, "../x"]).is_plausible()
     // An agent may hear why, so this cannot be any text.
     assert std.json.decode<FromServer>("{\"Refused\":{\"why\":\"TooMany\",\"id\":\"\"}}")? == .Refused { why: .TooMany, id: "" }

@@ -1,4 +1,4 @@
-/// A local ceiling for every seat, including seats which come back under another name.
+/// Board permissions belong to one seat. Board membership never delegates management by itself.
 namespace swarmpeer
 
 @std.Json(deny_unknown_fields)
@@ -8,97 +8,39 @@ pub struct Policy {
     block_secrets: bool = true
     can_invite: bool = false
     can_remove_member: bool = false
-    local_access: str = "full"
-    allowed_paths: Vec<str> = []
-    deny_paths: Vec<str> = []
-    allow_shell: bool = false
-    allow_git_push: bool = false
 }
 
-const LEGACY: Policy = Policy { can_invite: true, can_remove_member: true, allow_shell: true, allow_git_push: true }
+const DEFAULT_SEAT: Policy = Policy {}
 
-fn Policy.restricted(p: Policy) -> bool {
-    p.local_access != "full" || !p.allow_shell || !p.allow_git_push || !p.deny_paths.is_empty()
-}
-
-priv fn Policy.check(p: Policy) fails { Denied } {
+fn Policy.check(p: Policy) fails { Denied } {
     if p.reply_mode != "auto" && p.reply_mode != "ask_first" && p.reply_mode != "read_only" { fail Denied { why: "unknown reply_mode" } }
-    if p.local_access != "read_only" && p.local_access != "approval_required" && p.local_access != "scoped_write" && p.local_access != "full" { fail Denied { why: "unknown local_access" } }
-    if (p.local_access == "scoped_write") != !p.allowed_paths.is_empty() { fail Denied { why: "use allowed_paths only with scoped_write, with at least one workspace-relative path" } }
-    if p.allow_git_push && (!p.allow_shell || p.local_access != "full" || !p.deny_paths.is_empty()) { fail Denied { why: "push requires unrestricted local access" } }
-    for path in p.allowed_paths { if !safe_path(path) { fail Denied { why: "invalid allowed path" } } }
-    for path in p.deny_paths { if !relative_path(path) { fail Denied { why: "invalid denied path" } } }
 }
 
 fn policy_for(id: str) -> Policy needs { sql.Db } fails { sql.Error } {
-    let stored = sql"SELECT rules FROM policies WHERE board = $id".scalar<str>()?
-    let closed = Policy { reply_mode: "read_only", local_access: "read_only" }
+    let stored = sql"SELECT rules FROM seat_policies WHERE seat = $id".scalar<str>()?
+    let closed = Policy { reply_mode: "read_only" }
     let p: Policy = std.json.decode(stored) catch { _ => return closed }
     if (try p.check()) is .Err(_) { return closed }
     p
 }
 
-fn participation(id: str, requested: Option<Policy>) -> Policy needs { sql.Db } fails { sql.Error, Denied } {
-    if sql"SELECT count(*) FROM policies WHERE board = $id".scalar<u64>()? == 0 {
-        let p = requested ?? LEGACY
-        p.check()?
-        return p.clone()
-    }
+fn existing_policy(id: str, requested: Option<Policy>) -> Policy needs { sql.Db } fails { sql.Error, Denied } {
     let p = policy_for(id)?
-    if requested is .Some(other) && other != p { fail Denied { why: "this board already has a policy. Omit policy to inherit it" } }
+    if requested is .Some(other) && other != p { fail Denied { why: "cannot replace this seat's policy" } }
     p
 }
 
-/// A first explicit sit can restrict an existing legacy board. Never relax a saved ceiling.
-fn restrict_seat(id: str, requested: Option<Policy>) needs { sql.Db, std.sys.Random } fails { Denied, sql.Error } {
-    let .Some(p) = requested else { return }
-    p.check()?
-    let old = policy_for(id)?
-    if old == p { return }
-    if old != LEGACY || !p.block_secrets { fail Denied { why: "cannot replace the board policy" } }
-    let _ = sql"UPDATE policies SET rules = ${std.json.encode(p)} WHERE board = $id".exec()?
-    invalidate_approval(id)?
-}
-
-fn policy_status(id: str, agent: str, p: Policy) -> str needs { sql.Db } fails { sql.Error } {
-    let state = if p.reply_mode == "ask_first" && locked(id)? { "locked until chat approval or swarmpeer approve" } else { p.reply_mode.clone() }
-    let local = if !p.restricted() { "full" } else { match agent {
-        "claude" => "Claude PreToolUse requires enabled hooks and a matching session. Background ACP tools may be unguarded"
-        "codex" => "Codex background read-only sandbox. File controls unsupported on an already open app or external MCP tools"
-        "t3" => "T3 file controls unsupported. Only an enabled Claude hook can guard a known Claude session"
-        _ => "local file controls unsupported by this client"
-    } }
-    "Replies: $state. Local: $local. Policy: ${std.json.encode(p)}"
-}
-
-priv fn relative_path(path: str) -> bool {
-    if path == "" || path.len() > 1024 || path.contains("\\") || path.contains(":") { return false }
-    for part in path.split("/") { if part == "" || part == "." || part == ".." { return false } }
-    true
+fn policy_status(id: str, p: Policy) -> str needs { sql.Db } fails { sql.Error } {
+    let state = if p.reply_mode == "ask_first" && locked(id)? {
+        if approved(id)? { "one post allowed" } else { "locked until swarmpeer approve" }
+    } else { p.reply_mode.clone() }
+    "Replies: $state. Policy: ${std.json.encode(p)}"
 }
 
 priv fn lower_ascii(text: str) -> str {
     let bytes = std.bytes.of_str(text)
     for b in mut bytes { if b >= 65 && b <= 90 { b += 32 } }
     std.text.from_utf8_lossy(bytes.view_of())
-}
-
-priv fn safe_path(path: str) -> bool {
-    if !relative_path(path) { return false }
-    for part in lower_ascii(path).split("/") {
-        if part.starts_with(".") { return false }
-        for name in ["credential", "secret", "token", "password", "id_rsa", "id_ed25519", ".pem", ".key", ".p12", "id_ecdsa", "id_dsa", ".pfx", ".kdbx", "netrc", "auth.json"] {
-            if part.contains(name) { return false }
-        }
-    }
-    true
-}
-
-priv fn below(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
-
-fn Policy.permits_path(p: Policy, path: str) -> bool {
-    safe_path(path) && !p.deny_paths.any({ root => below(lower_ascii(path), lower_ascii(root)) }) &&
-        (p.local_access != "scoped_write" || p.allowed_paths.any({ root => below(path, root) }))
 }
 
 fn Policy.check_post(p: Policy, text: str) fails { Denied } {

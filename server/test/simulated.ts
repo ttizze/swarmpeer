@@ -73,6 +73,7 @@ export class Server {
       deleteAll: async () => { this.db = new DatabaseSync(':memory:') },
     }
     const ctx = {
+      id: { name: 'a'.repeat(32) },
       storage,
       acceptWebSocket: () => {}, getWebSockets: () => this.lines.filter((l) => l.readyState < 3),
     }

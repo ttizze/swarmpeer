@@ -1,11 +1,8 @@
-/// Makes swarmpeer start with the login, and gives its tools to the agents of this computer.
+/// Makes swarmpeer start with the login.
 namespace swarmpeer
 
-/// What the system and the agents know it by.
+/// The name of the login service.
 priv const NAME: str = "swarmpeer"
-/// What an agent may do without asking, because posts come and go while nobody is there. The other tools
-/// follow the agent's usual rules.
-priv const UNASKED: [str; 4] = ["boards", "read", "post", "ask_owner"]
 priv const SHARED: u32 = 0o644
 
 bundle System = { NetSys, std.sys.Env, std.sys.Fs, std.sys.Process }
@@ -17,20 +14,14 @@ pub fn install(p: Profile, own_path: str) -> Reply needs { System, std.sys.Clock
     let failed = started is .Err(_)
     let told: Vec<str> = [outcome("The service", "runs, and starts with your login", started)]
     if !failed && until_when() is .Some(hint) { told.push(hint.clone()) }
-    // Rules that could not be added are added the next time. Otherwise they stay as the user has them by then.
-    let without_rules = p.file("without_rules.json")
-    let apps = give_tools(user, own_path, true, names_in(read_file(without_rules)? ?? ""))
-    save_file(without_rules, std.json.encode([a.name.clone() for a in apps if a.is_without_rules]), PRIVATE)?
-    for a in apps { told.push(a.outcome("has the tools")) }
-    told.push("Any other app: add an MCP server that runs `$own_path mcp`.\n\nApps that are open now find the tools once you open them again. Then tell your AI to create a swarmpeer board.")
+    told.push("In each client, add an MCP server named swarmpeer that runs `$own_path mcp`. Client settings are left unchanged.")
     Reply { text: std.text.join(told, "\n"), failed }
 }
 
-/// Undo all of that. What swarmpeer remembers stays.
+/// Stop the service. The profile and client registrations stay.
 pub fn uninstall(p: Profile, own_path: str) -> str needs { System } fails { Denied } {
     let user = user_folder()?
     let told: Vec<str> = [outcome("The service", "is gone", try stop_service(user, p))]
-    for a in give_tools(user, own_path, false, []) { told.push(a.outcome("does not have the tools any more")) }
     told.push("Your boards are still in ${p.home}. The program is $own_path.")
     std.text.join(told, "\n")
 }
@@ -171,211 +162,4 @@ KillMode=process
 [Install]
 WantedBy=default.target
 "
-}
-
-// The tools. T3 uses the settings of the agents that run in it.
-
-/// How it went for one of them. Without its rules, an app has the tools all the same, and asks before it uses them.
-priv struct App {
-    name: str
-    tools: Result<(), Denied>
-    /// What else could not change.
-    problems: Vec<str> = []
-    is_without_rules: bool = false
-}
-
-priv fn App.outcome(a: App, well: str) -> str {
-    let told: Vec<str> = [outcome(a.name, well, a.tools)]
-    for problem in a.problems { told.push(problem.clone()) }
-    std.text.join(told, "\n")
-}
-
-/// Do something else for an app, which can fail by itself. Returns whether it did.
-priv fn App.also(mut a: App, what: str, done: Result<(), Denied>) -> bool {
-    let .Err(Denied { why }) = done else { return true }
-    a.problems.push("$what: $why")
-    false
-}
-
-/// Add the rules if the app has just got the tools, or `is_without` them since then. Otherwise the user may have changed
-/// them. `tools` says whether there was something to do for these.
-priv fn App.with_rules(name: str, tools: Result<bool, Denied>, path: str, rules: Vec<str>, wanted: bool, is_without: bool) -> App needs { std.sys.Fs } {
-    match tools {
-        .Err(e) => App { name: name.clone(), tools: .Err(e.clone()), is_without_rules: is_without }
-        .Ok(is_new) => {
-            let a = App { name: name.clone(), tools: .Ok(()) }
-            if is_new || is_without || !wanted { a.is_without_rules = !a.also("What $name may do without asking", try allow(path, rules, wanted)) }
-            a
-        }
-    }
-}
-
-/// `wanted` is false to take them away. An update leaves everything as the user has it.
-priv fn give_tools(user: str, own_path: str, wanted: bool, without_rules: Vec<str>) -> Vec<App> needs { System } {
-    let all: Vec<App> = []
-    let (claude, state) = if std.sys.Env.var_non_empty(CLAUDE_HOME) is .Some(other) { (other.clone(), "$other/.claude.json") } else { ("$user/.claude", "$user/.claude.json") }
-    if is_there(claude) {
-        let path = "$claude/settings.json"
-        let tools = try for_claude(state, own_path, wanted)
-        let app = App.with_rules("Claude Code", tools, path, ["mcp__${NAME}__$tool" for tool in UNASKED], wanted, without_rules.contains("Claude Code"))
-        if tools is .Ok(is_new) && (is_new || !wanted || ((read_file(path) ?? .None) ?? "").contains("mcp__swarmpeer__")) {
-            let _ = app.also("Claude Code board hooks", try claude_hooks(path, own_path, wanted))
-        }
-        all.push(app)
-    }
-    let codex = std.sys.Env.var_non_empty(CODEX_HOME) ?? "$user/.codex"
-    if is_there(codex) { all.push(App { name: "Codex", tools: try for_codex("$codex/config.toml", own_path, wanted) }) }
-    let folder = "$user/.gemini"
-    if is_there("$folder/config") {
-        let tools = try for_antigravity("$folder/config/mcp_config.json", own_path, wanted)
-        let a = if is_there("$folder/antigravity-cli") {
-            App.with_rules("Antigravity", tools, "$folder/antigravity-cli/settings.json", ["mcp($NAME/$tool)" for tool in UNASKED], wanted, without_rules.contains("Antigravity"))
-        } else { App { name: "Antigravity", tools: if tools is .Err(e) { .Err(e.clone()) } else { .Ok(()) } } }
-        if a.tools is .Ok(_) && is_there("$folder/antigravity") { let _ = a.also("The sidecar of the Antigravity app", try sidecar("$folder/config", own_path, wanted)) }
-        all.push(a)
-    }
-    all
-}
-
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
-
-/// Whether there is something to do. `entry` is what an app has under this name at the moment, as JSON.
-priv fn has_to_change(entry: str, own_path: str, wanted: bool) -> bool fails { Denied } {
-    if entry == "" || entry == "null" { return wanted }
-    let started = text_of(std.json.Value.parse(entry) catch { _ => .Null }, ["command"])
-    if started == own_path { return !wanted }
-    // Installing takes the place of a swarmpeer that is somewhere else. Anything else is what the user has made.
-    let program = std.path.file_name_in(std.path.host_flavor(), started) ?? ""
-    if wanted && (program == NAME || program == "$NAME.exe") { return true }
-    fail Denied { why: "it has something else called `$NAME`, which stays" }
-}
-
-/// What a settings file has under this name, as JSON.
-priv fn entry_in(path: str) -> str needs { std.sys.Fs } fails { Denied } { in_json(read_file(path)? ?? "", ["mcpServers", NAME])? }
-
-/// Its own command changes its settings, because running conversations change them too. Returns whether there was
-/// something to do.
-priv fn for_claude(state: str, own_path: str, wanted: bool) -> bool needs { System } fails { Denied } {
-    if !has_to_change(entry_in(state)?, own_path, wanted)? { return false }
-    let removed = try run_command(["claude", "mcp", "remove", "--scope", "user", NAME])
-    let _ = if wanted { run_command(["claude", "mcp", "add", "--scope", "user", NAME, "--", own_path.clone(), "mcp"])? } else { removed? }
-    true
-}
-
-/// Returns the same.
-priv fn for_antigravity(path: str, own_path: str, wanted: bool) -> bool needs { std.sys.Fs } fails { Denied } {
-    if !has_to_change(entry_in(path)?, own_path, wanted)? { return false }
-    let server = if wanted { "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"]}" } else { "" }
-    change_json(path, ["mcpServers", NAME], { _ => .Some(server.clone()) })?
-    true
-}
-
-priv fn for_codex(path: str, own_path: str, wanted: bool) needs { NetSys, std.sys.Fs } fails { Denied } {
-    let tools = std.text.join(["\"$tool\":{\"approval_mode\":\"approve\"}" for tool in UNASKED], ",")
-    let server = "{\"command\":${std.json.encode(own_path)},\"args\":[\"mcp\"],\"tools\":{$tools}}"
-    let before = read_file(path)? ?? ""
-    let room = std.Vec.filled<u8>(before.len() * 2 + server.len() * 4 + 1000, 0)
-    let length = NetSys.read_toml(before, "[\"mcp_servers\",\"$NAME\"]", mut room)
-    if length > 0 && !has_to_change(std.text.from_utf8_lossy(room.view_of()[0..length]), own_path, wanted)? { return }
-    length = NetSys.edit_toml(before, "[\"mcp_servers\",\"$NAME\"]", if wanted { server } else { "" }, mut room)
-    if length == 0 { fail Denied { why: "cannot change $path: it is not plain TOML" } }
-    replace_file(path, before, std.text.from_utf8_lossy(room.view_of()[0..length]))?
-}
-
-/// Other programs change these files too. What they have written since `before` was read must not get lost.
-priv fn replace_file(path: str, before: str, after: str) needs { std.sys.Fs } fails { Denied } {
-    if (read_file(path)? ?? "") != before { fail Denied { why: "$path has changed just now. Try again" } }
-    save_file(path, after, PRIVATE)?
-}
-
-/// The Antigravity app runs a program beside it, which gets texts into its conversations. Its own file is the last thing
-/// that changes, so whatever has failed before is done again.
-priv fn sidecar(folder: str, own_path: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    let (place, path) = ("$folder/sidecars/$NAME", "$folder/sidecars/$NAME/sidecar.json")
-    if !has_to_change(read_file(path)? ?? "", own_path, wanted)? { return }
-    change_json("$folder/config.json", ["sidecars", NAME], { before => .Some(if !wanted { "" } else if before == "" { "{\"enabled\":true}" } else { before.clone() }) })?
-    if wanted {
-        make_folder(place)?
-        save_file(path, "{\n  \"display_name\": \"swarmpeer\",\n  \"description\": \"Brings posts of your boards into conversations.\",\n  \"command\": ${std.json.encode(own_path)},\n  \"args\": [\"sidecar\"]\n}\n", SHARED)?
-    } else {
-        remove_file(path)?
-        let _ = try std.sys.Fs.remove(place)
-    }
-}
-
-/// Add these rules to what an agent may do without asking, or take them away.
-priv fn allow(path: str, rules: Vec<str>, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    change_json(path, ["permissions", "allow"], { before =>
-        let all: Vec<str> = if before == "" { [] } else { std.json.decode(before) catch { _ => return .None } }
-        if wanted { for rule in rules { if !all.contains(rule) { all.push(rule.clone()) } } } else { all.retain({ rule => !rules.contains(rule) }) }
-        .Some(if all.is_empty() { "" } else { std.json.encode(all) })
-    }) catch { Denied { why } => fail Denied { why: "$why. ${if wanted { "It will ask before it posts, until you add these to `permissions.allow` there" } else { "Take these out of `permissions.allow` there" }}: ${std.json.encode(rules)}" } }
-}
-
-/// `change` is given what is at the path, and gives what should be there, both as JSON. An empty text means that nothing
-/// is there. Without a result, it does not know what to do with what is there.
-priv fn change_json(path: str, at: [str], change: (str) -> Option<str> from { change }) needs { std.sys.Fs } fails { Denied } {
-    let before = read_file(path)? ?? ""
-    let after = try {
-        let old = in_json(before, at)?
-        let new = change(old) ?? fail Denied { why: "`${std.text.join(at.to_vec(), ".")}` has an unexpected form" }
-        // Without a change, even its form stays.
-        if new == old { return }
-        with_json(before, at, new)?
-    } catch { Denied { why } => fail Denied { why: "cannot change $path: $why" } }
-    replace_file(path, before, after)?
-}
-
-/// What is at a path in a JSON object, as JSON, or an empty text if there is nothing.
-pub fn in_json(doc: str, at: [str]) -> str fails { Denied } {
-    if value_at(parsed(doc)?, at) is .Some(value) { value.encode() } else { "" }
-}
-
-/// The same object with something else there. An empty text takes away what is there, and what it leaves empty around it.
-pub fn with_json(doc: str, at: [str], value: str) -> str fails { Denied } {
-    let new = with_value(parsed(doc)?, at, value)?
-    let text = std.json.format_pretty(if new == "" { "{}" } else { new }) catch { _ => fail Denied { why: "it is not plain JSON" } }
-    "$text\n"
-}
-
-priv fn parsed(doc: str) -> std.json.Value fails { Denied } {
-    if doc.trim() == "" { return .Null }
-    std.json.Value.parse(doc) catch { _ => fail Denied { why: "it is not plain JSON" } }
-}
-
-/// Returns an empty text if nothing is left.
-priv fn with_value(v: std.json.Value, at: [str], value: str) -> str fails { Denied } {
-    if at.is_empty() { return value.clone() }
-    let parts: Vec<str> = []
-    let found = false
-    match v {
-        .Object { keys, values } => for i in 0..keys.len() {
-            let mine = keys[i] == at[0]
-            if mine { found = true }
-            let text = if mine { with_value(values[i], at[1..], value)? } else { values[i].encode() }
-            if text != "" { parts.push("${std.json.encode(keys[i])}:$text") }
-        }
-        .Null => ()
-        _ => fail Denied { why: "it has something else where `${at[0]}` should be" }
-    }
-    if !found {
-        let text = with_value(.Null, at[1..], value)?
-        if text != "" { parts.push("${std.json.encode(at[0])}:$text") }
-    }
-    if parts.is_empty() { "" } else { "{${std.text.join(parts, ",")}}" }
-}
-
-/// Preserve unrelated hook groups and remove only our own exact command on uninstall.
-priv fn claude_hooks(path: str, own: str, wanted: bool) needs { std.sys.Fs } fails { Denied } {
-    let command = if std.os.target() is .Windows { "\"$own\" hook" } else { "'${own.replace("'", "'\\''")}' hook" }
-    let group = "{\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(command)}}]}"
-    for event in ["PreToolUse", "UserPromptSubmit"] {
-        change_json(path, ["hooks", event.clone()], { before =>
-            let items: Vec<std.json.Value> = if before == "" { [] } else { std.json.decode(before) catch { _ => return .None } }
-            let groups = [item.encode() for item in items]
-            if wanted && !groups.contains(group) { groups.push(group.clone()) }
-            if !wanted { groups.retain({ item => item != group }) }
-            .Some(if groups.is_empty() { "" } else { "[${std.text.join(groups, ",")}]" })
-        })?
-    }
 }

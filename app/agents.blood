@@ -308,7 +308,7 @@ priv fn program_for(seat: Seat, command: [str], input: Option<str>, patience: u6
 }
 
 /// Asks T3 about the thread, because a text for one that waits for an answer would be taken for that answer.
-pub fn look_at_thread(t3: str, seat: Seat, count: u64, patience: u64) -> Program { program_for(seat, [t3.clone(), "thread", "show", seat.session.clone(), "--json", "--messages", "$count"], .Some(""), patience) }
+pub fn look_at_thread(t3: str, seat: Seat) -> Program { program_for(seat, [t3.clone(), "thread", "show", seat.session.clone(), "--json", "--messages", "1"], .Some(""), 60) }
 
 /// How many answers the thread waits for, or nothing if that is not in there.
 pub fn pending_requests(shown: str) -> Option<u64> {

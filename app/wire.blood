@@ -6,11 +6,12 @@ pub struct SealedPost { n: u64, id: str, author: str, box: str }
 
 @derive(std.Json, Eq, Show)
 pub enum ToServer {
-    Create { secret: str, token: str, presence: bool }
+    Create { secret: str, token: str, presence: bool, member_can_invite: bool }
     Join { invite: str, secret: str, presence: bool }
     Hello { secret: str, after: u64, presence: bool }
     Post { id: str, box: str }
     Ack { n: u64 }
+    MemberInvites { id: str, enabled: bool }
     Invite { id: str, box: str }
     Remove { member: str }
 }
@@ -21,11 +22,12 @@ pub struct Peer { id: str, online: bool, acked: i64 }
 @derive(std.Json, Eq, Show)
 pub enum FromServer {
     Joined { box: str }
-    Welcome { first: u64, members: Vec<str> }
+    Welcome { first: u64, members: Vec<str>, admin: Option<bool>, member_can_invite: Option<bool> }
     Posts { posts: Vec<SealedPost> }
     Accepted { id: str, n: u64 }
     Members { members: Vec<str> }
     Presence { first: u64, last: u64, peers: Vec<Peer> }
+    MemberInvites { id: str, enabled: bool }
     Invited { id: str }
     Refused { why: Refusal, id: str }
 }
@@ -46,8 +48,9 @@ priv const LARGEST: u64 = 9007199254740991
 /// Whether what a message says can be true. A server must not be able to stop this service.
 pub fn FromServer.is_plausible(m: FromServer) -> bool {
     match m {
-        .Welcome { first, members } => first <= LARGEST && !members.any({ id => !valid_id(id) })
+        .Welcome { first, members, .. } => first <= LARGEST && !members.any({ id => !valid_id(id) })
         .Posts(posts) => !posts.any({ p => p.n == 0 || p.n > LARGEST || !valid_id(p.id) || !valid_id(p.author) })
+        .MemberInvites { id, .. } => valid_id(id)
         .Accepted { n, .. } => n > 0 && n <= LARGEST
         .Presence { first, last, peers } => last <= LARGEST && first > 0 && first <= last + 1 && peers.len() <= 20 &&
             !peers.any({ p => !valid_id(p.id) || p.acked < -1 || (p.acked >= 0 && p.acked.to_u64() > last) || peers.count({ other => other.id == p.id }) != 1 })

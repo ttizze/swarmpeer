@@ -1,36 +1,4 @@
-/// Changes to the settings of other programs.
 namespace swarmpeer
-
-test "a JSON file keeps everything else, as it was written" {
-    let before = "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"}},\"z\":null}"
-    let at: [str; 2] = ["mcpServers", "swarmpeer"]
-    let after = with_json(before, at, "{\"command\":\"s\"}")?
-    assert std.json.Value.parse(after)?.encode() == "{\"a\":1.50,\"mcpServers\":{\"x\":{\"command\":\"y\"},\"swarmpeer\":{\"command\":\"s\"}},\"z\":null}"
-    assert in_json(before, at)? == "" && in_json(after, at)? == "{\"command\":\"s\"}"
-    // Taking it away brings the old one back.
-    assert std.json.Value.parse(with_json(after, at, "")?)?.encode() == before
-    let rules = with_json("", ["permissions", "allow"], "[1]")?
-    assert std.json.Value.parse(rules)?.encode() == "{\"permissions\":{\"allow\":[1]}}"
-    for doc in [rules, "{}", ""] { assert with_json(doc, ["permissions", "allow"], "")? == "{}\n" }
-}
-
-test "an update leaves alone what the user has, and uninstalling only takes away what is ours" {
-    let (ours, other) = ("{\"args\":[\"mcp\"],\"command\":\"/me/swarmpeer\"}", "{\"command\":\"/other/swarmpeer\"}")
-    assert has_to_change("", "/me/swarmpeer", true)? && has_to_change("null", "/me/swarmpeer", true)? && has_to_change(other, "/me/swarmpeer", true)?
-    assert !has_to_change(ours, "/me/swarmpeer", true)? && has_to_change(ours, "/me/swarmpeer", false)?
-    assert !has_to_change("", "/me/swarmpeer", false)? && !has_to_change("null", "/me/swarmpeer", false)?
-    assert (try has_to_change(other, "/me/swarmpeer", false)) is .Err(_)
-    // Somebody starts it in their own way, for example with other variables.
-    for own in ["{\"command\":\"op\"}", "{\"command\":\"/me/my-swarmpeer\"}", "{\"url\":\"https://a\"}", "{}", "1"] {
-        for wanted in [true, false] { assert (try has_to_change(own, "/me/swarmpeer", wanted)) is .Err(_) }
-    }
-}
-
-test "a JSON file that has something unexpected is left alone" {
-    assert (try with_json("// a comment\n{}", ["a"], "1")) is .Err(_) && (try in_json("[", ["a"])) is .Err(_)
-    for doc in ["[1]", "{\"permissions\":[1]}", "{\"permissions\":\"all\"}"] { assert (try with_json(doc, ["permissions", "allow"], "[]")) is .Err(_) }
-    assert std.json.Value.parse(with_json("{\"permissions\":null}", ["permissions", "allow"], "[]")?)?.encode() == "{\"permissions\":{\"allow\":[]}}"
-}
 
 test "paths with special characters stay what they are" {
     assert launch_agent_text("/a & b/<c>", "/h").contains("<string>/a &amp; b/&lt;c&gt;</string>")

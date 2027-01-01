@@ -41,7 +41,7 @@ class Person:
         return r.returncode, (r.stdout.decode('utf8', 'replace') + read('/tmp/people/err')).strip()
 class Conversation:
     def __init__(s, person, app):
-        s.n, s.answers = 0, {}
+        s.n, s.answers, s.app = 0, {}, app
         s.p = subprocess.Popen(['wine', EXE, 'mcp'], env=person.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=person.home)
         threading.Thread(target=s.listen, daemon=True).start()
         s.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': app, 'version': '1'}})
@@ -53,7 +53,8 @@ class Conversation:
         s.n += 1; n = s.n; s.write({'jsonrpc': '2.0', 'id': n, 'method': method, 'params': params})
         return until(method, lambda: s.answers.get(n))
     def use(s, tool, **args):
-        r = s.call('tools/call', {'name': tool, 'arguments': args})['result']
+        meta = {'x-codex-turn-metadata': {'thread_id':'thread-1'}} if s.app == 'codex-mcp-client' else {}
+        r = s.call('tools/call', {'name': tool, 'arguments': args, '_meta':meta})['result']
         text = r['content'][0]['text']
         if r.get('isError'): fail(f'{tool}: {text}')
         return text
@@ -68,7 +69,7 @@ print('services run:', read(sato.home + '/data/log').splitlines()[0])
 a, b = Conversation(sato, 'codex-mcp-client'), Conversation(tanaka, 'some-app')
 who = sato.run('whoami', CODEX_THREAD_ID='thread-1')[1]; whob = tanaka.run('whoami', T3CODE_THREAD_ID='mcp:12%3A')[1]
 print('whoami:', who, '|', whob)
-print(a.use('create_board', name='API', permission='話してよい', conversation=who))
+print(a.use('create_board', name='API', policy={'can_invite':True}, permission='話してよい', conversation=who))
 code = re.search(r'swarmpeer://\S+', a.use('invite')).group()
 b.use('join', code=code, permission='x', conversation=whob)
 until('Tanaka is known', lambda: 'Tanaka/' in a.use('boards'))

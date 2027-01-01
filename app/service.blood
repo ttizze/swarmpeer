@@ -13,6 +13,7 @@ priv struct Line {
     id: u64 = 0
     /// Whether the server knows this member.
     ready: bool = false
+    supports_invitations_setting: bool = false
     /// Only this connection can vouch for these receipts. Older servers never send them.
     peers: Vec<Peer> = []
     first: u64 = 0
@@ -65,6 +66,7 @@ priv struct Waiter {
 @derive(Eq)
 priv enum Goal {
     Opened
+    MemberInvites { id: str, enabled: bool }
     Invited { id: str }
     Removed { member: str }
     Posted { id: str }
@@ -104,6 +106,7 @@ pub struct Service {
     priv last: u64 = 0
     priv lines: Vec<Line> = []
     priv turns: Vec<Turn> = []
+    priv confirmation: Option<Confirmation> = .None
     priv waiters: Vec<Waiter> = []
     priv rests: Vec<Rest> = []
     priv open: Vec<OpenOne> = []
@@ -260,6 +263,7 @@ fn Service.stop_waiting(mut s: Service, now: u64) {
         match w.goal {
             .Opened => s.answer(w.call, "Saved. The server does not answer at the moment. The board opens by itself once it does.", false)
             .Posted { .. } => s.answer(w.call, "Saved. The server does not answer at the moment. The post is sent by itself once it does, so do not post it again.", false)
+            .MemberInvites { .. } if w.request is .None => s.answer(w.call, "The server has not confirmed the change. Reconnect and check boards.", true)
             .Removed { .. } if w.request is .None => s.answer(w.call, "The server has not confirmed it yet. `boards` shows who is still there.", true)
             _ => s.answer(w.call, "Nothing has changed, because the server does not answer at the moment. Try again later.", true)
         }

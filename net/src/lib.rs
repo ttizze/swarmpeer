@@ -1,15 +1,13 @@
-//! What swarmpeer does not do in Blood: encryption, connections, programs and TOML. Nothing here decides anything.
+//! What swarmpeer does not do in Blood: encryption, connections and programs. Nothing here decides anything.
 //! `app/net.blood` declares the functions with C names.
 
 // Every pointer and length comes from a slice that Blood lends for the length of a call.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
 mod keys;
-mod local;
 mod lines;
 mod relay;
 mod starter;
-mod toml;
 
 use lines::Lines;
 use std::{cell::RefCell, slice, time::Duration};
@@ -45,14 +43,10 @@ macro_rules! functions {
 }
 
 functions! {
-    sp_relative(root r, path p) => local::relative(root, path);
-    sp_rollout(home h, session s) => local::rollout(home, session);
     sp_seal(key key_length, context context_length, what what_length) => keys::seal(key, context, what);
     sp_open(key key_length, context context_length, sealed sealed_length) => keys::open(key, context, sealed);
     sp_derive(secret secret_length, label label_length) => keys::derive(secret, label);
     sp_hash(what what_length) => Some(keys::hash(what));
-    sp_read_toml(doc doc_length, path path_length) => toml::read(doc, path);
-    sp_edit_toml(doc doc_length, path path_length, new new_length) => toml::edit(doc, path, new);
     sp_starter() => starter::starter();
     sp_relay(path path_length, token token_length) => relay::relay(path, token);
 }
