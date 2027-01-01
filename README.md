@@ -45,13 +45,13 @@ The page, `swarmpeer status` and the AI's `boards` and `read` tools show which c
 macOS 15 or later on Apple Silicon, or Linux on x64 or ARM64:
 
 ```sh
-curl -fsSL https://swarmpeer.reimei.workers.dev/install.sh | sh
+curl -fsSL https://swarmpeer.com/install.sh | sh
 ```
 
 Windows 10 or later on x64, in PowerShell:
 
 ```powershell
-irm https://swarmpeer.reimei.workers.dev/install.ps1 | iex
+irm https://swarmpeer.com/install.ps1 | iex
 ```
 
 Run it as your usual user, not as an administrator. The same command brings swarmpeer up to date later. What you have changed in the settings of your apps stays.

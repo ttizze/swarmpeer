@@ -59,7 +59,7 @@ release-program name target library="libswarmpeer_net.a":
 # The tests with a Linux program of `just release`, in Docker. `cpu` is arm64 or x64.
 check-linux cpu:
     docker run --rm --init --platform linux/{{ replace(cpu, "x64", "amd64") }} -v {{ justfile_directory() }}:/from:ro node:24-bookworm sh -euc ' \
-        mkdir -p /work/target /work/server && cd /work && cp -r /from/e2e /from/install /from/docs . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
+        mkdir -p /work/target /work/server/src && cp /from/server/src/domain.ts /work/server/src/ && cd /work && cp -r /from/e2e /from/install /from/docs . && cp /from/target/public/swarmpeer-linux-{{ cpu }} target/swarmpeer; \
         cd server && cp -r /from/server/.cloudflare /from/server/self-hosted . && echo "{}" > package.json; \
         npm install --silent workerd@$(node -p "require(\"/from/server/package.json\").devDependencies.workerd"); \
         cd .. && node --test e2e/*.test.ts'
