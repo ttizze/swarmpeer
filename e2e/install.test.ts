@@ -41,9 +41,12 @@ case "$*" in *bootstrap*|*restart*) "$HOME/.local/bin/swarmpeer" run 2>/dev/null
   assert.doesNotMatch(page, /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u)
   assert.ok(page.includes('<link rel="canonical" href="https://swarmpeer.com/">'))
   assert.ok(page.includes('<meta property="og:url" content="https://swarmpeer.com/">'))
-  assert.ok(page.includes('<meta property="og:image" content="https://swarmpeer.com/swarmpeer.png">'))
+  const card = 'https://swarmpeer.com/swarmpeer-og-en.png'
+  assert.ok(page.includes(`<meta property="og:image" content="${card}">`))
+  assert.ok(page.includes(`<meta name="twitter:image" content="${card}">`))
   assert.ok(page.includes('<meta name="twitter:card" content="summary_large_image">'))
-  assert.deepEqual(readFileSync(at('release/swarmpeer.png')), readFileSync('docs/swarmpeer.png'))
+  const image = readFileSync('docs/swarmpeer.png')
+  for (const name of ['swarmpeer-og-en.png', 'swarmpeer.png']) assert.deepEqual(readFileSync(at(`release/${name}`)), image)
   const install = () => {
     const { status, stdout, stderr } = spawnSync('sh', [at('release/install.sh')], { env: sato.env, encoding: 'utf8', timeout: 30_000 })
     assert.deepEqual(readdirSync(at('.local/bin')), ['swarmpeer'], 'nothing else stays there')
