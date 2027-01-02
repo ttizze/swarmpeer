@@ -31,6 +31,8 @@ pub enum Entrance {
 pub struct Caller {
     /// The conversation is only known if the app starts this program for each one, or tells it with a call.
     identity: Identity = Identity {}
+    /// Antigravity ACP identifies its T3 thread, not the inner conversation or a manager.
+    agy_thread: str = ""
     /// Whether this is all that can be known of it.
     complete: bool = false
     /// What the app calls itself.
@@ -203,6 +205,7 @@ pub fn Caller.of_server(app: str) -> Caller needs { NetSys, std.sys.Env, std.sys
     let known: Vec<Conversation> = if complete { conversation_of(std.sys.Env.var_non_empty(T3_THREAD), [], session) } else { [] }
     Caller {
         identity: Identity { home: home_of(known), known, folder: std.sys.cwd() ?? "" }
+        agy_thread: if app == "antigravity-client" { variable(T3_THREAD) } else { "" }
         complete, app: app.clone(), path: with_starter(variable("PATH"), starter()), seat: variable(SEAT_NAME)
         entrance: if complete && socket != "" { .Socket { path: way_through(socket, variable(CLAUDE_TOKEN)), token: variable(CLAUDE_TOKEN) } } else { .Closed }
     }

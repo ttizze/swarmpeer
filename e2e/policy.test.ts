@@ -555,3 +555,43 @@ test('clients sharing a computer cannot claim the managing T3 seat', async t => 
     await denied(client, 'remove_member', { ...claim, name: 'Nobody' }, /seat policy forbids removing members/)
   }
 })
+
+test('Antigravity can name only its original T3 seat among other conversations', async t => {
+  const w = await World.begin()
+  t.after(() => w.end())
+  const p = await w.person('Sato')
+  const owner = await Conversation.open(p, 'owner', { app: 'codex-mcp-client' })
+  await owner.use('create_board', { name: 'API', conversation: 'unknown', permission: 'work' })
+  const app = 'antigravity-client'
+  const env = { T3CODE_THREAD_ID: 'first' }
+  const conversation = p.whoami({ ...env, ANTIGRAVITY_CONVERSATION_ID: 'chat' })
+  const seat = 'antigravity'
+  // A seat registered before the MCP process supplied a thread, then reopened.
+  const legacy = await Conversation.open(p, 'chat', { app })
+  await legacy.use('sit', { conversation, permission: 'review', policy: delegated })
+  await p.off()
+  await p.on()
+  const a = await Conversation.open(p, 'chat', { app, env })
+  const otherEnv = { T3CODE_THREAD_ID: 'second' }
+  const other = await Conversation.open(p, 'other', { app, env: otherEnv })
+  await denied(other, 'sit', { conversation, permission: 'review' }, /does not match/)
+  await other.use('sit', { conversation: p.whoami({ ...otherEnv, ANTIGRAVITY_CONVERSATION_ID: 'other' }), permission: 'other' })
+  const fake = await Conversation.open(p, 'chat', { app: 'other-client', env })
+  for (const client of [legacy, fake]) {
+    const history = await client.use('read')
+    assert.match(history, /T3CODE_THREAD_ID/)
+    assert.doesNotMatch(history, /pass that name/)
+  }
+  for (const [client, name] of [[other, seat], [legacy, seat], [fake, seat], [a, 'codex'], [a, 'antigravity2']] as const) {
+    for (const tool of ['post', 'read', 'leave']) {
+      await denied(client, tool, { ...(tool === 'post' ? reply : {}), seat: name, conversation }, /missing seat/)
+    }
+  }
+  for (const tool of ['invite', 'remove_member']) await denied(a, tool, { seat, name: 'Nobody' }, /identity|missing seat/)
+  await denied(a, 'post', reply, /as antigravity, pass that name/)
+  await a.use('post', { seat, ...reply })
+  assert.match(await a.use('read', { seat }), /permission for this board: "review"/)
+  assert.match(await a.use('leave', { seat }), /conversation has left/)
+  assert.match(await other.use('read', { seat: 'antigravity2' }), /permission for this board: "other"/)
+  await denied(a, 'leave', { seat }, /missing seat/)
+})

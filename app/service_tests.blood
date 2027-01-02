@@ -1282,3 +1282,21 @@ test "revoking a seat's rights stops its pending requests and rechecks queued po
         assert says(s).is_empty() && unsent_posts("b", 1)?.is_empty()
     }
 }
+
+test "a name cannot resolve an ambiguous T3 thread or turn a delivery alias into its owner" {
+    provide { std.sys.Host, NetSys, sql.sqlite.Memory } {
+        let s = service_with(board_that("open"))?
+        let _ = s.take_seat("b", known_as("t3:first antigravity:chat"))?
+        let caller = Caller { app: "antigravity-client", agy_thread: "first" }
+        let named = "{\"seat\":\"antigravity\"}"
+        uses(mut s, "leave", named, Caller { app: "antigravity-client" })?
+        assert answers(s)[0].failed && answers(s)[0].text.contains("T3CODE_THREAD_ID")
+        let _ = s.take_seat("b", known_as("t3:second claude:other"))?
+        let aliases = std.json.encode(known_as("t3:second claude:other antigravity:extra t3:first").identity.known)
+        let _ = sql"UPDATE seats SET also = $aliases WHERE name = 'claude'".exec()?
+        uses(mut s, "leave", named, caller)?
+        assert answers(s)[0].failed && answers(s)[0].text.contains("No unique")
+        uses(mut s, "leave", "{\"seat\":\"claude\"}", Caller { agy_thread: "second", ..caller.clone() })?
+        assert answers(s)[0].failed && seats("b")?.len() == 2
+    }
+}
